@@ -1,16 +1,20 @@
-/* ---- D3D10 true contact shadows (Wave 2, F-295) ---------------------------
-   Two-pass screen-space ray march toward the main directional light using the
-   shared scene depth copy (d3d10_depth.inc) and the captured main view-
+/* ---- D3D10 true contact shadows (Wave 2, F-295; F-297) --------------------
+   Three-pass screen-space ray march toward the main directional light using
+   the shared scene depth copy (d3d10_depth.inc) and the captured main view-
    projection:
      1. half-resolution occlusion mask (RGBA16F) - reconstruct position and
-        surface normal from depth, march each ray toward the sun, mark hits
-        inside the thickness window;
-     2. full-resolution apply over a copy of the finished LDR backbuffer -
-        linearly upsample the mask (smoothing ray noise), darken the scene.
+        surface normal from depth, fade with distance, march each short ray
+        toward the sun with depth-scaled bias/thickness;
+     2. half-resolution depth-aware bilateral blur of the mask (averages the
+        per-pixel ray jitter without bleeding across silhouettes);
+     3. full-resolution depth-aware upsample + apply over a copy of the
+        finished LDR backbuffer - skips sky pixels, rejects mask taps from a
+        different surface, darkens the scene.
    Runs at Present before SMAA and the HUD overlay composite, so the HUD/F10
    panel stay untouched. Off by default; hidden visuals.ini keys
    (ContactShadows / ContactStrength / ContactDistance / ContactThickness /
-   ContactBias / ContactSteps / ContactDebug) tune it live. */
+   ContactBias / ContactFadeStart / ContactFadeEnd / ContactSteps /
+   ContactDebug) tune it live. */
 
 struct D3D10ContactState {
     ID3D10Device* ownerDevice;
@@ -19,6 +23,9 @@ struct D3D10ContactState {
     ID3D10Texture2D* maskTexture;
     ID3D10RenderTargetView* maskRtv;
     ID3D10ShaderResourceView* maskSrv;
+    ID3D10Texture2D* blurTexture;
+    ID3D10RenderTargetView* blurRtv;
+    ID3D10ShaderResourceView* blurSrv;
     UINT width;
     UINT height;
     UINT maskWidth;
@@ -26,6 +33,7 @@ struct D3D10ContactState {
     DXGI_FORMAT format;
     ID3D10VertexShader* vs;
     ID3D10PixelShader* maskPs;
+    ID3D10PixelShader* blurPs;
     ID3D10PixelShader* applyPs;
     ID3D10SamplerState* pointSampler;
     ID3D10SamplerState* linearSampler;
@@ -42,16 +50,19 @@ struct EEContactConstants {
     float viewProj[16];
     float invViewProj[16];
     float c0[4];   /* x strength, y max distance, z thickness, w depth bias */
-    float c1[4];   /* x start offset, y steps, z unused, w debug mode */
-    float c2[4];   /* xyz toward light, w unused */
-    float c3[4];   /* xy 1/backbuffer, zw backbuffer size */
+    float c1[4];   /* x unused, y steps, z unused, w debug mode */
+    float c2[4];   /* xyz toward light, w fade start */
+    float c3[4];   /* xy 1/backbuffer, zw mask size */
     float c4[4];   /* x depth width, y depth height, z linear A, w linear B */
-    float c5[4];   /* xyz camera forward */
+    float c5[4];   /* xyz camera forward, w fade end */
     float c6[4];   /* xyz camera position */
 };
 
 void ReleaseD3D10ContactTargets() {
     D3D10ContactState& s = g_d3d10Contact;
+    if (s.blurSrv) { s.blurSrv->Release(); s.blurSrv = NULL; }
+    if (s.blurRtv) { s.blurRtv->Release(); s.blurRtv = NULL; }
+    if (s.blurTexture) { s.blurTexture->Release(); s.blurTexture = NULL; }
     if (s.maskSrv) { s.maskSrv->Release(); s.maskSrv = NULL; }
     if (s.maskRtv) { s.maskRtv->Release(); s.maskRtv = NULL; }
     if (s.maskTexture) { s.maskTexture->Release(); s.maskTexture = NULL; }
@@ -69,6 +80,7 @@ void ReleaseD3D10ContactAll() {
     ReleaseD3D10ContactTargets();
     if (s.vs) { s.vs->Release(); s.vs = NULL; }
     if (s.maskPs) { s.maskPs->Release(); s.maskPs = NULL; }
+    if (s.blurPs) { s.blurPs->Release(); s.blurPs = NULL; }
     if (s.applyPs) { s.applyPs->Release(); s.applyPs = NULL; }
     if (s.pointSampler) { s.pointSampler->Release(); s.pointSampler = NULL; }
     if (s.linearSampler) { s.linearSampler->Release(); s.linearSampler = NULL; }
@@ -113,6 +125,15 @@ bool CreateD3D10ContactStates(D3D10DeviceEntry* entry) {
                                      sizeof(kD3D10ContactMaskPS), &s.maskPs))) {
             s.failed = true;
             Log(EE_LEVEL_WARN, "display: D3D10 contact shadows: mask pixel "
+                "shader creation failed; contact shadows disabled");
+            return false;
+        }
+    }
+    if (!s.blurPs) {
+        if (!realPS || FAILED(realPS(device, kD3D10ContactBlurPS,
+                                     sizeof(kD3D10ContactBlurPS), &s.blurPs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 contact shadows: blur pixel "
                 "shader creation failed; contact shadows disabled");
             return false;
         }
@@ -200,7 +221,8 @@ bool EnsureD3D10ContactTargets(D3D10DeviceEntry* entry, UINT width,
     const UINT maskWidth = (width + 1) / 2;
     const UINT maskHeight = (height + 1) / 2;
     if (s.colorCopy && s.colorCopySrv && s.maskTexture && s.maskRtv &&
-        s.maskSrv && s.width == width && s.height == height &&
+        s.maskSrv && s.blurTexture && s.blurRtv && s.blurSrv &&
+        s.width == width && s.height == height &&
         s.maskWidth == maskWidth && s.maskHeight == maskHeight &&
         s.format == format) {
         return true;
@@ -244,6 +266,18 @@ bool EnsureD3D10ContactTargets(D3D10DeviceEntry* entry, UINT width,
         FAILED(device->CreateShaderResourceView(s.maskTexture, NULL,
                                                 &s.maskSrv)) || !s.maskSrv) {
         Log(EE_LEVEL_WARN, "display: D3D10 contact shadows: occlusion mask "
+            "creation failed (%ux%u)", maskWidth, maskHeight);
+        ReleaseD3D10ContactTargets();
+        return false;
+    }
+    md.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&md, NULL, &s.blurTexture)) ||
+        !s.blurTexture ||
+        FAILED(device->CreateRenderTargetView(s.blurTexture, NULL,
+                                              &s.blurRtv)) || !s.blurRtv ||
+        FAILED(device->CreateShaderResourceView(s.blurTexture, NULL,
+                                                &s.blurSrv)) || !s.blurSrv) {
+        Log(EE_LEVEL_WARN, "display: D3D10 contact shadows: blur mask "
             "creation failed (%ux%u)", maskWidth, maskHeight);
         ReleaseD3D10ContactTargets();
         return false;
@@ -326,14 +360,13 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
         ((g_visuals.contactThickness > 500.0f) ? 500.0f : g_visuals.contactThickness);
     const float bias = (g_visuals.contactBias < 0.0f) ? 0.0f :
         ((g_visuals.contactBias > 50.0f) ? 50.0f : g_visuals.contactBias);
+    float fadeStart = g_visuals.contactFadeStart;
+    if (fadeStart < 50.0f) fadeStart = 50.0f;
+    float fadeEnd = g_visuals.contactFadeEnd;
+    if (fadeEnd < fadeStart + 50.0f) fadeEnd = fadeStart + 50.0f;
     int steps = g_visuals.contactSteps;
     if (steps < 2) steps = 2;
     if (steps > 48) steps = 48;
-    const float stepLen = maxDist / (float)steps;
-    float startOffset = bias * 0.75f;
-    if (startOffset < stepLen * 0.35f) {
-        startOffset = stepLen * 0.35f;
-    }
 
     EEContactConstants k;
     ZeroMemory(&k, sizeof(k));
@@ -343,13 +376,14 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
     k.c0[1] = maxDist;
     k.c0[2] = thickness;
     k.c0[3] = bias;
-    k.c1[0] = startOffset;
+    k.c1[0] = 0.0f;
     k.c1[1] = (float)steps;
     k.c1[2] = 0.0f;
     k.c1[3] = (float)debugMode;
     k.c2[0] = d.towardLight[0];
     k.c2[1] = d.towardLight[1];
     k.c2[2] = d.towardLight[2];
+    k.c2[3] = fadeStart;
     k.c3[0] = 1.0f / (float)bbDesc.Width;
     k.c3[1] = 1.0f / (float)bbDesc.Height;
     k.c3[2] = (float)c.maskWidth;
@@ -361,6 +395,7 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
     k.c5[0] = d.forward[0];
     k.c5[1] = d.forward[1];
     k.c5[2] = d.forward[2];
+    k.c5[3] = fadeEnd;
     k.c6[0] = d.camPos[0];
     k.c6[1] = d.camPos[1];
     k.c6[2] = d.camPos[2];
@@ -437,7 +472,16 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
     device->OMSetRenderTargets(1, &c.maskRtv, NULL);
     device->Draw(3, 0);
 
-    /* Pass 2: full-resolution apply over the copied scene colour. */
+    /* Pass 2: half-resolution depth-aware bilateral blur. Switch the render
+       target before binding the mask SRV: binding an SRV whose resource is
+       still an active render target makes D3D10 silently null the SRV slot. */
+    device->OMSetRenderTargets(1, &c.blurRtv, NULL);
+    device->PSSetShader(c.blurPs);
+    ID3D10ShaderResourceView* blurSrvs[2] = { c.maskSrv, d.copySrv };
+    device->PSSetShaderResources(0, 2, blurSrvs);
+    device->Draw(3, 0);
+
+    /* Pass 3: full-resolution depth-aware apply over the copied scene colour. */
     D3D10_VIEWPORT vp;
     vp.TopLeftX = 0;
     vp.TopLeftY = 0;
@@ -446,14 +490,11 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
     device->RSSetViewports(1, &vp);
-    /* Unbind the mask RTV before binding its SRV: binding an SRV whose
-       resource is still an active render target makes D3D10 silently null
-       the SRV slot (the target must be switched first). */
     device->OMSetRenderTargets(1, &bbRtv, NULL);
     device->PSSetShader(c.applyPs);
     ID3D10SamplerState* samplers[2] = { c.pointSampler, c.linearSampler };
     device->PSSetSamplers(0, 2, samplers);
-    ID3D10ShaderResourceView* srvs[3] = { c.colorCopySrv, c.maskSrv,
+    ID3D10ShaderResourceView* srvs[3] = { c.colorCopySrv, c.blurSrv,
                                           d.copySrv };
     device->PSSetShaderResources(0, 3, srvs);
     device->Draw(3, 0);
@@ -502,10 +543,11 @@ void RunD3D10ContactShadows(IDXGISwapChain* swapChain) {
     if (!c.loggedActive && debugMode == 0) {
         c.loggedActive = true;
         Log(EE_LEVEL_INFO, "display: D3D10 contact shadows active: screen-"
-            "space ray march toward the sun at %ux%u (mask %ux%u, strength="
-            "%.2f distance=%.1f thickness=%.1f bias=%.2f steps=%d; before "
-            "SMAA and the HUD overlay)", bbDesc.Width, bbDesc.Height,
-            c.maskWidth, c.maskHeight, strength, maxDist, thickness, bias,
-            steps);
+            "space ray march toward the sun at %ux%u (mask %ux%u + depth-"
+            "aware blur, strength=%.2f distance=%.1f thickness=%.1f "
+            "bias=%.2f fade=%.0f..%.0f steps=%d; before SMAA and the HUD "
+            "overlay)", bbDesc.Width, bbDesc.Height, c.maskWidth,
+            c.maskHeight, strength, maxDist, thickness, bias, fadeStart,
+            fadeEnd, steps);
     }
 }

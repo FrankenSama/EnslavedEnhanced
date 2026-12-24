@@ -236,6 +236,8 @@ struct VisualSettings {
     float contactDistance;   /* contact ray length in world units */
     float contactThickness;  /* occluder thickness window in world units */
     float contactBias;       /* depth bias / normal offset in world units */
+    float contactFadeStart;  /* distance fade start in world units (cm) */
+    float contactFadeEnd;    /* distance fade end in world units (cm) */
     int   contactSteps;      /* ray-march samples per pixel */
     int   contactDebug;      /* 0 off, 1 occlusion mask, 2 linear depth, 3 normals */
 };
@@ -247,7 +249,8 @@ VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.
                              (float)EE_PCSS_DEFAULT_MIN_RADIUS,
                              (float)EE_PCSS_DEFAULT_MAX_RADIUS,
                              (float)EE_PCSS_DEFAULT_SEARCH_RADIUS,
-                             0, 0.70f, 40.0f, 20.0f, 1.5f, 20, 0 };
+                             0, 0.70f, 40.0f, 20.0f, 1.5f, 1500.0f, 2000.0f,
+                             20, 0 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -558,6 +561,18 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.contactBias = (float)atof(buffer);
     if (g_visuals.contactBias < 0.0f) g_visuals.contactBias = 0.0f;
     if (g_visuals.contactBias > 20.0f) g_visuals.contactBias = 20.0f;
+    GetPrivateProfileStringA("Visuals", "ContactFadeStart", "1500", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactFadeStart = (float)atof(buffer);
+    if (g_visuals.contactFadeStart < 100.0f) g_visuals.contactFadeStart = 100.0f;
+    if (g_visuals.contactFadeStart > 20000.0f) g_visuals.contactFadeStart = 20000.0f;
+    GetPrivateProfileStringA("Visuals", "ContactFadeEnd", "2000", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactFadeEnd = (float)atof(buffer);
+    if (g_visuals.contactFadeEnd < 200.0f) g_visuals.contactFadeEnd = 200.0f;
+    if (g_visuals.contactFadeEnd > 20000.0f) g_visuals.contactFadeEnd = 20000.0f;
+    if (g_visuals.contactFadeEnd < g_visuals.contactFadeStart + 100.0f)
+        g_visuals.contactFadeEnd = g_visuals.contactFadeStart + 100.0f;
     g_visuals.contactSteps = GetPrivateProfileIntA(
         "Visuals", "ContactSteps", 20, g_visualsIniPath.c_str());
     if (g_visuals.contactSteps < 4) g_visuals.contactSteps = 4;
@@ -5440,6 +5455,9 @@ const char* kDefaultVisualsIni =
     "ContactThickness=20\r\n"
     "; Depth bias and normal offset in world units, 0.0-20.0.\r\n"
     "ContactBias=1.5\r\n"
+    "; Distance fade-out start/end in world units (cm); 0 beyond ContactFadeEnd.\r\n"
+    "ContactFadeStart=1500\r\n"
+    "ContactFadeEnd=2000\r\n"
     "; Ray-march samples per mask pixel, 4-48.\r\n"
     "ContactSteps=20\r\n"
     "; Debug view: 0 = off, 1 = occlusion mask, 2 = linear depth, 3 = normals.\r\n"
@@ -5737,7 +5755,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         "postAA=%d shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
         "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f contact=%d "
         "contactStrength=%.2f contactDist=%.1f contactThick=%.1f "
-        "contactBias=%.2f contactSteps=%d contactDebug=%d",
+        "contactBias=%.2f contactFade=%.0f..%.0f contactSteps=%d "
+        "contactDebug=%d",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
         g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
         g_visuals.shadowRadius,
@@ -5746,7 +5765,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius,
         g_visuals.contactShadows, g_visuals.contactStrength,
         g_visuals.contactDistance, g_visuals.contactThickness,
-        g_visuals.contactBias, g_visuals.contactSteps,
+        g_visuals.contactBias, g_visuals.contactFadeStart,
+        g_visuals.contactFadeEnd, g_visuals.contactSteps,
         g_visuals.contactDebug);
 
     /* The engine asks for its viewport size before it creates the device - the

@@ -1,15 +1,19 @@
-/* ---- D3D10 shared scene depth, camera and light capture (Wave 2, F-295) ----
-   The native D3D10 renderer stores the scene depth in the alpha channel of
-   its full-size R16G16B16A16_FLOAT scene colour target (alpha = 1 / linear
-   view W, the same encoding the engine's DOF and motion-blur shaders decode
-   through MinZ_MaxZRatio); the D3D depth buffer is cleared again before the
-   post chain and its R24G8 shader resource view reads back zero under DXVK.
-   This module copies the scene colour target right before the engine clears
-   the main scene depth (the second clear of the frame, after the scene
-   passes) and converts the alpha channel into the device-Z value the depth
-   buffer would hold, stored in a shared R32_FLOAT texture. Depth-dependent
-   visual passes (true contact shadows now, depth of field later) sample that
-   copy at Present through the helpers in tools/shadercompile/ee_scene_depth.hlsl.
+/* ---- D3D10 shared scene depth, camera and light capture (Wave 2, F-295; F-297) ----
+   The main scene depth is snapshotted right before the engine clears it (the
+   second ClearDepthStencilView of the frame, after the scene passes) into a
+   shared R32_FLOAT device-Z texture that depth-dependent visual passes sample
+   at Present through tools/shadercompile/ee_scene_depth.hlsl.
+   Primary source (F-297): the real main scene depth resource (R24G8_TYPELESS,
+   viewed as R24_UNORM_X8_TYPELESS), copied by a full-res draw. The F-295 probe
+   reported zero because it bound the depth SRV while the scene DSV was still
+   active; switching OM to the copy target (DSV unbound) first makes direct
+   sampling and CopyResource read valid 24-bit depth under DXVK 3.2.
+   Fallback (MSAA / unsupported formats): the engine's scene-colour alpha.
+   EncodeFloatW stores alpha = DepthMul + DepthAdd / W; for this infinite-far
+   projection that is alpha = linearB - deviceZ (NOT 1/W: the F-295 decode
+   multiplied alpha by linearA again, shrinking the decoded world ~10x and
+   making every world-unit parameter ~10x too large). The corrected fallback
+   decodes deviceZ = linearB - alpha.
 
    The main view-projection, camera basis and directional light direction come
    from the engine's constant-buffer uploads already observed for the water-
@@ -19,9 +23,10 @@
      - 2560-byte global shader-constants buffer: -PreViewTranslation at byte
        offset 128 and the directional light travel direction at byte offset
        176 (x, y, z; world Z up).
-   The depth capture works for 1x and MSAA scene targets (MSAA is resolved
-   before the alpha conversion); the depth-dependent passes stay off unless
-   enabled and fail open when the view or light data is unavailable. */
+   Single-sample scene depth uses the raw R24 depth buffer; MSAA targets fall
+   back to the resolved scene-colour alpha converted with linearA/linearB.
+   The depth-dependent passes stay off unless enabled and fail open when the
+   view or light data is unavailable. */
 
 #include "d3d10_depth_data.inc"
 
@@ -31,6 +36,8 @@ struct D3D10SceneDepthState {
     ID3D10ShaderResourceView* hdrCopySrv;
     ID3D10Resource* hdrSrcResource;
     ID3D10ShaderResourceView* hdrSrcSrv;
+    ID3D10Resource* depthSrcResource;
+    ID3D10ShaderResourceView* depthSrcSrv;
     ID3D10Texture2D* copyTexture;
     ID3D10RenderTargetView* copyRtv;
     ID3D10ShaderResourceView* copySrv;
@@ -38,12 +45,15 @@ struct D3D10SceneDepthState {
     UINT height;
     ID3D10VertexShader* vs;
     ID3D10PixelShader* ps;
+    ID3D10PixelShader* psRaw;
+    bool usingRawDepth;
     ID3D10SamplerState* pointSampler;
     ID3D10RasterizerState* raster;
     ID3D10DepthStencilState* depth;
     ID3D10Buffer* params;
     bool failed;
     bool loggedActive;
+    bool loggedLight;
     bool loggedUnsupported;
     /* Per-frame captured view data, valid when serial == g_d3d10FrameSerial. */
     bool valid;
@@ -247,6 +257,8 @@ void ReleaseD3D10SceneDepthTargets() {
     if (s.copySrv) { s.copySrv->Release(); s.copySrv = NULL; }
     if (s.copyRtv) { s.copyRtv->Release(); s.copyRtv = NULL; }
     if (s.copyTexture) { s.copyTexture->Release(); s.copyTexture = NULL; }
+    if (s.depthSrcSrv) { s.depthSrcSrv->Release(); s.depthSrcSrv = NULL; }
+    if (s.depthSrcResource) { s.depthSrcResource->Release(); s.depthSrcResource = NULL; }
     if (s.hdrCopySrv) { s.hdrCopySrv->Release(); s.hdrCopySrv = NULL; }
     if (s.hdrCopy) { s.hdrCopy->Release(); s.hdrCopy = NULL; }
     if (s.hdrSrcSrv) { s.hdrSrcSrv->Release(); s.hdrSrcSrv = NULL; }
@@ -260,13 +272,17 @@ void ReleaseD3D10SceneDepthAll() {
     ReleaseD3D10SceneDepthTargets();
     if (s.vs) { s.vs->Release(); s.vs = NULL; }
     if (s.ps) { s.ps->Release(); s.ps = NULL; }
+    if (s.psRaw) { s.psRaw->Release(); s.psRaw = NULL; }
     if (s.pointSampler) { s.pointSampler->Release(); s.pointSampler = NULL; }
     if (s.raster) { s.raster->Release(); s.raster = NULL; }
     if (s.depth) { s.depth->Release(); s.depth = NULL; }
     if (s.params) { s.params->Release(); s.params = NULL; }
     s.ownerDevice = NULL;
     s.failed = false;
+    s.loggedActive = false;
+    s.loggedLight = false;
     s.loggedUnsupported = false;
+    s.usingRawDepth = false;
     s.valid = false;
     s.viewValid = false;
     s.lightValid = false;
@@ -316,6 +332,17 @@ bool CreateD3D10SceneDepthStates(D3D10DeviceEntry* entry) {
             Log(EE_LEVEL_WARN, "display: D3D10 scene depth: copy pixel shader "
                 "creation failed; depth copy disabled");
             return false;
+        }
+    }
+    if (!s.psRaw) {
+        if (realPS && SUCCEEDED(realPS(device, kD3D10DepthCopyRawPS,
+                                       sizeof(kD3D10DepthCopyRawPS),
+                                       &s.psRaw)) && s.psRaw) {
+            /* raw depth source available */
+        } else {
+            s.psRaw = NULL;
+            Log(EE_LEVEL_WARN, "display: D3D10 scene depth: raw depth copy "
+                "pixel shader creation failed; using scene alpha fallback");
         }
     }
     if (!s.pointSampler) {
@@ -448,7 +475,8 @@ bool EnsureD3D10SceneDepthHdrCopy(D3D10DeviceEntry* entry, UINT width,
     return true;
 }
 
-/* Returns an SRV holding the engine scene colour target (alpha = 1/W). Prefers
+/* Returns an SRV holding the engine scene colour target (alpha = linearA/W =
+   linearB - deviceZ) for the MSAA/unsupported fallback. Prefers
    sampling the target directly; resolves/copies to hdrCopy for MSAA targets or
    targets created without the shader-resource bind flag. Caller holds
    g_inD3D10InternalCall when the device is touched. */
@@ -491,6 +519,73 @@ ID3D10ShaderResourceView* PrepareD3D10SceneHdrSource(
     return s.hdrCopySrv;
 }
 
+/* Returns an SRV over the engine's main scene depth resource (R24G8 typeless
+   viewed as R24_UNORM_X8_TYPELESS), cached per resource. Must be called after
+   the scene DSV has been unbound from OM: binding a depth SRV while its
+   resource is still the active DSV reads back zero under DXVK 3.2 (F-297). */
+ID3D10ShaderResourceView* PrepareD3D10SceneDepthRawSource(
+    D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
+    D3D10SceneDepthState& s = g_d3d10SceneDepth;
+    if (!entry || !entry->device || !dsv || !s.psRaw) {
+        return NULL;
+    }
+    ID3D10Resource* res = NULL;
+    dsv->GetResource(&res);
+    if (!res) {
+        return NULL;
+    }
+    if (s.depthSrcSrv && s.depthSrcResource == res) {
+        res->Release();
+        return s.depthSrcSrv;
+    }
+    ID3D10Texture2D* tex = NULL;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D10Texture2D), (void**)&tex)) ||
+        !tex) {
+        res->Release();
+        return NULL;
+    }
+    D3D10_TEXTURE2D_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    tex->GetDesc(&desc);
+    tex->Release();
+    if (desc.SampleDesc.Count != 1) {
+        res->Release();
+        return NULL;
+    }
+    DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
+    if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+        desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+        srvFmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    } else if (desc.Format == DXGI_FORMAT_R32_TYPELESS ||
+               desc.Format == DXGI_FORMAT_R32_FLOAT) {
+        srvFmt = DXGI_FORMAT_R32_FLOAT;
+    } else if (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
+               desc.Format == DXGI_FORMAT_R16_UNORM) {
+        srvFmt = DXGI_FORMAT_R16_UNORM;
+    }
+    if (srvFmt == DXGI_FORMAT_UNKNOWN) {
+        res->Release();
+        return NULL;
+    }
+    D3D10_SHADER_RESOURCE_VIEW_DESC sd;
+    ZeroMemory(&sd, sizeof(sd));
+    sd.Format = srvFmt;
+    sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ID3D10ShaderResourceView* srv = NULL;
+    if (FAILED(entry->device->CreateShaderResourceView(res, &sd, &srv)) ||
+        !srv) {
+        res->Release();
+        return NULL;
+    }
+    if (s.depthSrcSrv) s.depthSrcSrv->Release();
+    if (s.depthSrcResource) s.depthSrcResource->Release();
+    s.depthSrcResource = res;
+    s.depthSrcSrv = srv;
+    return srv;
+}
+
 bool D3D10SameDepthResource(ID3D10DepthStencilView* a,
                             ID3D10DepthStencilView* b) {
     if (!a || !b) {
@@ -529,7 +624,7 @@ void RunD3D10SceneDepthCapture(D3D10DeviceEntry* entry) {
     }
 
     /* Compute the main-view reconstruction parameters before the copy so the
-       alpha -> device Z conversion can use the linearization constants. */
+       alpha fallback decode and depth linearization share the same constants. */
     float invViewProj[16];
     float forward[3] = { 0, 0, 0 };
     float linearA = 0.0f;
@@ -580,12 +675,6 @@ void RunD3D10SceneDepthCapture(D3D10DeviceEntry* entry) {
     ZeroMemory(&hdesc, sizeof(hdesc));
     hdr->GetDesc(&hdesc);
     g_inD3D10InternalCall = true;
-    ID3D10ShaderResourceView* hdrSourceSrv =
-        PrepareD3D10SceneHdrSource(entry, hdr, hdesc);
-    if (!hdrSourceSrv) {
-        g_inD3D10InternalCall = false;
-        return;
-    }
 
     ID3D10RenderTargetView* savedRTVs[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
     ZeroMemory(savedRTVs, sizeof(savedRTVs));
@@ -644,15 +733,29 @@ void RunD3D10SceneDepthCapture(D3D10DeviceEntry* entry) {
     device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     device->GSSetShader(NULL);
     device->VSSetShader(s.vs);
-    device->PSSetShader(s.ps);
-    device->PSSetSamplers(0, 1, &s.pointSampler);
-    device->PSSetShaderResources(0, 1, &hdrSourceSrv);
-    device->PSSetConstantBuffers(0, 1, &s.params);
     device->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
     device->OMSetDepthStencilState(s.depth, 0);
     device->RSSetState(s.raster);
+    /* Switch OM before binding any source SRV: a depth SRV bound while its
+       resource is still the active scene DSV reads back zero under DXVK
+       (F-297); the F-295 probe bound it too early. */
     device->OMSetRenderTargets(1, &s.copyRtv, NULL);
-    device->Draw(3, 0);
+
+    ID3D10ShaderResourceView* rawSrv =
+        PrepareD3D10SceneDepthRawSource(entry, entry->mainSceneDsv);
+    const bool useRaw = (rawSrv != NULL);
+    ID3D10ShaderResourceView* hdrSourceSrv = NULL;
+    if (!useRaw) {
+        hdrSourceSrv = PrepareD3D10SceneHdrSource(entry, hdr, hdesc);
+    }
+    ID3D10ShaderResourceView* srcSrv = useRaw ? rawSrv : hdrSourceSrv;
+    if (srcSrv) {
+        device->PSSetShader(useRaw ? s.psRaw : s.ps);
+        device->PSSetSamplers(0, 1, &s.pointSampler);
+        device->PSSetConstantBuffers(0, 1, &s.params);
+        device->PSSetShaderResources(0, 1, &srcSrv);
+        device->Draw(3, 0);
+    }
 
     if (savedRTVCount > 0) {
         device->OMSetRenderTargets(savedRTVCount, savedRTVs, savedDSV);
@@ -690,13 +793,17 @@ void RunD3D10SceneDepthCapture(D3D10DeviceEntry* entry) {
     if (savedSRV) savedSRV->Release();
     if (savedCB) savedCB->Release();
 
+    if (!srcSrv) {
+        return;
+    }
+    s.usingRawDepth = useRaw;
+
     /* Capture the main view data for this frame. */
     s.valid = true;
     s.serial = g_d3d10FrameSerial;
     s.srcWidth = s.width;
     s.srcHeight = s.height;
     s.viewValid = viewOk;
-    s.lightValid = false;
     memcpy(s.viewProj, g_d3d10MainViewProj, sizeof(s.viewProj));
     memcpy(s.invViewProj, invViewProj, sizeof(s.invViewProj));
     memcpy(s.forward, forward, sizeof(s.forward));
@@ -714,20 +821,24 @@ void RunD3D10SceneDepthCapture(D3D10DeviceEntry* entry) {
         s.lightValid = true;
     }
     /* If this frame's histogram had no clear winner, keep the previous
-       frame's captured light direction instead of dropping the effect. */
+       frame's captured light direction and s.lightValid instead of dropping
+       the effect for a frame (which flickered); D3D10DepthEndFrame resets
+       only the per-frame histogram. */
     if (!s.loggedActive) {
         s.loggedActive = true;
         Log(EE_LEVEL_INFO, "display: D3D10 scene depth: shared R32_FLOAT copy "
-            "active at %ux%u (scene alpha 1/W -> device Z, %ux MSAA source, "
-            "view %s, light %s)", s.width, s.height,
+            "active at %ux%u (%s -> device Z, %ux MSAA source, view %s, "
+            "light %s)", s.width, s.height,
+            s.usingRawDepth ? "raw depth SRV" : "scene alpha fallback",
             entry->mainHdrSampleDesc.Count, s.viewValid ? "ok" : "missing",
             s.lightValid ? "ok" : "missing");
-        if (s.viewValid && s.lightValid) {
-            Log(EE_LEVEL_INFO, "display: D3D10 shared depth: toward-light "
-                "(%.3f, %.3f, %.3f) [%u samples], W=%.2f/(%.3f-z)",
-                s.towardLight[0], s.towardLight[1], s.towardLight[2],
-                lightSamples, s.linearA, s.linearB);
-        }
+    }
+    if (s.viewValid && s.lightValid && !s.loggedLight) {
+        s.loggedLight = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 shared depth: toward-light "
+            "(%.3f, %.3f, %.3f) [%u samples], W=%.2f/(%.3f-z)",
+            s.towardLight[0], s.towardLight[1], s.towardLight[2],
+            lightSamples, s.linearA, s.linearB);
     }
 }
 
