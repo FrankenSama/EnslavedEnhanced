@@ -203,6 +203,10 @@ typedef void (STDMETHODCALLTYPE *PSSetShader10Fn)(ID3D10Device*,
 typedef void (STDMETHODCALLTYPE *UpdateSubresource10Fn)(
     ID3D10Device*, ID3D10Resource*, UINT, const D3D10_BOX*, const void*, UINT,
     UINT);
+typedef void (STDMETHODCALLTYPE *RSSetState10Fn)(
+    ID3D10Device*, ID3D10RasterizerState*);
+typedef HRESULT (STDMETHODCALLTYPE *CreateRasterizerState10Fn)(
+    ID3D10Device*, const D3D10_RASTERIZER_DESC*, ID3D10RasterizerState**);
 typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
 const int kVtable10DrawIndexed            = 8;
@@ -216,8 +220,10 @@ const int kVtable10ResizeBuffers          = 13;
 const int kVtable10OMSetRenderTargets     = 24;
 const int kVtable10OMSetBlendState        = 25;
 const int kVtable10OMSetDepthStencilState = 26;
+const int kVtable10RSSetState             = 29;
 const int kVtable10UpdateSubresource         = 34;
 const int kVtable10CheckMultisampleQualityLevels = 91;
+const int kVtable10CreateRasterizerState     = 85;
 const int kVtable10CreateSamplerState        = 86;
 const int kVtable10CreateRenderTargetView    = 76;
 const int kVtable10CreateVertexShader        = 79;
@@ -255,6 +261,7 @@ PSSetSamplers10Fn g_realD3D10PSSetSamplers = NULL;
 VSSetSamplers10Fn g_realD3D10VSSetSamplers = NULL;
 GSSetSamplers10Fn g_realD3D10GSSetSamplers = NULL;
 UpdateSubresource10Fn g_realD3D10UpdateSubresource = NULL;
+RSSetState10Fn g_realD3D10RSSetState = NULL;
 /* Main-menu reflection material pixel shader (hash 92CC63D1) and its live
    frame offset, driven by hudscale's F10 "Frame up / down" slider. */
 ID3D10PixelShader* g_menuReflectPS = NULL;
@@ -290,6 +297,14 @@ struct D3D10Overlay {
     bool usedThisFrame;
 };
 
+/* Water-reflection near-plane clip fix (F-290): the mirrored capture view
+   swaps the engine's DepthClipEnable=FALSE rasterizer states for cached
+   DepthClipEnable=TRUE twins. */
+struct D3D10WaterClipRaster {
+    D3D10_RASTERIZER_DESC desc;
+    ID3D10RasterizerState* state;
+};
+
 struct D3D10DeviceEntry {
     ID3D10Device* device;
     OMSetRenderTargets10Fn omSetRenderTargets;
@@ -308,6 +323,8 @@ struct D3D10DeviceEntry {
     PSSetShader10Fn psSetShader;
     PSSetSamplers10Fn psSetSamplers;
     UpdateSubresource10Fn updateSubresource;
+    RSSetState10Fn rsSetState;
+    CreateRasterizerState10Fn createRasterizerState;
     VSSetSamplers10Fn vsSetSamplers;
     GSSetSamplers10Fn gsSetSamplers;
     ID3D10PixelShader* currentPixelShader;
@@ -356,6 +373,16 @@ struct D3D10DeviceEntry {
     bool passRedirectFromC7b4;
     int redirectMode; /* 0 = none, 1 = canvas (no depth), 2 = holo/UI (depth) */
     bool loggedHoloRedirect;
+    /* Water-reflection near-plane clip fix (F-290). The mirrored capture
+       view uploads a view-projection matrix with negative determinant into
+       the 96-byte VSOffsetConstants buffer; while that view is active the
+       engine's DepthClipEnable=FALSE rasterizer states are replaced by
+       DepthClipEnable=TRUE twins so near/underwater geometry does not smear
+       across rt_waterRef2. */
+    bool waterReflectionView;
+    bool loggedWaterReflectionClip;
+    D3D10WaterClipRaster waterClipRasters[32];
+    int waterClipRasterCount;
 };
 bool g_d3d10InHudRedirect = false;
 int g_d3d10BlendLogs = 0;
@@ -3085,6 +3112,96 @@ HRESULT STDMETHODCALLTYPE D3D10CreateRenderTargetViewDetour(
     return real(device, resource, use, view);
 }
 
+/* ---- water-reflection near-plane clip fix (F-290) ------------------------
+   The engine's D3D10 rasterizer states are created with DepthClipEnable=FALSE.
+   When the planar water reflection is captured, its mirrored view camera sits
+   underwater and the large support pillar right at the near plane is not
+   clipped; it smears across the whole 1024x1024 rt_waterRef2 capture as a
+   vertical bar that shows up as a dark streak in the water. The mirrored
+   capture view is the only view that uploads a VSOffsetConstants matrix with
+   a negative determinant (the main view is positive). While that view is
+   active, RSSetState swaps the engine's clip-less states for cached
+   DepthClipEnable=TRUE twins; the main scene keeps its original states. */
+float D3D10MatrixDet4(const float* m) {
+    const float a00 = m[0],  a01 = m[1],  a02 = m[2],  a03 = m[3];
+    const float a10 = m[4],  a11 = m[5],  a12 = m[6],  a13 = m[7];
+    const float a20 = m[8],  a21 = m[9],  a22 = m[10], a23 = m[11];
+    const float a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    return a00 * (a11 * (a22 * a33 - a23 * a32) -
+                  a12 * (a21 * a33 - a23 * a31) +
+                  a13 * (a21 * a32 - a22 * a31))
+         - a01 * (a10 * (a22 * a33 - a23 * a32) -
+                  a12 * (a20 * a33 - a23 * a30) +
+                  a13 * (a20 * a32 - a22 * a30))
+         + a02 * (a10 * (a21 * a33 - a23 * a31) -
+                  a11 * (a20 * a33 - a23 * a30) +
+                  a13 * (a20 * a31 - a21 * a30))
+         - a03 * (a10 * (a21 * a32 - a22 * a31) -
+                  a11 * (a20 * a32 - a22 * a30) +
+                  a12 * (a20 * a31 - a21 * a30));
+}
+
+ID3D10RasterizerState* D3D10GetWaterClipRasterizer(
+    D3D10DeviceEntry* entry, ID3D10RasterizerState* state) {
+    if (!entry || !state || !entry->createRasterizerState) {
+        return NULL;
+    }
+    D3D10_RASTERIZER_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    state->GetDesc(&desc);
+    if (desc.DepthClipEnable) {
+        return NULL;
+    }
+    for (int i = 0; i < entry->waterClipRasterCount; ++i) {
+        if (memcmp(&entry->waterClipRasters[i].desc, &desc,
+                   sizeof(desc)) == 0) {
+            return entry->waterClipRasters[i].state;
+        }
+    }
+    if (entry->waterClipRasterCount >=
+        (int)(sizeof(entry->waterClipRasters) /
+              sizeof(entry->waterClipRasters[0]))) {
+        return NULL;
+    }
+    const D3D10_RASTERIZER_DESC original = desc;
+    desc.DepthClipEnable = TRUE;
+    ID3D10RasterizerState* twin = NULL;
+    if (FAILED(entry->createRasterizerState(entry->device, &desc, &twin)) ||
+        !twin) {
+        return NULL;
+    }
+    D3D10WaterClipRaster& slot =
+        entry->waterClipRasters[entry->waterClipRasterCount++];
+    slot.desc = original;
+    slot.state = twin;
+    return twin;
+}
+
+void STDMETHODCALLTYPE D3D10RSSetStateDetour(
+    ID3D10Device* device, ID3D10RasterizerState* rasterizerState) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    RSSetState10Fn real = (entry && entry->rsSetState)
+        ? entry->rsSetState : g_realD3D10RSSetState;
+    if (!real) {
+        return;
+    }
+    if (entry && entry->waterReflectionView && !g_inD3D10InternalCall &&
+        rasterizerState) {
+        ID3D10RasterizerState* clipped =
+            D3D10GetWaterClipRasterizer(entry, rasterizerState);
+        if (clipped) {
+            rasterizerState = clipped;
+            if (!entry->loggedWaterReflectionClip) {
+                entry->loggedWaterReflectionClip = true;
+                Log(EE_LEVEL_INFO, "display: D3D10 water reflection: "
+                    "near-plane clipping enabled for the mirrored capture "
+                    "view (DepthClipEnable=True)");
+            }
+        }
+    }
+    real(device, rasterizerState);
+}
+
 void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
     ID3D10Device* device, ID3D10Resource* dst, UINT dstSubresource,
     const D3D10_BOX* box, const void* srcData, UINT srcRowPitch,
@@ -3100,6 +3217,25 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
         (const void*)dst == (const void*)g_menuCbShadow.buffer) {
         memcpy(g_menuCbShadow.data, srcData, g_menuCbShadow.bytes);
     }
+    /* The engine uploads the 96-byte VSOffsetConstants buffer with both
+       pitches set to its byte width (96); texture rows carry a depth pitch of
+       0, so this also guarantees 96 readable bytes at srcData. */
+    if (entry && !g_inD3D10InternalCall && srcData &&
+        srcRowPitch == 96 && (srcDepthPitch == 96 || srcDepthPitch == 0)) {
+        float cb[24];
+        memcpy(cb, srcData, sizeof(cb));
+        /* VSOffsetConstants: 4x4 ViewProjectionMatrix, padding, then
+           PreViewTranslation (x, y, z, 1). Only that layout is inspected. */
+        if (cb[16] == 0.0f && cb[17] == 0.0f && cb[18] == 0.0f &&
+            cb[19] == 1.0f && cb[23] == 1.0f) {
+            const float det = D3D10MatrixDet4(cb);
+            if (det > 1e-6f) {
+                entry->waterReflectionView = false;
+            } else if (det < -1e-6f) {
+                entry->waterReflectionView = true;
+            }
+        }
+    }
 }
 
 #include "d3d10_visuals.inc"
@@ -3113,6 +3249,7 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
 void* g_d3d10PrevOMSetRenderTargets = NULL;
 void* g_d3d10PrevOMSetBlendState = NULL;
 void* g_d3d10PrevOMSetDepthStencilState = NULL;
+void* g_d3d10PrevRSSetState = NULL;
 void* g_d3d10PrevUpdateSubresource = NULL;
 void* g_d3d10PrevDrawIndexed = NULL;
 void* g_d3d10PrevDraw = NULL;
@@ -3137,6 +3274,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (!vtable) {
         return;
     }
+    /* Kept unwrapped for the water-reflection clip twins; not a hooked slot. */
+    entry->createRasterizerState =
+        (CreateRasterizerState10Fn)vtable[kVtable10CreateRasterizerState];
     struct SlotHook {
         int slot;
         void* detour;
@@ -3154,6 +3294,8 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10OMSetDepthStencilStateDetour,
           &g_d3d10PrevOMSetDepthStencilState,
           (void**)&entry->omSetDepthStencilState },
+        { kVtable10RSSetState, (void*)&D3D10RSSetStateDetour,
+          &g_d3d10PrevRSSetState, (void**)&entry->rsSetState },
         { kVtable10UpdateSubresource,
           (void*)&D3D10UpdateSubresourceDetour,
           &g_d3d10PrevUpdateSubresource,
@@ -3225,6 +3367,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevOMSetDepthStencilState) {
         g_realD3D10OMSetDepthStencilState = entry->omSetDepthStencilState;
+    }
+    if (g_d3d10PrevRSSetState) {
+        g_realD3D10RSSetState = entry->rsSetState;
     }
     if (g_d3d10PrevUpdateSubresource) {
         g_realD3D10UpdateSubresource = entry->updateSubresource;
