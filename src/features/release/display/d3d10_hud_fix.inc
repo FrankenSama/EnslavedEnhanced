@@ -2471,9 +2471,9 @@ HRESULT STDMETHODCALLTYPE D3D10CheckMultisampleQualityLevelsDetour(
     /* The engine picks its D3D10 scene-target sample count from the highest
        quality-reporting sample count up to MonkeyEngine.ini MaxMultisamples.
        Reporting zero quality levels above the cap (D3D10MaxMsaa, also edited
-       from the F10 Display tab: 1 = off/default, 2/4/8 = cap, 0 = engine
-       stock) makes the native D3D10 renderer create 1x targets by default and
-       caps the cost at 2x/4x/8x when the player enables it. */
+       from the F10 Visuals tab under Supersampling: 1 = off/default, 2/4/8 =
+       cap, 0 = engine stock) makes the native D3D10 renderer create 1x targets
+       by default and caps the cost at 2x/4x/8x when the player enables it. */
     const int cap = g_settings.d3d10MaxMsaa;
     if (cap > 0 && SUCCEEDED(hr) && qualityLevels &&
         sampleCount > (UINT)cap) {

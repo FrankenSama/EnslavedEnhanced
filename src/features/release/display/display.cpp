@@ -5306,7 +5306,7 @@ const char* kDefaultIni =
     "MassiveLodHighDetail=1\r\n"
     "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
     "D3D10HudFix=1\r\n"
-    "; Native D3D10 MSAA sample cap: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock; also in the F10 Display tab (next launch).\r\n"
+    "; Native D3D10 MSAA sample cap: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock; also in the F10 Visuals tab under Supersampling (next launch).\r\n"
     "D3D10MaxMsaa=1\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"

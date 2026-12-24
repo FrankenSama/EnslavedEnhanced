@@ -82,7 +82,7 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
   scene occlusion, while Chapter 3/5 scene smoke stays in the HDR target. Set
   `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. Native D3D10 MSAA is
   capped to 1x by default for smooth 4K performance; choose **Off / 2x / 4x / 8x** in the F10
-  **Display > Anti-aliasing > MSAA** row or set `[Display] D3D10MaxMsaa=1/2/4/8` in `display.ini`
+  **Visuals > Supersampling > Anti-aliasing > MSAA** row or set `[Display] D3D10MaxMsaa=1/2/4/8` in `display.ini`
   (`0` = engine stock; applies on the next launch, requires `D3D10HudFix=1`). The DXVK loader
   raises `MonkeyEngine.ini` `MaxMultisamples` to the requested cap when it is lower, so fresh
   configs still honour the selection. D3D9 runs never load D3D10/DXGI or install the D3D10

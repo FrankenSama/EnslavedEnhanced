@@ -1482,21 +1482,6 @@ void DrawDisplayPage() {
     Hint(Tr("0 x 0 = the game's choice. With a gamepad, focus a field and "
             "press left/right to adjust it; A edits the number."));
 
-    SectionHeader(Tr("Anti-aliasing"));
-    const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
-    const int msaaSamples[] = { 1, 2, 4, 8 };
-    int msaaIndex = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (msaaSamples[i] == g_displayValues.d3d10MaxMsaa) {
-            msaaIndex = i;
-        }
-    }
-    if (RowCombo(Tr("MSAA"), &msaaIndex, msaaItems, 4, "")) {
-        g_displayValues.d3d10MaxMsaa = msaaSamples[msaaIndex];
-    }
-    Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
-            "Applies on the next launch."));
-
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
     static char saveNote[256] = "";
     if (BlueButton(Tr("Save display settings"))) {
@@ -1624,9 +1609,25 @@ void DrawVisualsPage() {
                 linearScale);
     Hint(scaleNote);
 
-    if (g_backend != kPanelBackendDx10) {
-        /* D3D9 fallback only: the D3D10 renderer has native MSAA, controlled
-           from the Display tab's D3D10MaxMsaa setting. */
+    if (g_backend == kPanelBackendDx10) {
+        /* Native D3D10 MSAA, directly under SSAA: stored in display.ini
+           [Display] D3D10MaxMsaa (1/2/4/8) and applied on the next launch. */
+        SectionHeader(Tr("Anti-aliasing"));
+        const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
+        const int msaaSamples[] = { 1, 2, 4, 8 };
+        int msaaIndex = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (msaaSamples[i] == g_displayValues.d3d10MaxMsaa) {
+                msaaIndex = i;
+            }
+        }
+        if (RowCombo(Tr("MSAA"), &msaaIndex, msaaItems, 4, "")) {
+            g_displayValues.d3d10MaxMsaa = msaaSamples[msaaIndex];
+        }
+        Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
+                "Applies on the next launch."));
+    } else {
+        /* D3D9 fallback only: offscreen world MSAA via visuals.ini. */
         SectionHeader(Tr("MSAA (experimental)"));
         const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
         const int msaaSamples[] = { 0, 2, 4, 8 };
