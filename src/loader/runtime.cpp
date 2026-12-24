@@ -350,6 +350,40 @@ bool FindUserMonkeyEngineIni(std::string* out) {
     return true;
 }
 
+bool WriteUserMonkeyEngineIni(const std::string& config,
+                              const std::string& text, const char* context) {
+    const std::string temp = config + ".ee-" +
+        std::to_string((unsigned long)GetCurrentProcessId()) + ".tmp";
+    const DWORD originalAttributes = GetFileAttributesA(config.c_str());
+    const bool wasReadOnly =
+        originalAttributes != INVALID_FILE_ATTRIBUTES &&
+        (originalAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(),
+                           originalAttributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool replaced = WriteWholeFile(temp, text);
+    if (replaced &&
+        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
+                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
+        replaced = MoveFileExA(temp.c_str(), config.c_str(),
+                               MOVEFILE_REPLACE_EXISTING |
+                               MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!replaced) {
+        DeleteFileA(temp.c_str());
+        if (wasReadOnly) {
+            SetFileAttributesA(config.c_str(), originalAttributes);
+        }
+        EE_LOG_WARN("%s: could not write %s", context, config.c_str());
+        return false;
+    }
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(), originalAttributes);
+    }
+    return true;
+}
+
 void ApplyD3D10Renderer() {
     std::string config;
     if (!FindUserMonkeyEngineIni(&config)) {
@@ -459,37 +493,160 @@ void ApplyD3D10Renderer() {
         return;
     }
 
-    const std::string temp = config + ".ee-" +
-        std::to_string((unsigned long)GetCurrentProcessId()) + ".tmp";
-    const DWORD originalAttributes = GetFileAttributesA(config.c_str());
-    const bool wasReadOnly =
-        originalAttributes != INVALID_FILE_ATTRIBUTES &&
-        (originalAttributes & FILE_ATTRIBUTE_READONLY) != 0;
-    if (wasReadOnly) {
-        SetFileAttributesA(config.c_str(),
-                           originalAttributes & ~FILE_ATTRIBUTE_READONLY);
-    }
-    bool replaced = WriteWholeFile(temp, text);
-    if (replaced &&
-        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
-                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
-        replaced = MoveFileExA(temp.c_str(), config.c_str(),
-                               MOVEFILE_REPLACE_EXISTING |
-                               MOVEFILE_WRITE_THROUGH) != FALSE;
-    }
-    if (!replaced) {
-        DeleteFileA(temp.c_str());
-        if (wasReadOnly) {
-            SetFileAttributesA(config.c_str(), originalAttributes);
-        }
-        EE_LOG_WARN("d3d10: could not write %s", config.c_str());
+    if (!WriteUserMonkeyEngineIni(config, text, "d3d10")) {
         return;
-    }
-    if (wasReadOnly) {
-        SetFileAttributesA(config.c_str(), originalAttributes);
     }
     EE_LOG_INFO("d3d10: AllowD3D10=True applied before the engine started "
                 "(native D3D10 renderer)");
+}
+
+/* ---------------------------------------------------------------------------
+   D3D10 MSAA sample floor
+
+   The engine chooses its D3D10 scene-target sample count from the quality
+   levels reported up to MonkeyEngine.ini [SystemSettings] MaxMultisamples.
+   display.ini's D3D10MaxMsaa is only a ceiling on top of that, so a stock
+   config with MaxMultisamples=1 would stay 1x even with D3D10MaxMsaa=4.
+   Before the engine reads the config, raise MaxMultisamples to the requested
+   cap when needed (never lower it). This only applies while display.ini's
+   D3D10 HUD fix is enabled, because the cap and the sample-matched overlays
+   live in that hook path.
+   --------------------------------------------------------------------------- */
+void ApplyD3D10MsaaSampleFloor(const std::string& dataDir) {
+    const std::string displayIni = dataDir + "\\plugins\\display.ini";
+    if (!FileExists(displayIni)) {
+        return;
+    }
+    if (GetPrivateProfileIntA("Display", "Enabled", 1, displayIni.c_str()) == 0 ||
+        GetPrivateProfileIntA("Display", "D3D10HudFix", 1,
+                              displayIni.c_str()) == 0) {
+        return;
+    }
+    const int requested = (int)GetPrivateProfileIntA(
+        "Display", "D3D10MaxMsaa", 1, displayIni.c_str());
+    if (requested != 2 && requested != 4 && requested != 8) {
+        return;
+    }
+
+    std::string config;
+    if (!FindUserMonkeyEngineIni(&config)) {
+        EE_LOG_WARN("d3d10 msaa: could not locate the user MonkeyEngine.ini");
+        return;
+    }
+    std::string text;
+    if (!ReadWholeFile(config, text)) {
+        EE_LOG_WARN("d3d10 msaa: could not read %s", config.c_str());
+        return;
+    }
+
+    static const char kSection[] = "[SystemSettings]";
+    static const char kKey[] = "MaxMultisamples=";
+    const size_t keyLength = sizeof(kKey) - 1;
+    bool inSystemSettings = false;
+    bool found = false;
+    unsigned current = 0;
+    bool changed = false;
+    size_t insertAt = std::string::npos;
+    std::string lineEnding = "\r\n";
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) {
+            eol = text.size();
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && text[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        size_t first = pos;
+        while (first < contentEnd &&
+               (text[first] == ' ' || text[first] == '\t')) {
+            ++first;
+        }
+        const size_t trimmedLength = contentEnd - first;
+        if (trimmedLength > 0 && text[first] == '[') {
+            inSystemSettings =
+                trimmedLength == sizeof(kSection) - 1 &&
+                _strnicmp(text.c_str() + first, kSection,
+                          sizeof(kSection) - 1) == 0;
+            if (inSystemSettings && insertAt == std::string::npos) {
+                insertAt = (eol < text.size()) ? eol + 1 : text.size();
+                if (eol > pos && text[eol - 1] == '\r') {
+                    lineEnding = "\r\n";
+                } else if (eol < text.size()) {
+                    lineEnding = "\n";
+                }
+            }
+        } else if (inSystemSettings && trimmedLength >= keyLength &&
+                   _strnicmp(text.c_str() + first, kKey, keyLength) == 0) {
+            found = true;
+            size_t valueStart = first + keyLength;
+            size_t valueEnd = contentEnd;
+            while (valueStart < valueEnd &&
+                   (text[valueStart] == ' ' || text[valueStart] == '\t')) {
+                ++valueStart;
+            }
+            while (valueEnd > valueStart &&
+                   (text[valueEnd - 1] == ' ' || text[valueEnd - 1] == '\t')) {
+                --valueEnd;
+            }
+            unsigned parsed = 0;
+            bool digits = valueStart < valueEnd;
+            for (size_t i = valueStart; i < valueEnd; ++i) {
+                if (text[i] < '0' || text[i] > '9') {
+                    digits = false;
+                    break;
+                }
+                parsed = parsed * 10u + (unsigned)(text[i] - '0');
+            }
+            current = digits ? parsed : 0;
+            if (current < (unsigned)requested) {
+                char number[16];
+                _snprintf_s(number, sizeof(number), _TRUNCATE, "%d", requested);
+                text.replace(valueStart, valueEnd - valueStart, number);
+                changed = true;
+            }
+            break;
+        }
+        if (eol == std::string::npos) {
+            break;
+        }
+        pos = eol + 1;
+    }
+
+    if (!found) {
+        char line[64];
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%d", kKey, requested);
+        if (insertAt == std::string::npos) {
+            if (!text.empty() && text.back() != '\n') {
+                text += lineEnding;
+            }
+            text += kSection;
+            text += lineEnding;
+            text += line;
+            text += lineEnding;
+        } else {
+            text.insert(insertAt, std::string(line) + lineEnding);
+        }
+        changed = true;
+    }
+
+    if (!changed) {
+        EE_LOG_INFO("d3d10 msaa: MaxMultisamples=%u already covers "
+                    "D3D10MaxMsaa=%d", current, requested);
+        return;
+    }
+    if (!WriteUserMonkeyEngineIni(config, text, "d3d10 msaa")) {
+        return;
+    }
+    if (found) {
+        EE_LOG_INFO("d3d10 msaa: MaxMultisamples=%u -> %d in the user "
+                    "MonkeyEngine.ini for D3D10MaxMsaa=%d", current, requested,
+                    requested);
+    } else {
+        EE_LOG_INFO("d3d10 msaa: MaxMultisamples=%d added to the user "
+                    "MonkeyEngine.ini for D3D10MaxMsaa=%d", requested, requested);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1484,6 +1641,7 @@ DWORD WINAPI InitThread(LPVOID parameter) {
        the engine reads MonkeyEngine.ini, so a normal Steam launch (no launch
        options) always starts on D3D10 -> DXVK -> Vulkan. */
     ApplyD3D10Renderer();
+    ApplyD3D10MsaaSampleFloor(dataDir);
 
     /* Before anything else reads the engine config: make the panel's subtitle
        font choice the value the engine loads on this launch. */

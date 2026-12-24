@@ -954,6 +954,18 @@ bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, D3D10Overlay& overlay,
         Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: LDR overlay ready %ux%u (1x)",
             width, height);
     }
+    if (!canvas) {
+        const int cap = g_settings.d3d10MaxMsaa;
+        if (cap > 1 && (int)sampleDesc.Count < cap) {
+            static bool warnedBelowCap = false;
+            if (!warnedBelowCap) {
+                warnedBelowCap = true;
+                Log(EE_LEVEL_WARN, "display: D3D10 MSAA: engine picked %ux although "
+                    "D3D10MaxMsaa=%d - MonkeyEngine.ini MaxMultisamples is lower "
+                    "than the cap", sampleDesc.Count, cap);
+            }
+        }
+    }
     return true;
 }
 
@@ -2458,10 +2470,10 @@ HRESULT STDMETHODCALLTYPE D3D10CheckMultisampleQualityLevelsDetour(
         : E_FAIL;
     /* The engine picks its D3D10 scene-target sample count from the highest
        quality-reporting sample count up to MonkeyEngine.ini MaxMultisamples.
-       Reporting zero quality levels above the cap (default 1 = no MSAA) makes
-       the native D3D10 renderer create 1x targets, so the overlay, the scene
-       and the DSV all stay 1x and the 4K 8x MSAA bandwidth cost is gone.
-       D3D10MaxMsaa=0 leaves the engine's stock choice alone. */
+       Reporting zero quality levels above the cap (D3D10MaxMsaa, also edited
+       from the F10 Display tab: 1 = off/default, 2/4/8 = cap, 0 = engine
+       stock) makes the native D3D10 renderer create 1x targets by default and
+       caps the cost at 2x/4x/8x when the player enables it. */
     const int cap = g_settings.d3d10MaxMsaa;
     if (cap > 0 && SUCCEEDED(hr) && qualityLevels &&
         sampleCount > (UINT)cap) {

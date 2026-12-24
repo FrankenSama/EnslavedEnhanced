@@ -182,7 +182,7 @@ struct Settings {
     bool     massiveLodHighDetail;   /* keep Massive-LOD buildings in high detail at all distances */
     bool     d3d10HudFix;            /* redirect the D3D10 HDR canvas pass to an LDR overlay */
     unsigned msaa;                   /* force this many samples on the swap chain; 0 = game's choice */
-    int      d3d10MaxMsaa;           /* cap D3D10 MSAA samples; 1 = off (default), 0 = engine stock */
+    int      d3d10MaxMsaa;           /* 1 = off (default), 2/4/8 = sample cap, 0 = engine stock */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
@@ -5306,7 +5306,7 @@ const char* kDefaultIni =
     "MassiveLodHighDetail=1\r\n"
     "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
     "D3D10HudFix=1\r\n"
-    "; Cap the native D3D10 renderer's MSAA sample count: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock.\r\n"
+    "; Native D3D10 MSAA sample cap: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock; also in the F10 Display tab (next launch).\r\n"
     "D3D10MaxMsaa=1\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
@@ -5353,7 +5353,7 @@ const char* kDefaultVisualsIni =
     "\r\n"
     "; Internal render resolution as a percent of output pixels, 100-400 (applies on the next launch).\r\n"
     "Supersampling=100\r\n"
-    "; Offscreen world MSAA sample count: 0 = off, 2/4/8 = samples (experimental; enabling needs a restart).\r\n"
+    "; D3D9 fallback offscreen world MSAA: 0 = off, 2/4/8 = samples (experimental; restart; D3D10 uses display.ini D3D10MaxMsaa).\r\n"
     "MSAA=0\r\n"
     "\r\n"
     "; 1 = enable the bloom pass; 0 = off.\r\n"
@@ -5529,10 +5529,15 @@ void LoadSettings(const std::string& path) {
     g_settings.d3d10HudFix =
         GetPrivateProfileIntA("Display", "D3D10HudFix", 1, ini) != 0;
 
-    g_settings.d3d10MaxMsaa =
+    const int d3d10MaxMsaa =
         (int)GetPrivateProfileIntA("Display", "D3D10MaxMsaa", 1, ini);
-    if (g_settings.d3d10MaxMsaa < 0) {
+    if (d3d10MaxMsaa != 0 && d3d10MaxMsaa != 1 && d3d10MaxMsaa != 2 &&
+        d3d10MaxMsaa != 4 && d3d10MaxMsaa != 8) {
+        Log(EE_LEVEL_WARN, "display: D3D10MaxMsaa=%d is not one of 0/1/2/4/8 - "
+            "using 1 (off)", d3d10MaxMsaa);
         g_settings.d3d10MaxMsaa = 1;
+    } else {
+        g_settings.d3d10MaxMsaa = d3d10MaxMsaa;
     }
 
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
@@ -5610,6 +5615,12 @@ void LogSettings() {
         g_settings.d3d10HudFix
             ? "enabled (LDR overlay keeps the HUD out of the HDR tonemap; D3D10HudFix=1)"
             : "disabled (stock D3D10 HUD path; D3D10HudFix=0)");
+    if (!g_settings.d3d10HudFix && g_settings.d3d10MaxMsaa != 0 &&
+        g_settings.d3d10MaxMsaa != 1) {
+        Log(EE_LEVEL_WARN, "display: D3D10MaxMsaa=%d is inactive while "
+            "D3D10HudFix=0 (the D3D10 MSAA cap and overlays live in the HUD "
+            "fix hook path)", g_settings.d3d10MaxMsaa);
+    }
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");

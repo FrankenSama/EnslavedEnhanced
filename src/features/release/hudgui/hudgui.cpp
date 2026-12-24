@@ -366,6 +366,7 @@ struct DisplayValues {
     int vsync;        /* -1 leave, 0 off, 1 on */
     int keepResolutionOnReset;
     int keepEngineSize;
+    int d3d10MaxMsaa; /* 1 = off, 2/4/8 = D3D10 MSAA sample cap */
 };
 
 DisplayValues g_displayValues;
@@ -399,6 +400,14 @@ void LoadDisplayValues() {
     g_displayValues.keepResolutionOnReset =
         ReadDisplayKey("KeepResolutionOnReset", 1);
     g_displayValues.keepEngineSize = ReadDisplayKey("KeepEngineSize", 1);
+    g_displayValues.d3d10MaxMsaa = ReadDisplayKey("D3D10MaxMsaa", 1);
+    if (g_displayValues.d3d10MaxMsaa != 0 &&
+        g_displayValues.d3d10MaxMsaa != 1 &&
+        g_displayValues.d3d10MaxMsaa != 2 &&
+        g_displayValues.d3d10MaxMsaa != 4 &&
+        g_displayValues.d3d10MaxMsaa != 8) {
+        g_displayValues.d3d10MaxMsaa = 1;
+    }
     g_displayWritten = g_displayValues;
 }
 
@@ -428,6 +437,8 @@ void FlushDisplayValues() {
         WriteDisplayKey("KeepResolutionOnReset", g_displayValues.keepResolutionOnReset);
     if (g_displayValues.keepEngineSize != g_displayWritten.keepEngineSize)
         WriteDisplayKey("KeepEngineSize", g_displayValues.keepEngineSize);
+    if (g_displayValues.d3d10MaxMsaa != g_displayWritten.d3d10MaxMsaa)
+        WriteDisplayKey("D3D10MaxMsaa", g_displayValues.d3d10MaxMsaa);
     g_displayWritten = g_displayValues;
 }
 
@@ -1471,6 +1482,21 @@ void DrawDisplayPage() {
     Hint(Tr("0 x 0 = the game's choice. With a gamepad, focus a field and "
             "press left/right to adjust it; A edits the number."));
 
+    SectionHeader(Tr("Anti-aliasing"));
+    const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
+    const int msaaSamples[] = { 1, 2, 4, 8 };
+    int msaaIndex = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (msaaSamples[i] == g_displayValues.d3d10MaxMsaa) {
+            msaaIndex = i;
+        }
+    }
+    if (RowCombo(Tr("MSAA"), &msaaIndex, msaaItems, 4, "")) {
+        g_displayValues.d3d10MaxMsaa = msaaSamples[msaaIndex];
+    }
+    Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
+            "Applies on the next launch."));
+
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
     static char saveNote[256] = "";
     if (BlueButton(Tr("Save display settings"))) {
@@ -1598,21 +1624,25 @@ void DrawVisualsPage() {
                 linearScale);
     Hint(scaleNote);
 
-    SectionHeader(Tr("MSAA (experimental)"));
-    const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
-    const int msaaSamples[] = { 0, 2, 4, 8 };
-    int msaaIndex = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (msaaSamples[i] == g_visualValues.msaa) {
-            msaaIndex = i;
+    if (g_backend != kPanelBackendDx10) {
+        /* D3D9 fallback only: the D3D10 renderer has native MSAA, controlled
+           from the Display tab's D3D10MaxMsaa setting. */
+        SectionHeader(Tr("MSAA (experimental)"));
+        const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
+        const int msaaSamples[] = { 0, 2, 4, 8 };
+        int msaaIndex = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (msaaSamples[i] == g_visualValues.msaa) {
+                msaaIndex = i;
+            }
         }
+        if (RowCombo(Tr("Offscreen world MSAA"), &msaaIndex, msaaItems, 4, "load")) {
+            g_visualValues.msaa = msaaSamples[msaaIndex];
+        }
+        Hint(Tr("Multisamples the world render target before the post chain. "
+                "The pair is built once: enabling needs a restart, off is live. "
+                "MSAA shifts depth at geometric edges (AO/fog/shadows)."));
     }
-    if (RowCombo(Tr("Offscreen world MSAA"), &msaaIndex, msaaItems, 4, "load")) {
-        g_visualValues.msaa = msaaSamples[msaaIndex];
-    }
-    Hint(Tr("Multisamples the world render target before the post chain. "
-            "The pair is built once: enabling needs a restart, off is live. "
-            "MSAA shifts depth at geometric edges (AO/fog/shadows)."));
 
     SectionHeader(Tr("Bloom"));
     bool bloom = g_visualValues.bloomEnabled != 0;
