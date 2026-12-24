@@ -374,6 +374,7 @@ DisplayValues g_displayWritten;
 
 int g_frameLock = 0;
 int g_frameMaxFps = 60;
+int g_frameMaxFpsWritten = 60;
 
 int ReadDisplayKey(const char* key, int fallback) {
     return GetPrivateProfileIntA("Display", key, fallback,
@@ -685,6 +686,21 @@ void LoadFrameValues() {
     if (g_frameMaxFps > 300) {
         g_frameMaxFps = 300;
     }
+    g_frameMaxFpsWritten = g_frameMaxFps;
+}
+
+void FlushFrameValues(bool force) {
+    if (g_frameMaxFps == g_frameMaxFpsWritten) {
+        return;
+    }
+    static DWORD last = 0;
+    const DWORD now = GetTickCount();
+    if (!force && now - last < 120) {
+        return;
+    }
+    last = now;
+    WriteFramecapKey("Cap", "MaxFps", g_frameMaxFps);
+    g_frameMaxFpsWritten = g_frameMaxFps;
 }
 
 /* ---- panel state ---------------------------------------------------------- */
@@ -2522,6 +2538,7 @@ void DrawPanel() {
     FlushHudValues(!g_open);
     FlushDisplayValues();
     FlushVisualValues(!g_open);
+    FlushFrameValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -2591,6 +2608,7 @@ void ApplyPanelOpen(bool open) {
         FlushHudValues(true);   /* do not lose the last drag */
         FlushDisplayValues();
         FlushVisualValues(true);
+        FlushFrameValues(true);
     }
     g_open = open;
     SetCursorVisible(!open);
@@ -3719,6 +3737,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         FlushHudValues(true);
         FlushDisplayValues();
         FlushVisualValues(true);
+        FlushFrameValues(true);
         SetCursorVisible(true);
     }
     if (dx10) {

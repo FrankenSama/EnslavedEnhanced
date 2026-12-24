@@ -7,6 +7,10 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the DX9-edition feature set ported to D3D10. It is not a public release; the shipped main build is 0.5.1 (D3D9/D3D10 native).
 
+### Framerate lock target fix (2026-12-24, F-288)
+
+- **F10 Display > Frame rate > Target FPS now applies live:** the slider only updated `g_frameMaxFps` in memory and never wrote `[Cap] MaxFps` to `framecap.ini`; only the Lock frame rate checkbox wrote `LockFps`, so enabling the lock kept reusing the last saved target (the owner's 72 FPS). Added `FlushFrameValues()` (throttled 120 ms while dragging, forced on panel close) writing `MaxFps`. Verified live: lock on at 72 -> `cap ON at 72 FPS (manual lock)`, changing the slider wrote `MaxFps=141` and the log showed `cap ON at 141 FPS (manual lock)`, then `MaxFps=112` / `cap ON at 112 FPS`; 0 warnings/errors, owner `framecap.ini` restored (LockFps=0, MaxFps=72). Evidence: `research/artifacts/framecap-target-fix-20261224/`.
+
 ### Native D3D10 MSAA under SSAA in the F10 Visuals tab (2026-12-24, F-287)
 
 - **F10 Visuals > Supersampling > Anti-aliasing > MSAA (Off / 2x / 4x / 8x):** exposes the game's native D3D10 renderer MSAA (already present in the engine and capped by `CheckMultisampleQualityLevels`), writing `[Display] D3D10MaxMsaa` (`1`/`2`/`4`/`8`; `0` remains an ini-only engine-stock value). Default stays Off (`1`) for 4K performance; the setting applies on the next launch. The old D3D9 offscreen "MSAA (experimental)" section in the Visuals tab is replaced by this native D3D10 section and kept only for the D3D9 fallback.
