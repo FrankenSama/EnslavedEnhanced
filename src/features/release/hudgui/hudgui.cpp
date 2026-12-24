@@ -453,6 +453,7 @@ struct VisualValues {
     float saturation;
     int msaa;
     int renderScale;
+    int postAA;
     int bloomEnabled;
     float bloomThreshold;
     float bloomKnee;
@@ -466,8 +467,8 @@ struct VisualValues {
     float shadowPCSSMaxRadius;
     float shadowPCSSSearchRadius;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -490,6 +491,8 @@ void LoadVisualValues() {
     }
     g_visualValues.renderScale = GetPrivateProfileIntA(
         "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
+    g_visualValues.postAA = GetPrivateProfileIntA(
+        "Visuals", "PostAA", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     g_visualValues.bloomEnabled = GetPrivateProfileIntA("Visuals", "Bloom", 1,
                                                         g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "BloomThreshold", "1.15", buffer,
@@ -571,6 +574,13 @@ void FlushVisualValues(bool force) {
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
                     g_visualValues.renderScale);
         WritePrivateProfileStringA("Visuals", "Supersampling", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.postAA != g_visualWritten.postAA) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.postAA);
+        WritePrivateProfileStringA("Visuals", "PostAA", text,
                                    g_visualsIniPath.c_str());
     }
     if (g_visualValues.bloomEnabled != g_visualWritten.bloomEnabled) {
@@ -1610,6 +1620,13 @@ void DrawVisualsPage() {
         }
         Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
                 "Applies on the next launch."));
+        bool postAA = g_visualValues.postAA != 0;
+        if (RowCheckbox(Tr("Post-AA (CMAA)"), &postAA, "live")) {
+            g_visualValues.postAA = postAA ? 1 : 0;
+        }
+        Hint(Tr("Smooths remaining jagged edges in screen space after "
+                "tonemapping. Off = stock; on costs a little GPU time, "
+                "especially at 4K with supersampling. Live."));
     } else {
         /* D3D9 fallback only: offscreen world MSAA via visuals.ini. */
         SectionHeader(Tr("MSAA (experimental)"));

@@ -397,6 +397,8 @@ void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
 void UpdateD3D10LiveMipBias();
 void RunD3D10ShadowBlur(D3D10DeviceEntry* entry);
 bool IsD3D10WorldShadowShader(ID3D10PixelShader* shader);
+void RunD3D10PostAA(IDXGISwapChain* swapChain);
+void ReleaseD3D10PostAATargets();
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -2209,6 +2211,7 @@ HudGuiRender10Fn ResolveHudGuiRender10() {
 HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
                                               UINT syncInterval, UINT flags) {
     if (!g_inD3D10InternalCall) {
+        RunD3D10PostAA(swapChain);
         CompositeD3D10Overlay(swapChain);
         HudGuiRender10Fn hudGuiRender = ResolveHudGuiRender10();
         if (hudGuiRender) {
@@ -2234,6 +2237,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
 }
 
 void ReleaseD3D10SwapChainReferences() {
+    ReleaseD3D10PostAATargets();
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         D3D10DeviceEntry* entry = &g_d3d10Devices[i];
         if (!entry->device) {
@@ -3239,6 +3243,7 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
 }
 
 #include "d3d10_visuals.inc"
+#include "d3d10_postaa.inc"
 
 /* The D3D10 device vtable is hooked instead of the method code: under DXVK
    + ReShade the device object is ReShade's wrapper, whose vtable entries are

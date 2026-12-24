@@ -204,6 +204,7 @@ struct VisualSettings {
     float saturation;
     unsigned msaa;          /* offscreen world MSAA: 0 off, 2/4/8 samples */
     unsigned renderScale;   /* percent of total pixels; >100 = SSAA */
+    int postAA;             /* native D3D10 present-time CMAA post-AA */
     int bloomEnabled;
     float bloomThreshold;
     float bloomKnee;
@@ -231,7 +232,7 @@ struct VisualSettings {
     float shadowPCSSMaxRadius; /* maximum PCF disk radius (shadow-map texels) */
     float shadowPCSSSearchRadius; /* blocker search radius (shadow-map texels) */
 };
-VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
                              0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1,
                              EE_PCSS_DEFAULT_ENABLED,
@@ -342,6 +343,8 @@ void ReadVisualsIni(bool force = false) {
     if (g_visuals.renderScale > 400) {
         g_visuals.renderScale = 400;
     }
+    g_visuals.postAA = GetPrivateProfileIntA("Visuals", "PostAA", 0,
+                                             g_visualsIniPath.c_str()) != 0;
 
     g_visuals.bloomEnabled =
         GetPrivateProfileIntA("Visuals", "Bloom", 1, g_visualsIniPath.c_str());
@@ -5327,6 +5330,8 @@ const char* kDefaultVisualsIni =
     "Supersampling=100\r\n"
     "; D3D9 fallback offscreen world MSAA: 0 = off, 2/4/8 = samples (experimental; restart; D3D10 uses display.ini D3D10MaxMsaa).\r\n"
     "MSAA=0\r\n"
+    "; 1 = native D3D10 post-AA (CMAA edge + blend passes at Present, before the HUD overlay); 0 = off.\r\n"
+    "PostAA=0\r\n"
     "\r\n"
     "; 1 = enable the bloom pass; 0 = off.\r\n"
     "Bloom=1\r\n"
@@ -5675,10 +5680,11 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     ReadVisualsIni();
     Log(EE_LEVEL_INFO,
         "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u "
-        "shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
+        "postAA=%d shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
         "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
-        g_visuals.saturation, g_visuals.msaa, g_visuals.shadowRadius,
+        g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
+        g_visuals.shadowRadius,
         g_visuals.shadowDenoise, g_visuals.shadowPCSS,
         g_visuals.shadowPCSSScale, g_visuals.shadowPCSSMinRadius,
         g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius);
