@@ -5330,7 +5330,7 @@ const char* kDefaultVisualsIni =
     "Supersampling=100\r\n"
     "; D3D9 fallback offscreen world MSAA: 0 = off, 2/4/8 = samples (experimental; restart; D3D10 uses display.ini D3D10MaxMsaa).\r\n"
     "MSAA=0\r\n"
-    "; 1 = native D3D10 post-AA (CMAA edge + blend passes at Present, before the HUD overlay); 0 = off.\r\n"
+    "; 1 = native D3D10 post-AA (SMAA 1x edge/weight/blend passes at Present, before the HUD overlay); 0 = off.\r\n"
     "PostAA=0\r\n"
     "\r\n"
     "; 1 = enable the bloom pass; 0 = off.\r\n"

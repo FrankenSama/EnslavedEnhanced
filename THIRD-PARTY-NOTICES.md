@@ -31,9 +31,24 @@ files are bundled.
 **DXVK 3.2 x32** DLLs (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`; see the DXVK section below) and
 this patch's own precompiled SM4 shader blobs under `EnslavedEnhanced\shaderinject10` (uber post,
 bloom gather, shadow projection, shadow-mask denoise, motion blur, Specular AA material map) plus the embedded SM4 shaders in `hudgui.asi`
-(`hudgui_d3d10_shaders.inc`) and `display.asi` (all original work compiled offline with fxc; no
-third-party shader code). The custom D3D10 ImGui renderer in `hudgui.cpp` is original work and
+(`hudgui_d3d10_shaders.inc`) and `display.asi` (original work compiled offline with fxc, except the
+optional post-AA pass described in the SMAA section below). The custom D3D10 ImGui renderer in `hudgui.cpp` is original work and
 does not modify Dear ImGui. ReShade is not bundled.
+
+## SMAA 1x (bundled in the optional D3D10 post-AA pass)
+
+- **Used by:** the optional `Post-AA (SMAA)` pass in `display.asi` (`d3d10_postaa.inc` / `d3d10_smaa_data.inc`).
+- **Location:** `src/third_party/smaa/LICENSE.txt` (licence); reference shader and precomputed
+  lookup textures from https://github.com/iryoku/smaa (SMAA.hlsl, AreaTex.h, SearchTex.h).
+- **Licence:** MIT. Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia,
+  Fernando Navarro, Diego Gutierrez. The MIT notice is reproduced in
+  `src/third_party/smaa/LICENSE.txt` and in the generated shader/data headers.
+- **Modifications:** the reference `SMAA.hlsl` is used with explicit sampler register bindings
+  (`LinearSampler` s0, `PointSampler` s1) and SMAA_PRESET_HIGH + luma edge detection; small
+  entry-point wrappers (`tools/shadercompile/ee_postaa_smaa.hlsl`) adapt it to the pass's
+  full-screen VS, compiled offline with fxc to SM4 (`EdgePS`, `WeightPS`, `NeighborhoodPS`).
+  The reference `AreaTex` (160x560 RG8) and `SearchTex` (64x16 R8) lookup textures are embedded
+  unchanged as byte arrays. The pass is off by default.
 
 ## Intel CMAA2 (research source only - not bundled)
 

@@ -1621,7 +1621,7 @@ void DrawVisualsPage() {
         Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
                 "Applies on the next launch."));
         bool postAA = g_visualValues.postAA != 0;
-        if (RowCheckbox(Tr("Post-AA (CMAA)"), &postAA, "live")) {
+        if (RowCheckbox(Tr("Post-AA (SMAA)"), &postAA, "live")) {
             g_visualValues.postAA = postAA ? 1 : 0;
         }
         Hint(Tr("Smooths remaining jagged edges in screen space after "
