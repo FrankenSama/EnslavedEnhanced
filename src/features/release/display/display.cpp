@@ -231,6 +231,13 @@ struct VisualSettings {
     float shadowPCSSMinRadius; /* minimum PCF disk radius (shadow-map texels) */
     float shadowPCSSMaxRadius; /* maximum PCF disk radius (shadow-map texels) */
     float shadowPCSSSearchRadius; /* blocker search radius (shadow-map texels) */
+    int   contactShadows;    /* D3D10 true screen-space contact shadows (off by default) */
+    float contactStrength;   /* contact shadow strength, 0..1 */
+    float contactDistance;   /* contact ray length in world units */
+    float contactThickness;  /* occluder thickness window in world units */
+    float contactBias;       /* depth bias / normal offset in world units */
+    int   contactSteps;      /* ray-march samples per pixel */
+    int   contactDebug;      /* 0 off, 1 occlusion mask, 2 linear depth, 3 normals */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
@@ -239,7 +246,8 @@ VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.
                              (float)EE_PCSS_DEFAULT_SCALE,
                              (float)EE_PCSS_DEFAULT_MIN_RADIUS,
                              (float)EE_PCSS_DEFAULT_MAX_RADIUS,
-                             (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+                             (float)EE_PCSS_DEFAULT_SEARCH_RADIUS,
+                             0, 0.70f, 40.0f, 20.0f, 1.5f, 20, 0 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -527,6 +535,37 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.shadowPCSSMinRadius = pcss.minRadius;
     g_visuals.shadowPCSSMaxRadius = pcss.maxRadius;
     g_visuals.shadowPCSSSearchRadius = pcss.searchRadius;
+    /* D3D10 true contact shadows (Wave 2, F-295; off by default, live). */
+    g_visuals.contactShadows = GetPrivateProfileIntA(
+        "Visuals", "ContactShadows", 0, g_visualsIniPath.c_str()) != 0;
+    GetPrivateProfileStringA("Visuals", "ContactStrength", "0.70", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactStrength = (float)atof(buffer);
+    if (g_visuals.contactStrength < 0.0f) g_visuals.contactStrength = 0.0f;
+    if (g_visuals.contactStrength > 1.0f) g_visuals.contactStrength = 1.0f;
+    GetPrivateProfileStringA("Visuals", "ContactDistance", "40", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactDistance = (float)atof(buffer);
+    if (g_visuals.contactDistance < 5.0f) g_visuals.contactDistance = 5.0f;
+    if (g_visuals.contactDistance > 300.0f) g_visuals.contactDistance = 300.0f;
+    GetPrivateProfileStringA("Visuals", "ContactThickness", "20", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactThickness = (float)atof(buffer);
+    if (g_visuals.contactThickness < 2.0f) g_visuals.contactThickness = 2.0f;
+    if (g_visuals.contactThickness > 200.0f) g_visuals.contactThickness = 200.0f;
+    GetPrivateProfileStringA("Visuals", "ContactBias", "1.5", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.contactBias = (float)atof(buffer);
+    if (g_visuals.contactBias < 0.0f) g_visuals.contactBias = 0.0f;
+    if (g_visuals.contactBias > 20.0f) g_visuals.contactBias = 20.0f;
+    g_visuals.contactSteps = GetPrivateProfileIntA(
+        "Visuals", "ContactSteps", 20, g_visualsIniPath.c_str());
+    if (g_visuals.contactSteps < 4) g_visuals.contactSteps = 4;
+    if (g_visuals.contactSteps > 48) g_visuals.contactSteps = 48;
+    g_visuals.contactDebug = GetPrivateProfileIntA(
+        "Visuals", "ContactDebug", 0, g_visualsIniPath.c_str());
+    if (g_visuals.contactDebug < 0) g_visuals.contactDebug = 0;
+    if (g_visuals.contactDebug > 3) g_visuals.contactDebug = 3;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -5389,7 +5428,22 @@ const char* kDefaultVisualsIni =
     "; PCSS maximum filter radius in shadow-map texels, 8-32 (keep near 18 with 32 taps).\r\n"
     "ShadowPCSSMaxRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_MAX_RADIUS) "\r\n"
     "; PCSS blocker-search disk radius in shadow-map texels, 4-32.\r\n"
-    "ShadowPCSSSearchRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_SEARCH_RADIUS) "\r\n";
+    "ShadowPCSSSearchRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_SEARCH_RADIUS) "\r\n"
+    "\r\n"
+    "; 1 = true screen-space contact shadows on the D3D10 renderer; 0 = off.\r\n"
+    "ContactShadows=0\r\n"
+    "; Contact shadow strength, 0.00-1.00.\r\n"
+    "ContactStrength=0.70\r\n"
+    "; Maximum contact ray length in world units, 5-300.\r\n"
+    "ContactDistance=40\r\n"
+    "; Occluder thickness window in world units, 2-200.\r\n"
+    "ContactThickness=20\r\n"
+    "; Depth bias and normal offset in world units, 0.0-20.0.\r\n"
+    "ContactBias=1.5\r\n"
+    "; Ray-march samples per mask pixel, 4-48.\r\n"
+    "ContactSteps=20\r\n"
+    "; Debug view: 0 = off, 1 = occlusion mask, 2 = linear depth, 3 = normals.\r\n"
+    "ContactDebug=0\r\n";
 
 void WriteDefaultVisualsIniIfMissing(const std::string& path) {
     if (path.empty()) {
@@ -5681,13 +5735,19 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     Log(EE_LEVEL_INFO,
         "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u "
         "postAA=%d shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
-        "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f",
+        "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f contact=%d "
+        "contactStrength=%.2f contactDist=%.1f contactThick=%.1f "
+        "contactBias=%.2f contactSteps=%d contactDebug=%d",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
         g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
         g_visuals.shadowRadius,
         g_visuals.shadowDenoise, g_visuals.shadowPCSS,
         g_visuals.shadowPCSSScale, g_visuals.shadowPCSSMinRadius,
-        g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius);
+        g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius,
+        g_visuals.contactShadows, g_visuals.contactStrength,
+        g_visuals.contactDistance, g_visuals.contactThickness,
+        g_visuals.contactBias, g_visuals.contactSteps,
+        g_visuals.contactDebug);
 
     /* The engine asks for its viewport size before it creates the device - the
        log shows the request about 28 ms earlier. Seed the decided size now so

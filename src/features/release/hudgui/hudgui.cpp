@@ -466,9 +466,14 @@ struct VisualValues {
     float shadowPCSSMinRadius;
     float shadowPCSSMaxRadius;
     float shadowPCSSSearchRadius;
+    int contactShadows;
+    float contactStrength;
+    float contactDistance;
+    float contactThickness;
+    float contactBias;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 0.70f, 40.0f, 20.0f, 1.5f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 0.70f, 40.0f, 20.0f, 1.5f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -530,6 +535,28 @@ void LoadVisualValues() {
     g_visualValues.shadowPCSSMinRadius = pcss.minRadius;
     g_visualValues.shadowPCSSMaxRadius = pcss.maxRadius;
     g_visualValues.shadowPCSSSearchRadius = pcss.searchRadius;
+    g_visualValues.contactShadows = GetPrivateProfileIntA(
+        "Visuals", "ContactShadows", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
+    GetPrivateProfileStringA("Visuals", "ContactStrength", "0.70", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.contactStrength = (float)atof(buffer);
+    if (g_visualValues.contactStrength < 0.0f) g_visualValues.contactStrength = 0.0f;
+    if (g_visualValues.contactStrength > 1.0f) g_visualValues.contactStrength = 1.0f;
+    GetPrivateProfileStringA("Visuals", "ContactDistance", "40", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.contactDistance = (float)atof(buffer);
+    if (g_visualValues.contactDistance < 5.0f) g_visualValues.contactDistance = 5.0f;
+    if (g_visualValues.contactDistance > 300.0f) g_visualValues.contactDistance = 300.0f;
+    GetPrivateProfileStringA("Visuals", "ContactThickness", "20", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.contactThickness = (float)atof(buffer);
+    if (g_visualValues.contactThickness < 2.0f) g_visualValues.contactThickness = 2.0f;
+    if (g_visualValues.contactThickness > 200.0f) g_visualValues.contactThickness = 200.0f;
+    GetPrivateProfileStringA("Visuals", "ContactBias", "1.5", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.contactBias = (float)atof(buffer);
+    if (g_visualValues.contactBias < 0.0f) g_visualValues.contactBias = 0.0f;
+    if (g_visualValues.contactBias > 20.0f) g_visualValues.contactBias = 20.0f;
     g_visualWritten = g_visualValues;
 }
 
@@ -636,6 +663,25 @@ void FlushVisualValues(bool force) {
         g_visualWritten.shadowPCSSSearchRadius) {
         WriteVisualFloat("ShadowPCSSSearchRadius",
                          g_visualValues.shadowPCSSSearchRadius);
+    }
+    if (g_visualValues.contactShadows != g_visualWritten.contactShadows) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.contactShadows);
+        WritePrivateProfileStringA("Visuals", "ContactShadows", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.contactStrength != g_visualWritten.contactStrength) {
+        WriteVisualFloat("ContactStrength", g_visualValues.contactStrength);
+    }
+    if (g_visualValues.contactDistance != g_visualWritten.contactDistance) {
+        WriteVisualFloat("ContactDistance", g_visualValues.contactDistance);
+    }
+    if (g_visualValues.contactThickness != g_visualWritten.contactThickness) {
+        WriteVisualFloat("ContactThickness", g_visualValues.contactThickness);
+    }
+    if (g_visualValues.contactBias != g_visualWritten.contactBias) {
+        WriteVisualFloat("ContactBias", g_visualValues.contactBias);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1681,6 +1727,22 @@ void DrawVisualsPage() {
             "max 18, search 18. With 32 PCF taps keep max around 18; larger "
             "values can show sparse-tap stipple."));
 
+    SectionHeader(Tr("Contact shadows"));
+    bool contact = g_visualValues.contactShadows != 0;
+    if (RowCheckbox(Tr("Enable contact shadows"), &contact, "live")) {
+        g_visualValues.contactShadows = contact ? 1 : 0;
+    }
+    Hint(Tr("Screen-space rays toward the sun darken contact areas and crevices the shadow map misses. Off by default; live."));
+    RowSliderFloat(Tr("Contact strength"), &g_visualValues.contactStrength,
+                   0.0f, 1.0f, "%.2f", "live");
+    RowSliderFloat(Tr("Contact distance"), &g_visualValues.contactDistance,
+                   10.0f, 120.0f, "%.0f", "live");
+    RowSliderFloat(Tr("Contact thickness"), &g_visualValues.contactThickness,
+                   5.0f, 80.0f, "%.0f", "live");
+    RowSliderFloat(Tr("Contact bias"), &g_visualValues.contactBias,
+                   0.0f, 10.0f, "%.1f", "live");
+    Hint(Tr("Distance and thickness use world units. Tuned defaults: strength 0.70, distance 40, thickness 20, bias 1.5."));
+
     SectionHeader(Tr("Texture"));
     RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
@@ -1709,6 +1771,11 @@ void DrawVisualsPage() {
         g_visualValues.shadowPCSSMinRadius = (float)EE_PCSS_DEFAULT_MIN_RADIUS;
         g_visualValues.shadowPCSSMaxRadius = (float)EE_PCSS_DEFAULT_MAX_RADIUS;
         g_visualValues.shadowPCSSSearchRadius = (float)EE_PCSS_DEFAULT_SEARCH_RADIUS;
+        g_visualValues.contactShadows = 0;
+        g_visualValues.contactStrength = 0.70f;
+        g_visualValues.contactDistance = 40.0f;
+        g_visualValues.contactThickness = 20.0f;
+        g_visualValues.contactBias = 1.5f;
     }
 }
 

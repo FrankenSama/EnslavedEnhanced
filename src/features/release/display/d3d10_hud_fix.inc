@@ -192,6 +192,9 @@ typedef HRESULT (STDMETHODCALLTYPE *CreateSamplerState10Fn)(
 typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetView10Fn)(
     ID3D10Device*, ID3D10Resource*, const D3D10_RENDER_TARGET_VIEW_DESC*,
     ID3D10RenderTargetView**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateTexture2D10Fn)(
+    ID3D10Device*, const D3D10_TEXTURE2D_DESC*, const D3D10_SUBRESOURCE_DATA*,
+    ID3D10Texture2D**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateVertexShader10Fn)(
     ID3D10Device*, const void*, SIZE_T, ID3D10VertexShader**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateGeometryShader10Fn)(
@@ -205,6 +208,8 @@ typedef void (STDMETHODCALLTYPE *UpdateSubresource10Fn)(
     UINT);
 typedef void (STDMETHODCALLTYPE *RSSetState10Fn)(
     ID3D10Device*, ID3D10RasterizerState*);
+typedef void (STDMETHODCALLTYPE *ClearDepthStencilView10Fn)(
+    ID3D10Device*, ID3D10DepthStencilView*, UINT, FLOAT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *CreateRasterizerState10Fn)(
     ID3D10Device*, const D3D10_RASTERIZER_DESC*, ID3D10RasterizerState**);
 typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
@@ -221,10 +226,12 @@ const int kVtable10OMSetRenderTargets     = 24;
 const int kVtable10OMSetBlendState        = 25;
 const int kVtable10OMSetDepthStencilState = 26;
 const int kVtable10RSSetState             = 29;
+const int kVtable10ClearDepthStencilView      = 36;
 const int kVtable10UpdateSubresource         = 34;
 const int kVtable10CheckMultisampleQualityLevels = 91;
 const int kVtable10CreateRasterizerState     = 85;
 const int kVtable10CreateSamplerState        = 86;
+const int kVtable10CreateTexture2D          = 73;
 const int kVtable10CreateRenderTargetView    = 76;
 const int kVtable10CreateVertexShader        = 79;
 const int kVtable10CreateGeometryShader      = 80;
@@ -253,6 +260,7 @@ DrawInstanced10Fn g_realD3D10DrawInstanced = NULL;
 CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 CreateSamplerState10Fn g_realD3D10CreateSamplerState = NULL;
 CreateRenderTargetView10Fn g_realD3D10CreateRenderTargetView = NULL;
+CreateTexture2D10Fn g_realD3D10CreateTexture2D = NULL;
 CreateVertexShader10Fn g_realD3D10CreateVertexShader = NULL;
 CreateGeometryShader10Fn g_realD3D10CreateGeometryShader = NULL;
 CreatePixelShader10Fn g_realD3D10CreatePixelShader = NULL;
@@ -262,6 +270,7 @@ VSSetSamplers10Fn g_realD3D10VSSetSamplers = NULL;
 GSSetSamplers10Fn g_realD3D10GSSetSamplers = NULL;
 UpdateSubresource10Fn g_realD3D10UpdateSubresource = NULL;
 RSSetState10Fn g_realD3D10RSSetState = NULL;
+ClearDepthStencilView10Fn g_realD3D10ClearDepthStencilView = NULL;
 /* Main-menu reflection material pixel shader (hash 92CC63D1) and its live
    frame offset, driven by hudscale's F10 "Frame up / down" slider. */
 ID3D10PixelShader* g_menuReflectPS = NULL;
@@ -317,6 +326,7 @@ struct D3D10DeviceEntry {
     CheckMultisampleQualityLevels10Fn checkMsaa;
     CreateSamplerState10Fn createSamplerState;
     CreateRenderTargetView10Fn createRenderTargetView;
+    CreateTexture2D10Fn createTexture2D;
     CreateVertexShader10Fn createVertexShader;
     CreateGeometryShader10Fn createGeometryShader;
     CreatePixelShader10Fn createPixelShader;
@@ -324,6 +334,7 @@ struct D3D10DeviceEntry {
     PSSetSamplers10Fn psSetSamplers;
     UpdateSubresource10Fn updateSubresource;
     RSSetState10Fn rsSetState;
+    ClearDepthStencilView10Fn clearDepthStencilView;
     CreateRasterizerState10Fn createRasterizerState;
     VSSetSamplers10Fn vsSetSamplers;
     GSSetSamplers10Fn gsSetSamplers;
@@ -352,6 +363,20 @@ struct D3D10DeviceEntry {
        stops matching a UI/hologram draw. */
     ID3D10RenderTargetView* engineRtv;
     ID3D10DepthStencilView* engineDsv;
+    /* Main scene depth (the full-resolution DSV bound with the full-size HDR
+       scene target): Wave 2 shared depth capture watches its pre-clear state. */
+    ID3D10DepthStencilView* mainSceneDsv;
+    UINT mainSceneDepthWidth;
+    UINT mainSceneDepthHeight;
+    bool mainSceneDepthDirty;
+    /* Latest full-size HDR scene colour target (the engine stores scene depth
+       in its alpha channel on the D3D10 renderer); used by the shared depth
+       capture as the readable depth source. */
+    ID3D10Texture2D* mainHdrTexture;
+    UINT mainHdrWidth;
+    UINT mainHdrHeight;
+    DXGI_FORMAT mainHdrFormat;
+    DXGI_SAMPLE_DESC mainHdrSampleDesc;
     bool engineTargetValid;
     bool engineTargetIsHdrFull;
     UINT engineTargetWidth;
@@ -399,6 +424,15 @@ void RunD3D10ShadowBlur(D3D10DeviceEntry* entry);
 bool IsD3D10WorldShadowShader(ID3D10PixelShader* shader);
 void RunD3D10PostAA(IDXGISwapChain* swapChain);
 void ReleaseD3D10PostAATargets();
+void RunD3D10ContactShadows(IDXGISwapChain* swapChain);
+void ReleaseD3D10ContactAll();
+void D3D10DepthOnConstantsUpload(const void* srcData, UINT srcRowPitch,
+                                 UINT srcDepthPitch);
+void D3D10DepthOnDraw(D3D10DeviceEntry* entry);
+void D3D10DepthOnClear(D3D10DeviceEntry* entry,
+                       ID3D10DepthStencilView* dsv, UINT flags);
+void D3D10DepthEndFrame();
+void ReleaseD3D10DepthResources();
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -666,6 +700,62 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
             entry->engineTargetWidth = width;
             entry->engineTargetHeight = height;
             entry->engineTargetSampleDesc = sampleDesc;
+            /* Remember the full-size scene depth DSV for the shared depth
+               copy. The 1920x1080 scene-capture view uses a smaller DSV and
+               must not replace the main one. */
+            if (depthStencil) {
+                UINT dw = 0;
+                UINT dh = 0;
+                DXGI_SAMPLE_DESC dsd = { 1, 0 };
+                if (DescribeD3D10DSV(depthStencil, &dw, &dh, &dsd) &&
+                    dw == width && dh == height) {
+                    const UINT64 area = (UINT64)dw * (UINT64)dh;
+                    const UINT64 current =
+                        (UINT64)entry->mainSceneDepthWidth *
+                        (UINT64)entry->mainSceneDepthHeight;
+                    if (!entry->mainSceneDsv || area >= current) {
+                        if (entry->mainSceneDsv != depthStencil) {
+                            if (entry->mainSceneDsv) {
+                                entry->mainSceneDsv->Release();
+                            }
+                            depthStencil->AddRef();
+                            entry->mainSceneDsv = depthStencil;
+                        }
+                        entry->mainSceneDepthWidth = dw;
+                        entry->mainSceneDepthHeight = dh;
+                    }
+                }
+            }
+            if (entry->engineRtv) {
+                ID3D10Resource* rtvResource = NULL;
+                entry->engineRtv->GetResource(&rtvResource);
+                if (rtvResource) {
+                    ID3D10Texture2D* hdrTexture = NULL;
+                    if (SUCCEEDED(rtvResource->QueryInterface(
+                            __uuidof(ID3D10Texture2D), (void**)&hdrTexture)) &&
+                        hdrTexture) {
+                        const UINT64 area = (UINT64)width * (UINT64)height;
+                        const UINT64 current =
+                            (UINT64)entry->mainHdrWidth *
+                            (UINT64)entry->mainHdrHeight;
+                        if (!entry->mainHdrTexture || area >= current) {
+                            if (entry->mainHdrTexture) {
+                                entry->mainHdrTexture->Release();
+                            }
+                            entry->mainHdrTexture = hdrTexture;
+                            hdrTexture = NULL;
+                            entry->mainHdrWidth = width;
+                            entry->mainHdrHeight = height;
+                            entry->mainHdrFormat = format;
+                            entry->mainHdrSampleDesc = sampleDesc;
+                        }
+                        if (hdrTexture) {
+                            hdrTexture->Release();
+                        }
+                    }
+                    rtvResource->Release();
+                }
+            }
         }
     }
 }
@@ -1492,6 +1582,7 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10DepthOnDraw(entry);
     const bool sceneSmoke = indexCount == kD3D10SceneSmokeIndexCount;
     if (entry->pendingC7b4Redirect && !sceneSmoke) {
         D3D10StartHoloRedirectFromPending(entry);
@@ -1524,6 +1615,7 @@ void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10DepthOnDraw(entry);
     if (entry->pendingC7b4Redirect) {
         D3D10StartHoloRedirectFromPending(entry);
     }
@@ -1545,6 +1637,7 @@ void STDMETHODCALLTYPE D3D10DrawIndexedInstancedDetour(
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10DepthOnDraw(entry);
     entry->drawIndexedInstanced(device, indexCountPerInstance, instanceCount,
                                 startIndex, baseVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -1565,6 +1658,7 @@ void STDMETHODCALLTYPE D3D10DrawInstancedDetour(
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10DepthOnDraw(entry);
     entry->drawInstanced(device, vertexCountPerInstance, instanceCount,
                          startVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -2211,6 +2305,7 @@ HudGuiRender10Fn ResolveHudGuiRender10() {
 HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
                                               UINT syncInterval, UINT flags) {
     if (!g_inD3D10InternalCall) {
+        RunD3D10ContactShadows(swapChain);
         RunD3D10PostAA(swapChain);
         CompositeD3D10Overlay(swapChain);
         HudGuiRender10Fn hudGuiRender = ResolveHudGuiRender10();
@@ -2219,6 +2314,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
         }
         MaintainD3D10WindowStyle();
         D3D10PerFrameWork();
+        D3D10DepthEndFrame();
     }
     if (!g_realD3D10Present) {
         return DXGI_ERROR_INVALID_CALL;
@@ -2238,6 +2334,8 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
 
 void ReleaseD3D10SwapChainReferences() {
     ReleaseD3D10PostAATargets();
+    ReleaseD3D10DepthResources();
+    ReleaseD3D10ContactAll();
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         D3D10DeviceEntry* entry = &g_d3d10Devices[i];
         if (!entry->device) {
@@ -2254,6 +2352,20 @@ void ReleaseD3D10SwapChainReferences() {
         entry->passSawC7b4 = false;
         entry->passSawSrcAlpha = false;
         ReleaseD3D10EngineTarget(entry);
+        if (entry->mainSceneDsv) {
+            entry->mainSceneDsv->Release();
+            entry->mainSceneDsv = NULL;
+        }
+        entry->mainSceneDepthWidth = 0;
+        entry->mainSceneDepthHeight = 0;
+        entry->mainSceneDepthDirty = false;
+        if (entry->mainHdrTexture) {
+            entry->mainHdrTexture->Release();
+            entry->mainHdrTexture = NULL;
+        }
+        entry->mainHdrWidth = 0;
+        entry->mainHdrHeight = 0;
+        entry->mainHdrFormat = DXGI_FORMAT_UNKNOWN;
         entry->overlay.usedThisFrame = false;
         entry->canvasOverlay.usedThisFrame = false;
         if (entry->omSetRenderTargets) {
@@ -3240,10 +3352,56 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
             }
         }
     }
+    if (entry && !g_inD3D10InternalCall && srcData) {
+        D3D10DepthOnConstantsUpload(srcData, srcRowPitch, srcDepthPitch);
+    }
 }
 
 #include "d3d10_visuals.inc"
 #include "d3d10_postaa.inc"
+#include "d3d10_depth.inc"
+#include "d3d10_contact.inc"
+
+HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
+    ID3D10Device* device, const D3D10_TEXTURE2D_DESC* desc,
+    const D3D10_SUBRESOURCE_DATA* initialData, ID3D10Texture2D** texture) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    CreateTexture2D10Fn real = (entry && entry->createTexture2D)
+        ? entry->createTexture2D : g_realD3D10CreateTexture2D;
+    if (!real) {
+        return E_FAIL;
+    }
+    /* Wave 2 (F-295): make single-sample R16G16B16A16_FLOAT render targets
+       shader-readable at creation (bind flags cannot be added later). The
+       engine stores scene depth in the alpha of its HDR scene target; the
+       shared depth copy reads it directly instead of copying the full target
+       every frame. The engine itself never creates an SRV for these, so the
+       extra bind flag is transparent to it. */
+    if (desc && desc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        desc->SampleDesc.Count == 1 && desc->Usage == D3D10_USAGE_DEFAULT &&
+        (desc->BindFlags & D3D10_BIND_RENDER_TARGET) &&
+        !(desc->BindFlags & D3D10_BIND_SHADER_RESOURCE) &&
+        !g_inD3D10InternalCall) {
+        D3D10_TEXTURE2D_DESC copy = *desc;
+        copy.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
+        return real(device, &copy, initialData, texture);
+    }
+    return real(device, desc, initialData, texture);
+}
+
+void STDMETHODCALLTYPE D3D10ClearDepthStencilViewDetour(
+    ID3D10Device* device, ID3D10DepthStencilView* dsv, UINT flags,
+    FLOAT depth, UINT8 stencil) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    ClearDepthStencilView10Fn real = (entry && entry->clearDepthStencilView)
+        ? entry->clearDepthStencilView : g_realD3D10ClearDepthStencilView;
+    if (entry && !g_inD3D10InternalCall) {
+        D3D10DepthOnClear(entry, dsv, flags);
+    }
+    if (real) {
+        real(device, dsv, flags, depth, stencil);
+    }
+}
 
 /* The D3D10 device vtable is hooked instead of the method code: under DXVK
    + ReShade the device object is ReShade's wrapper, whose vtable entries are
@@ -3255,6 +3413,7 @@ void* g_d3d10PrevOMSetRenderTargets = NULL;
 void* g_d3d10PrevOMSetBlendState = NULL;
 void* g_d3d10PrevOMSetDepthStencilState = NULL;
 void* g_d3d10PrevRSSetState = NULL;
+void* g_d3d10PrevClearDepthStencilView = NULL;
 void* g_d3d10PrevUpdateSubresource = NULL;
 void* g_d3d10PrevDrawIndexed = NULL;
 void* g_d3d10PrevDraw = NULL;
@@ -3263,6 +3422,7 @@ void* g_d3d10PrevDrawInstanced = NULL;
 void* g_d3d10PrevCheckMsaa = NULL;
 void* g_d3d10PrevCreateSamplerState = NULL;
 void* g_d3d10PrevCreateRenderTargetView = NULL;
+void* g_d3d10PrevCreateTexture2D = NULL;
 void* g_d3d10PrevCreateVertexShader = NULL;
 void* g_d3d10PrevCreateGeometryShader = NULL;
 void* g_d3d10PrevCreatePixelShader = NULL;
@@ -3301,6 +3461,10 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void**)&entry->omSetDepthStencilState },
         { kVtable10RSSetState, (void*)&D3D10RSSetStateDetour,
           &g_d3d10PrevRSSetState, (void**)&entry->rsSetState },
+        { kVtable10ClearDepthStencilView,
+          (void*)&D3D10ClearDepthStencilViewDetour,
+          &g_d3d10PrevClearDepthStencilView,
+          (void**)&entry->clearDepthStencilView },
         { kVtable10UpdateSubresource,
           (void*)&D3D10UpdateSubresourceDetour,
           &g_d3d10PrevUpdateSubresource,
@@ -3326,6 +3490,10 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10CreateRenderTargetViewDetour,
           &g_d3d10PrevCreateRenderTargetView,
           (void**)&entry->createRenderTargetView },
+        { kVtable10CreateTexture2D,
+          (void*)&D3D10CreateTexture2DDetour,
+          &g_d3d10PrevCreateTexture2D,
+          (void**)&entry->createTexture2D },
         { kVtable10CreateVertexShader,
           (void*)&D3D10CreateVertexShaderDetour,
           &g_d3d10PrevCreateVertexShader,
@@ -3376,6 +3544,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (g_d3d10PrevRSSetState) {
         g_realD3D10RSSetState = entry->rsSetState;
     }
+    if (g_d3d10PrevClearDepthStencilView) {
+        g_realD3D10ClearDepthStencilView = entry->clearDepthStencilView;
+    }
     if (g_d3d10PrevUpdateSubresource) {
         g_realD3D10UpdateSubresource = entry->updateSubresource;
     }
@@ -3399,6 +3570,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevCreateRenderTargetView) {
         g_realD3D10CreateRenderTargetView = entry->createRenderTargetView;
+    }
+    if (g_d3d10PrevCreateTexture2D) {
+        g_realD3D10CreateTexture2D = entry->createTexture2D;
     }
     if (g_d3d10PrevCreateVertexShader) {
         g_realD3D10CreateVertexShader = entry->createVertexShader;
