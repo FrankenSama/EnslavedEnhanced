@@ -42,6 +42,10 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 To uninstall, run `uninstall.bat` from that folder, or delete
 `dinput8.dll` and the `EnslavedEnhanced` folder.
 
+Uninstalling does not undo the engine settings written to your user
+`MonkeyEngine.ini`. To return to stock, set `AllowD3D10=False` under
+`[SystemSettings]` and, if you used MSAA, set `MaxMultisamples=1` there.
+
 ## Controls
 
 - **F10** / **L3+R3** - settings panel (HUD, Display, Visuals, Panel). **Esc** closes it.

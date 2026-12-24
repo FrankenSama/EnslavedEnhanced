@@ -57,6 +57,7 @@
 
 #include "core/hook.h"
 #include "include/eeloader_api.h"
+#include "include/visual_defaults.h"
 #include "loader/version.h"
 
 #pragma comment(lib, "winhttp.lib")
@@ -465,8 +466,8 @@ struct VisualValues {
     float shadowPCSSMaxRadius;
     float shadowPCSSSearchRadius;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, 1, 1600.0f, 6.0f, 18.0f, 18.0f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, 1, 1600.0f, 6.0f, 18.0f, 18.0f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -520,45 +521,12 @@ void LoadVisualValues() {
     if (g_visualValues.modelLodBias > 3) {
         g_visualValues.modelLodBias = 3;
     }
-    g_visualValues.shadowPCSS =
-        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 1,
-                              g_visualsIniPath.c_str()) != 0;
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowPCSSScale = (float)atof(buffer);
-    if (g_visualValues.shadowPCSSScale < 0.0f) {
-        g_visualValues.shadowPCSSScale = 0.0f;
-    }
-    if (g_visualValues.shadowPCSSScale > 20000.0f) {
-        g_visualValues.shadowPCSSScale = 20000.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowPCSSMinRadius = (float)atof(buffer);
-    if (g_visualValues.shadowPCSSMinRadius < 0.0f) {
-        g_visualValues.shadowPCSSMinRadius = 0.0f;
-    }
-    if (g_visualValues.shadowPCSSMinRadius > 64.0f) {
-        g_visualValues.shadowPCSSMinRadius = 64.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowPCSSMaxRadius = (float)atof(buffer);
-    if (g_visualValues.shadowPCSSMaxRadius < 0.0f) {
-        g_visualValues.shadowPCSSMaxRadius = 0.0f;
-    }
-    if (g_visualValues.shadowPCSSMaxRadius > 64.0f) {
-        g_visualValues.shadowPCSSMaxRadius = 64.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
-                             buffer, sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowPCSSSearchRadius = (float)atof(buffer);
-    if (g_visualValues.shadowPCSSSearchRadius < 1.0f) {
-        g_visualValues.shadowPCSSSearchRadius = 1.0f;
-    }
-    if (g_visualValues.shadowPCSSSearchRadius > 64.0f) {
-        g_visualValues.shadowPCSSSearchRadius = 64.0f;
-    }
+    const EEPcssSettings pcss = EEReadPcssSettings(g_visualsIniPath.c_str());
+    g_visualValues.shadowPCSS = pcss.enabled;
+    g_visualValues.shadowPCSSScale = pcss.scale;
+    g_visualValues.shadowPCSSMinRadius = pcss.minRadius;
+    g_visualValues.shadowPCSSMaxRadius = pcss.maxRadius;
+    g_visualValues.shadowPCSSSearchRadius = pcss.searchRadius;
     g_visualWritten = g_visualValues;
 }
 
@@ -1372,7 +1340,7 @@ void DrawHudPage() {
 
 void DrawDisplayPage() {
     const float s = g_uiScale;
-    Hint(Tr("Changes are saved to display.ini and apply on the next launch. Press Save before quitting."));
+    Hint(Tr("Changes are saved to display.ini and apply on the next launch."));
 
     SectionHeader(Tr("Display"));
     bool displayOn = g_displayValues.enabled != 0;
@@ -1679,10 +1647,17 @@ void DrawVisualsPage() {
                    4000.0f, "%.0f", "live");
     Hint(Tr("Penumbra width per unit of receiver-blocker depth difference. "
             "Default 1600."));
-    RowSliderFloat(Tr("PCSS min radius"), &g_visualValues.shadowPCSSMinRadius,
-                   1.0f, 16.0f, "%.1f", "live");
-    RowSliderFloat(Tr("PCSS max radius"), &g_visualValues.shadowPCSSMaxRadius,
-                   8.0f, 32.0f, "%.1f", "live");
+    /* The two radii push each other so the minimum never exceeds the maximum. */
+    if (RowSliderFloat(Tr("PCSS min radius"), &g_visualValues.shadowPCSSMinRadius,
+                       1.0f, 16.0f, "%.1f", "live") &&
+        g_visualValues.shadowPCSSMaxRadius < g_visualValues.shadowPCSSMinRadius) {
+        g_visualValues.shadowPCSSMaxRadius = g_visualValues.shadowPCSSMinRadius;
+    }
+    if (RowSliderFloat(Tr("PCSS max radius"), &g_visualValues.shadowPCSSMaxRadius,
+                       8.0f, 32.0f, "%.1f", "live") &&
+        g_visualValues.shadowPCSSMinRadius > g_visualValues.shadowPCSSMaxRadius) {
+        g_visualValues.shadowPCSSMinRadius = g_visualValues.shadowPCSSMaxRadius;
+    }
     RowSliderFloat(Tr("PCSS search radius"), &g_visualValues.shadowPCSSSearchRadius,
                    4.0f, 32.0f, "%.1f", "live");
     Hint(Tr("Radii in shadow-map texels. Tuned defaults: scale 1600, min 6, "
@@ -1712,388 +1687,16 @@ void DrawVisualsPage() {
         g_visualValues.bloomEnabled = 1;
         g_visualValues.mipBias = 0.0f;
         g_visualValues.modelLodBias = 0;
-        g_visualValues.shadowPCSS = 1;
-        g_visualValues.shadowPCSSScale = 1600.0f;
-        g_visualValues.shadowPCSSMinRadius = 6.0f;
-        g_visualValues.shadowPCSSMaxRadius = 18.0f;
-        g_visualValues.shadowPCSSSearchRadius = 18.0f;
+        g_visualValues.shadowPCSS = EE_PCSS_DEFAULT_ENABLED;
+        g_visualValues.shadowPCSSScale = (float)EE_PCSS_DEFAULT_SCALE;
+        g_visualValues.shadowPCSSMinRadius = (float)EE_PCSS_DEFAULT_MIN_RADIUS;
+        g_visualValues.shadowPCSSMaxRadius = (float)EE_PCSS_DEFAULT_MAX_RADIUS;
+        g_visualValues.shadowPCSSSearchRadius = (float)EE_PCSS_DEFAULT_SEARCH_RADIUS;
     }
 }
 
-/* ---- GitHub release update check -------------------------------------------
-   The button starts a short worker thread that asks the GitHub API for the
-   repository's latest release, so the render thread never blocks on the
-   network. Only `tag_name` and `html_url` are used; the response is small JSON.
-   The check is panel-only and opt-in: closing the panel never starts it. */
-const wchar_t* const kUpdateApiHost = L"api.github.com";
-const wchar_t* const kUpdateApiPath =
-    L"/repos/FrankenSama/EnslavedEnhanced/releases/latest";
-const char* const kUpdateReleasesPage =
-    "https://github.com/FrankenSama/EnslavedEnhanced/releases/latest";
-
-enum UpdateCheckState {
-    kUpdateIdle = 0,
-    kUpdateChecking,
-    kUpdateUpToDate,
-    kUpdateAvailable,
-    kUpdateFailed
-};
-
-SRWLOCK g_updateLock = SRWLOCK_INIT;
-volatile LONG g_updateState = kUpdateIdle;
-char g_updateTag[64] = "";
-char g_updateUrl[512] = "";
-char g_updateError[192] = "";
-LONG g_updateLastLogged = -1;
-
-void SetUpdateResult(LONG state, const char* tag, const char* url,
-                     const char* error) {
-    AcquireSRWLockExclusive(&g_updateLock);
-    _snprintf_s(g_updateTag, sizeof(g_updateTag), _TRUNCATE, "%s",
-                tag ? tag : "");
-    _snprintf_s(g_updateUrl, sizeof(g_updateUrl), _TRUNCATE, "%s",
-                url ? url : "");
-    _snprintf_s(g_updateError, sizeof(g_updateError), _TRUNCATE, "%s",
-                error ? error : "");
-    InterlockedExchange(&g_updateState, state);
-    ReleaseSRWLockExclusive(&g_updateLock);
-}
-
-void CopyUpdateState(LONG* state, char* tag, size_t tagSize, char* url,
-                     size_t urlSize, char* error, size_t errorSize) {
-    AcquireSRWLockShared(&g_updateLock);
-    if (state) {
-        *state = g_updateState;
-    }
-    if (tag && tagSize) {
-        _snprintf_s(tag, tagSize, _TRUNCATE, "%s", g_updateTag);
-    }
-    if (url && urlSize) {
-        _snprintf_s(url, urlSize, _TRUNCATE, "%s", g_updateUrl);
-    }
-    if (error && errorSize) {
-        _snprintf_s(error, errorSize, _TRUNCATE, "%s", g_updateError);
-    }
-    ReleaseSRWLockShared(&g_updateLock);
-}
-
-struct PanelVersion {
-    int parts[3];
-};
-
-bool ParsePanelVersion(const char* text, PanelVersion* out) {
-    if (!text || !out) {
-        return false;
-    }
-    out->parts[0] = out->parts[1] = out->parts[2] = 0;
-    const char* p = text;
-    while (*p == ' ' || *p == '\t') {
-        ++p;
-    }
-    if (*p == 'v' || *p == 'V') {
-        ++p;
-    }
-    int count = 0;
-    while (count < 3 && *p >= '0' && *p <= '9') {
-        int value = 0;
-        while (*p >= '0' && *p <= '9') {
-            value = value * 10 + (*p - '0');
-            if (value > 1000000) {
-                return false;
-            }
-            ++p;
-        }
-        out->parts[count++] = value;
-        if (*p != '.') {
-            break;
-        }
-        ++p;
-        if (*p < '0' || *p > '9') {
-            return false;
-        }
-    }
-    return count > 0;
-}
-
-int ComparePanelVersion(const PanelVersion& a, const PanelVersion& b) {
-    for (int i = 0; i < 3; ++i) {
-        if (a.parts[i] != b.parts[i]) {
-            return a.parts[i] < b.parts[i] ? -1 : 1;
-        }
-    }
-    return 0;
-}
-
-int HexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/* Reads one JSON string value for a top-level key. Escapes used by the GitHub
-   API (quotes, slashes and \uXXXX) are decoded; anything else is kept. */
-bool JsonGetString(const std::string& body, const char* key, std::string* out) {
-    if (!key || !out) {
-        return false;
-    }
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = body.find(needle);
-    if (pos == std::string::npos) {
-        return false;
-    }
-    pos += needle.size();
-    while (pos < body.size() &&
-           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
-            body[pos] == '\n')) {
-        ++pos;
-    }
-    if (pos >= body.size() || body[pos] != ':') {
-        return false;
-    }
-    ++pos;
-    while (pos < body.size() &&
-           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
-            body[pos] == '\n')) {
-        ++pos;
-    }
-    if (pos >= body.size() || body[pos] != '"') {
-        return false;
-    }
-    ++pos;
-    std::string result;
-    while (pos < body.size()) {
-        const char c = body[pos++];
-        if (c == '"') {
-            *out = result;
-            return true;
-        }
-        if (c != '\\') {
-            result.push_back(c);
-            continue;
-        }
-        if (pos >= body.size()) {
-            break;
-        }
-        const char esc = body[pos++];
-        switch (esc) {
-        case '"': result.push_back('"'); break;
-        case '\\': result.push_back('\\'); break;
-        case '/': result.push_back('/'); break;
-        case 'b': result.push_back('\b'); break;
-        case 'f': result.push_back('\f'); break;
-        case 'n': result.push_back('\n'); break;
-        case 'r': result.push_back('\r'); break;
-        case 't': result.push_back('\t'); break;
-        case 'u': {
-            if (pos + 4 > body.size()) {
-                return false;
-            }
-            unsigned code = 0;
-            for (int i = 0; i < 4; ++i) {
-                const int digit = HexDigit(body[pos + i]);
-                if (digit < 0) {
-                    return false;
-                }
-                code = (code << 4) | (unsigned)digit;
-            }
-            pos += 4;
-            if (code < 0x80u) {
-                result.push_back((char)code);
-            } else if (code < 0x800u) {
-                result.push_back((char)(0xC0u | (code >> 6)));
-                result.push_back((char)(0x80u | (code & 0x3Fu)));
-            } else {
-                result.push_back((char)(0xE0u | (code >> 12)));
-                result.push_back((char)(0x80u | ((code >> 6) & 0x3Fu)));
-                result.push_back((char)(0x80u | (code & 0x3Fu)));
-            }
-            break;
-        }
-        default: result.push_back(esc); break;
-        }
-    }
-    return false;
-}
-
-void TrimPanelText(std::string* text) {
-    if (!text) {
-        return;
-    }
-    size_t start = 0;
-    while (start < text->size() &&
-           ((*text)[start] == ' ' || (*text)[start] == '\t' ||
-            (*text)[start] == '\r' || (*text)[start] == '\n')) {
-        ++start;
-    }
-    size_t end = text->size();
-    while (end > start &&
-           ((*text)[end - 1] == ' ' || (*text)[end - 1] == '\t' ||
-            (*text)[end - 1] == '\r' || (*text)[end - 1] == '\n')) {
-        --end;
-    }
-    if (start > 0 || end < text->size()) {
-        *text = text->substr(start, end - start);
-    }
-}
-
-void FormatWinHttpError(char* out, size_t outSize, const char* prefix,
-                        DWORD code) {
-    _snprintf_s(out, outSize, _TRUNCATE, "%s %lu", prefix,
-                (unsigned long)code);
-}
-
-DWORD WINAPI UpdateCheckThread(LPVOID) {
-    char error[192] = "";
-    DWORD winError = 0;
-    HINTERNET session = NULL;
-    HINTERNET connection = NULL;
-    HINTERNET request = NULL;
-    std::string body;
-    for (;;) {
-        session = WinHttpOpen(L"EnslavedEnhanced",
-                              WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
-                              0);
-        if (!session) {
-            winError = GetLastError();
-            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
-            break;
-        }
-        WinHttpSetTimeouts(session, 6000, 6000, 8000, 8000);
-        connection = WinHttpConnect(session, kUpdateApiHost,
-                                    INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (!connection) {
-            winError = GetLastError();
-            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
-            break;
-        }
-        request = WinHttpOpenRequest(
-            connection, L"GET", kUpdateApiPath, NULL, WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (!request) {
-            winError = GetLastError();
-            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
-            break;
-        }
-        static const wchar_t kHeaders[] =
-            L"Accept: application/vnd.github+json\r\n"
-            L"User-Agent: EnslavedEnhanced\r\n"
-            L"X-GitHub-Api-Version: 2022-11-28\r\n";
-        if (!WinHttpSendRequest(request, kHeaders, (DWORD)-1L,
-                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-            !WinHttpReceiveResponse(request, NULL)) {
-            winError = GetLastError();
-            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
-            break;
-        }
-        DWORD status = 0;
-        DWORD statusSize = sizeof(status);
-        if (!WinHttpQueryHeaders(
-                request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                WINHTTP_NO_HEADER_INDEX)) {
-            winError = GetLastError();
-            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
-            break;
-        }
-        if (status != 200) {
-            _snprintf_s(error, sizeof(error), _TRUNCATE, "HTTP %lu",
-                        (unsigned long)status);
-            break;
-        }
-        char buffer[4096];
-        for (;;) {
-            DWORD read = 0;
-            if (!WinHttpReadData(request, buffer, sizeof(buffer), &read)) {
-                winError = GetLastError();
-                FormatWinHttpError(error, sizeof(error), "WinHTTP error",
-                                   winError);
-                break;
-            }
-            if (read == 0) {
-                break;
-            }
-            body.append(buffer, read);
-            if (body.size() > 262144) {
-                break;
-            }
-        }
-        if (error[0]) {
-            break;
-        }
-        std::string tag;
-        std::string url;
-        if (!JsonGetString(body, "tag_name", &tag) || tag.empty()) {
-            _snprintf_s(error, sizeof(error), _TRUNCATE,
-                        "unexpected GitHub response");
-            break;
-        }
-        TrimPanelText(&tag);
-        if (!JsonGetString(body, "html_url", &url) || url.empty()) {
-            url = kUpdateReleasesPage;
-        }
-        PanelVersion latest;
-        PanelVersion current;
-        if (!ParsePanelVersion(tag.c_str(), &latest) ||
-            !ParsePanelVersion(EE_VERSION, &current)) {
-            _snprintf_s(error, sizeof(error), _TRUNCATE,
-                        "unrecognized version tag");
-            break;
-        }
-        SetUpdateResult(ComparePanelVersion(latest, current) > 0
-                            ? kUpdateAvailable
-                            : kUpdateUpToDate,
-                        tag.c_str(), url.c_str(), "");
-        break;
-    }
-    if (request) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    if (error[0]) {
-        SetUpdateResult(kUpdateFailed, "", "", error);
-    }
-    return 0;
-}
-
-void StartUpdateCheck() {
-    AcquireSRWLockExclusive(&g_updateLock);
-    if (g_updateState == kUpdateChecking) {
-        ReleaseSRWLockExclusive(&g_updateLock);
-        return;
-    }
-    g_updateTag[0] = 0;
-    g_updateUrl[0] = 0;
-    g_updateError[0] = 0;
-    InterlockedExchange(&g_updateState, kUpdateChecking);
-    ReleaseSRWLockExclusive(&g_updateLock);
-    g_updateLastLogged = -1;
-    Log(EE_LEVEL_INFO, "hudgui: update check: asking GitHub for the latest release");
-    HANDLE thread = CreateThread(NULL, 0, UpdateCheckThread, NULL, 0, NULL);
-    if (!thread) {
-        SetUpdateResult(kUpdateFailed, "", "", "could not start the worker thread");
-        return;
-    }
-    CloseHandle(thread);
-}
-
-void LogUpdateStateIfChanged(LONG state, const char* tag, const char* url,
-                             const char* error) {
-    if (state == kUpdateIdle || state == kUpdateChecking ||
-        state == g_updateLastLogged) {
-        return;
-    }
-    g_updateLastLogged = state;
-    if (state == kUpdateUpToDate) {
-        Log(EE_LEVEL_INFO, "hudgui: update check: GitHub latest %s, running %s -> no newer release",
-            tag, EE_VERSION);
-    } else if (state == kUpdateAvailable) {
-        Log(EE_LEVEL_INFO, "hudgui: update check: update available %s (running %s) %s",
-            tag, EE_VERSION, url);
-    } else if (state == kUpdateFailed) {
-        Log(EE_LEVEL_WARN, "hudgui: update check failed: %s", error);
-    }
-}
+/* GitHub release update check and its Panel-tab section. */
+#include "hudgui_update.inl"
 
 void DrawPanelPage() {
     const float s = g_uiScale;
@@ -2159,51 +1762,7 @@ void DrawPanelPage() {
     }
     Hint(Tr("The panel language only; the game's own text and subtitles are not changed."));
 
-    SectionHeader(Tr("Updates"));
-    {
-        char versionLine[160];
-        _snprintf_s(versionLine, sizeof(versionLine), _TRUNCATE,
-                    Tr("Installed version: %s"), EE_VERSION);
-        Hint(versionLine);
-        LONG updateState = kUpdateIdle;
-        char updateTag[64] = "";
-        char updateUrl[512] = "";
-        char updateError[192] = "";
-        CopyUpdateState(&updateState, updateTag, sizeof(updateTag), updateUrl,
-                        sizeof(updateUrl), updateError, sizeof(updateError));
-        LogUpdateStateIfChanged(updateState, updateTag, updateUrl, updateError);
-        const bool checking = updateState == kUpdateChecking;
-        ImGui::BeginDisabled(checking);
-        if (BlueButton(Tr("Check for updates"))) {
-            StartUpdateCheck();
-        }
-        ImGui::EndDisabled();
-        if (updateState == kUpdateChecking) {
-            Notice(Tr("Checking for updates..."), kDimTextColor);
-        } else if (updateState == kUpdateUpToDate) {
-            char line[320];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("No newer release found (latest on GitHub: %s)."),
-                        updateTag);
-            Notice(line, ImVec4(0.45f, 0.86f, 0.62f, 1.0f));
-        } else if (updateState == kUpdateAvailable) {
-            char line[320];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("Update available: %s (you have v%s)."), updateTag,
-                        EE_VERSION);
-            Notice(line, ImVec4(0.96f, 0.82f, 0.35f, 1.0f));
-            if (BlueButton(Tr("Open release page")) && updateUrl[0]) {
-                ShellExecuteA(NULL, "open", updateUrl, NULL, NULL,
-                              SW_SHOWNORMAL);
-            }
-        } else if (updateState == kUpdateFailed) {
-            char line[384];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("Could not check for updates: %s"), updateError);
-            Notice(line, ImVec4(0.96f, 0.52f, 0.45f, 1.0f));
-        }
-        Hint(Tr("Checks GitHub for a newer release. Requires an internet connection."));
-    }
+    DrawUpdateSection();
 
     SectionHeader(Tr("Troubleshooting"));
     if (BlueButton(Tr("Open log folder")) && !g_logFolder.empty()) {

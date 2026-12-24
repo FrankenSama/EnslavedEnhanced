@@ -70,6 +70,7 @@
 #include "core/dxvk_interop.h"
 #include "core/msaa_resolve.h"
 #include "include/eeloader_api.h"
+#include "include/visual_defaults.h"
 
 namespace {
 
@@ -233,7 +234,11 @@ struct VisualSettings {
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
                              0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1,
-                             1, 1600.0f, 6.0f, 18.0f, 18.0f };
+                             EE_PCSS_DEFAULT_ENABLED,
+                             (float)EE_PCSS_DEFAULT_SCALE,
+                             (float)EE_PCSS_DEFAULT_MIN_RADIUS,
+                             (float)EE_PCSS_DEFAULT_MAX_RADIUS,
+                             (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -513,45 +518,12 @@ void ReadVisualsIni(bool force = false) {
                               g_visualsIniPath.c_str()) != 0;
     /* D3D10 PCSS (default on since F-272; defaults tuned on the Chapter 2
        Pigpot cutscene close-ups; F10 Visuals panel edits these keys live). */
-    g_visuals.shadowPCSS =
-        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 1,
-                              g_visualsIniPath.c_str()) != 0;
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.shadowPCSSScale = (float)atof(buffer);
-    if (g_visuals.shadowPCSSScale < 0.0f) {
-        g_visuals.shadowPCSSScale = 0.0f;
-    }
-    if (g_visuals.shadowPCSSScale > 20000.0f) {
-        g_visuals.shadowPCSSScale = 20000.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.shadowPCSSMinRadius = (float)atof(buffer);
-    if (g_visuals.shadowPCSSMinRadius < 0.0f) {
-        g_visuals.shadowPCSSMinRadius = 0.0f;
-    }
-    if (g_visuals.shadowPCSSMinRadius > 64.0f) {
-        g_visuals.shadowPCSSMinRadius = 64.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.shadowPCSSMaxRadius = (float)atof(buffer);
-    if (g_visuals.shadowPCSSMaxRadius < 0.0f) {
-        g_visuals.shadowPCSSMaxRadius = 0.0f;
-    }
-    if (g_visuals.shadowPCSSMaxRadius > 64.0f) {
-        g_visuals.shadowPCSSMaxRadius = 64.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
-                             buffer, sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.shadowPCSSSearchRadius = (float)atof(buffer);
-    if (g_visuals.shadowPCSSSearchRadius < 1.0f) {
-        g_visuals.shadowPCSSSearchRadius = 1.0f;
-    }
-    if (g_visuals.shadowPCSSSearchRadius > 64.0f) {
-        g_visuals.shadowPCSSSearchRadius = 64.0f;
-    }
+    const EEPcssSettings pcss = EEReadPcssSettings(g_visualsIniPath.c_str());
+    g_visuals.shadowPCSS = pcss.enabled;
+    g_visuals.shadowPCSSScale = pcss.scale;
+    g_visuals.shadowPCSSMinRadius = pcss.minRadius;
+    g_visuals.shadowPCSSMaxRadius = pcss.maxRadius;
+    g_visuals.shadowPCSSSearchRadius = pcss.searchRadius;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -5404,15 +5376,15 @@ const char* kDefaultVisualsIni =
     "SpecularAAVariance=64.0\r\n"
     "\r\n"
     "; 1 = enable PCSS soft shadows on the D3D10 renderer; 0 = fixed-radius PCF.\r\n"
-    "ShadowPCSS=1\r\n"
+    "ShadowPCSS=" EE_INI_TEXT(EE_PCSS_DEFAULT_ENABLED) "\r\n"
     "; PCSS penumbra width per unit of receiver-blocker depth difference, 200-4000.\r\n"
-    "ShadowPCSSScale=1600.0\r\n"
+    "ShadowPCSSScale=" EE_INI_TEXT(EE_PCSS_DEFAULT_SCALE) "\r\n"
     "; PCSS minimum filter radius in shadow-map texels, 1-16.\r\n"
-    "ShadowPCSSMinRadius=6.0\r\n"
+    "ShadowPCSSMinRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_MIN_RADIUS) "\r\n"
     "; PCSS maximum filter radius in shadow-map texels, 8-32 (keep near 18 with 32 taps).\r\n"
-    "ShadowPCSSMaxRadius=18.0\r\n"
+    "ShadowPCSSMaxRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_MAX_RADIUS) "\r\n"
     "; PCSS blocker-search disk radius in shadow-map texels, 4-32.\r\n"
-    "ShadowPCSSSearchRadius=18.0\r\n";
+    "ShadowPCSSSearchRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_SEARCH_RADIUS) "\r\n";
 
 void WriteDefaultVisualsIniIfMissing(const std::string& path) {
     if (path.empty()) {
