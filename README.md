@@ -89,7 +89,8 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
   **Visuals > Supersampling > Anti-aliasing > MSAA** row or set `[Display] D3D10MaxMsaa=1/2/4/8` in `display.ini`
   (`0` = engine stock; applies on the next launch, requires `D3D10HudFix=1`). The DXVK loader
   raises `MonkeyEngine.ini` `MaxMultisamples` to the requested cap when it is lower, so fresh
-  configs still honour the selection. D3D9 runs never load D3D10/DXGI or install the D3D10
+  configs still honour the selection. MSAA 2x/4x/8x disables GTAO while it is on (GTAO uses
+  raw single-sample depth only; a known limitation also shown as a hint in the F10 Visuals tab). D3D9 runs never load D3D10/DXGI or install the D3D10
   hooks. The D3D9-only display, panel and frame-cap features still apply only to the D3D9
   renderer.
 - A live resolution change is not supported. Save the setting and restart: this engine build

@@ -1,0 +1,135 @@
+//------------------------------------------------------------------------------
+//
+// NTEdgeBlurShader.usf
+//
+// Created: Gavin Costello (NT_GC_PP) - 30th April 2009
+//
+// Vertexshader and Pixelshader implementation for edge-detection and blur.
+//
+// Copyright(c) Ninja Theory 2009.  All Rights Reserved.
+//
+//------------------------------------------------------------------------------
+
+#include "Common.usf"
+
+#ifndef SHOW_EDGES
+#define SHOW_EDGES 0
+#endif
+
+#ifndef SHOW_EDGES_ONLY
+#define SHOW_EDGES_ONLY 0
+#endif
+
+//PixelStepSize is the size in UV-space of each pixel so that we can sample adjacent pixels.
+//E.G: For 1280x720 it would be float2(1/1280, 1/720) which is float2(0.000781, 0.001389)
+//NOTE: For now I'm defining this statically, based on the idea that even for SD output we
+//		render to a 720p backbuffer and downsample (so this would be accurate). If that isn't
+//		the case, or we choose to render to a lower-res back-buffer and upscale for 720p then
+//		this value will have to be exposed and passed-in from the program.
+static const float2 PixelStepSize = float2(0.000781, 0.001389);
+
+//We pass a luminance-factor for each colour for the desaturation stage.
+float4 LuminanceFactors;
+
+//We pass-in a value that allows us to cut-off the bottom 'x' percent of detected edges to eliminate noise.
+//Only edge pixels with a desaturated value bigger than EdgeTolerance will actually be considered for blurring.
+float EdgeTolerance;
+
+
+//Vertical Sobel Filter
+//First two parameters are pixel-offsets from X, third parameter is the weight. Creates the following filter:
+//  | 1 | 2 | 1 |
+//  | 0 | X | 0 |
+//  |-1 |-2 |-1 |
+static const half3 VerticalFilter[6] = { {-1, 1, 1}, {0, 1, 2}, {1, 1, 1}, {-1, -1, -1}, {0, -1, -2}, {1, -1, -1} };
+
+//Horizontal Sobel Filter
+//First two parameters are pixel-offsets from X, third parameter is the weight. Creates the following filter:
+//  |-1 | 0 | 1 |
+//  |-2 | X | 2 |
+//  |-1 | 0 | 1 |
+static const half3 HorizontalFilter[6] = { {-1, 1, -1}, {-1, 0, -2}, {-1, -1, -1}, {1, 1, 1}, {1, 0, 2}, {1, -1, 1} };
+
+//If we detect an edge that needs to be blurred then we blur it with a 3x3 weighted filter such that
+//the output is a combination of pixels with the following weights.
+//  | 1/18 | 2/18 | 1/18 |
+//  | 2/18 | 6/18 | 2/18 |
+//  | 1/18 | 2/18 | 1/18 |
+static const float BlurWeights[9] = {0.05555555, 0.11111111, 0.05555555, 0.11111111, 0.33333333, 0.11111111, 0.05555555, 0.11111111, 0.05555555};
+
+
+//------------------------------------------------------------------------------
+// Vertex Shader
+//------------------------------------------------------------------------------
+void MainVertexShader(float4 InPosition : POSITION, float2 InScreenUV : TEXCOORD0, out float4 OutScreenPosition : TEXCOORD0,
+					  out float4 OutPosition : POSITION)
+{
+	OutPosition = InPosition;								// Target position
+	OutScreenPosition = float4(InPosition.xy,InScreenUV);	// Background UV and position
+}
+
+
+//------------------------------------------------------------------------------
+// Pixel Shader
+//------------------------------------------------------------------------------
+void MainPixelShader( float4 ScreenPosition : TEXCOORD0, out float4 OutColor : COLOR0 )
+{
+	//For now we just multiply the scene colour by 1, 0.2, 0.2 to see it working.
+	//Then once we know everything is working as it should be we can port the material to code (edge-filter first, then blur)
+	float2 ScreenUV = ScreenPosition.zw;
+	half4 SceneColor = tex2D(SceneColorTexture, ScreenUV);
+
+	//Calculate both filters, store the output from each filter separately.
+	float4 VerticalFilterColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	float4 HorizontalFilterColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	for(int i = 0 ; i < 6 ; i++)
+	{
+		float2 VerticalFilterUV = ScreenUV + (PixelStepSize * float2(VerticalFilter[i].x, VerticalFilter[i].y));
+		float2 HorizontalFilterUV = ScreenUV + (PixelStepSize * float2(HorizontalFilter[i].x, HorizontalFilter[i].y));
+
+		VerticalFilterColor += tex2D(SceneColorTexture, VerticalFilterUV) * VerticalFilter[i].z;
+		HorizontalFilterUV += tex2D(SceneColorTexture, HorizontalFilterUV) * HorizontalFilter[i].z;
+	}
+
+	float4 CombinedFilterColor = abs(VerticalFilterColor) + abs(HorizontalFilterColor);
+
+	//Desaturate: This equates to a dot-product between the generated filter-colour and the luminance factors.
+	//			  We then take the single output of the dot-product as the greyscale value. As we are ALWAYS desaturating 100%
+	//			  in this case, we then just take the output directly (where a desaturate node in the material editor might
+	//			  lerp each channel between the colour and the grey value based on an exposed percentage)
+	float Grey = saturate(dot(float3(CombinedFilterColor.rgb), float3(LuminanceFactors.rgb)));
+
+	//And now... we branch if our 'grey' value is over our EdgeTolerance value.
+	if(Grey > EdgeTolerance)
+	{
+#if SHOW_EDGES || SHOW_EDGES_ONLY
+		OutColor = RETURN_COLOR( float4(Grey, Grey, Grey, 1) );
+#else
+		float4 WeightedBlurResult = float4(0.0f, 0.0f, 0.0f, 1.0f);
+		//Run a 3x3 weighted blur filter on this pixel.
+		for(int i = -1 ; i < 2 ; i++)
+		{
+			for(int j = -1 ; j < 2 ; j++)
+			{
+				float fWeight = BlurWeights[((i+1) * 3) + (j+1)];
+
+				float2 BlurSampleUV = ScreenUV + float2(i * PixelStepSize.x, j * PixelStepSize.y);
+
+				WeightedBlurResult += tex2D(SceneColorTexture, BlurSampleUV) * fWeight;
+			}
+		}
+
+		OutColor = RETURN_COLOR( float4(WeightedBlurResult.rgb, 1) );
+#endif
+	}
+	else
+	{
+#if SHOW_EDGES_ONLY
+		//This isn't an edge, just output black.
+		OutColor = RETURN_COLOR(float4(0, 0, 0, 1));
+#else
+		//Just output the scene colour as this isn't an edge pixel and does not need to be blurred.
+		OutColor = RETURN_COLOR(float4(SceneColor.rgb, 1));
+#endif
+	}
+}

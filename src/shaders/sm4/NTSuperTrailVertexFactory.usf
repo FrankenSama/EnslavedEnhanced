@@ -1,0 +1,131 @@
+//------------------------------------------------------------------------------
+// NTSuperTrailVertexFactory.usf: Local vertex factory shader code.
+//
+// Created: Henry Falconer
+//
+// Vertex factory for super trails
+//
+// Copyright(c) Ninja Theory 2008.  All Rights Reserved.
+//------------------------------------------------------------------------------
+
+float4x4 LocalToWorld;
+float4x4 PreviousLocalToWorld;
+float3x3 WorldToLocal;
+
+struct FVertexFactoryInput
+{
+	float4	Position		: POSITION;
+	float2	TexCoord		: TEXCOORD0;
+	float2	VelocityOpacity	: TEXCOORD1;
+};
+
+struct FVertexFactoryInterpolants
+{
+	float2	TexCoord		: TEXCOORD0;
+	float2	VelocityOpacity	: TEXCOORD1;
+};
+
+struct FVertexFactoryIntermediates
+{
+	float Dummy;
+};
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
+{
+	FVertexFactoryIntermediates Intermediates;
+	Intermediates.Dummy = 0;
+	return Intermediates;
+}
+
+FMaterialPixelParameters GetMaterialPixelParameters(FVertexFactoryInterpolants Interpolants)
+{
+	FMaterialPixelParameters	Result;
+#if NUM_MATERIAL_TEXCOORDS >= 1
+	Result.TexCoords[0] = Interpolants.TexCoord;
+#if NUM_MATERIAL_TEXCOORDS >= 2
+	Result.TexCoords[1] = Interpolants.VelocityOpacity;
+#endif
+#endif
+	Result.VertexColor = 1;//Interpolants.Color;
+	Result.TangentNormal = 0;
+	Result.TangentCameraVector = 0;
+	Result.TangentReflectionVector = 0;
+	Result.TangentLightVector = 0;
+	Result.ScreenPosition = 0;
+#if WORLD_COORDS
+	Result.TangentToWorld = 0;//CalcTangentToWorld(Interpolants.TangentToWorld0,Interpolants.TangentToWorld2);
+	Result.UnMirrored = 1;
+#endif
+#if MATERIAL_DECAL
+	Result.DecalAttenuation = 1;
+	Result.DecalPlaneDistance = 0;
+#endif
+
+#if LIGHTMAP_UV_ACCESS
+	Result.LightmapUVs = float2(0, 0);
+#endif
+
+	return Result;
+}
+
+/** Converts from vertex factory specific input to a FMaterialVertexParameters, which is used by vertex shader material inputs. */
+FMaterialVertexParameters GetMaterialVertexParameters( FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 WorldPosition, float3x3 TangentBasis )
+{
+	FMaterialVertexParameters Result;
+	Result.WorldPosition = WorldPosition - PreViewTranslation.xyz;
+	Result.WorldNormal = TangentBasis[2];
+	Result.VertexColor = 1;
+	return Result;
+}
+
+
+float4 CalcWorldPosition(FVertexFactoryInput Input)
+{
+	return MulMatrix(LocalToWorld, Input.Position);
+}
+
+float3x3 VertexFactoryGetTangentBasis( FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates )
+{
+	float3x3 Result;
+
+	// pass-thru the tangent
+	Result[0] = float3(0, 1, 0);
+	// pass-thru the normal
+	Result[2] = float3(1, 0, 0);
+	// derive the binormal by getting the cross product of the normal and tangent
+	Result[1] = cross(Result[2], Result[0]);
+
+	return Result;
+}
+
+float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return CalcWorldPosition(Input);
+}
+
+FVertexFactoryInterpolants VertexFactoryGetInterpolants(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	FVertexFactoryInterpolants Interpolants;
+	
+	Interpolants.TexCoord = Input.TexCoord;
+	Interpolants.VelocityOpacity = Input.VelocityOpacity;
+
+	return Interpolants;
+}
+
+
+float4 VertexFactoryGetPreviousWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return MulMatrix(PreviousLocalToWorld, Input.Position);
+}
+
+float3 VertexFactoryWorldToTangentSpace( FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3x3 TangentBasis, float3 WorldVector )
+{
+	// we use a straight mul here because we are generating the matrix, so we don't worry about column major vs row major (which is what MulMatrix manages per-platform)
+	return mul(TangentBasis, MulMatrix(WorldToLocal, WorldVector));
+}
+
+half3 VertexFactoryGetWorldNormal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return half3(1, 0, 0);
+}

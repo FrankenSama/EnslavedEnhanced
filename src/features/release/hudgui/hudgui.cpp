@@ -1663,6 +1663,9 @@ void DrawVisualsPage() {
         Hint(Tr("Smooths remaining jagged edges in screen space after "
                 "tonemapping. Off = stock; on costs a little GPU time, "
                 "especially at 4K with supersampling. Live."));
+        Hint(Tr("Known limitation: GTAO is disabled while MSAA is 2x/4x/8x "
+                "(raw 1x depth only). Keep MSAA Off to use GTAO; use SMAA and "
+                "SSAA instead."));
     } else {
         /* D3D9 fallback only: offscreen world MSAA via visuals.ini. */
         SectionHeader(Tr("MSAA (experimental)"));
@@ -1726,6 +1729,9 @@ void DrawVisualsPage() {
         Hint(Tr("Ground-truth horizon AO from raw depth in the HDR scene "
                 "before DOF, bloom and tonemap. Grounds crevices, grass roots "
                 "and contact areas. Off by default; live."));
+        Hint(Tr("Known limitation: GTAO is disabled while MSAA is 2x/4x/8x "
+                "(raw 1x depth only). Keep MSAA Off to use GTAO; use SMAA and "
+                "SSAA instead."));
         RowSliderFloat(Tr("AO strength"), &g_visualValues.gtaoStrength, 0.0f,
                        2.0f, "%.2f", "live");
         RowSliderFloat(Tr("AO radius (cm)"), &g_visualValues.gtaoRadius, 10.0f,

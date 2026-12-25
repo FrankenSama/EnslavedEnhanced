@@ -1,8 +1,9 @@
 /* ---- D3D10 native post-AA: SMAA 1x (F-294) --------------------------------
    Replaces the simplified CMAA local-shape pass with the MIT-licensed SMAA 1x
    reference algorithm (edge detection -> blending weights -> neighborhood
-   blending), compiled for SM4 from tools/shadercompile/ee_postaa_smaa.hlsl
-   (SMAA_PRESET_HIGH, luma edge detection). Runs over the finished LDR
+   blending), compiled for SM4 from src/shaders/postaa/ee_postaa_smaa.hlsl
+   (SMAA_PRESET_HIGH, luma edge detection; rebuild with
+   src/shaders/postaa/rebuild.ps1). Runs over the finished LDR
    backbuffer at Present, before the HUD overlay composite so the HUD and F10
    panel stay untouched. Off by default (visuals.ini PostAA=1 or the F10
    Visuals tab). Only Present-time device state is touched and restored. */

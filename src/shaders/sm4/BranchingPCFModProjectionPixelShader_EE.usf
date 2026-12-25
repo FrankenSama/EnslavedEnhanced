@@ -1,0 +1,86 @@
+/*=============================================================================
+	BranchingPCFModProjectionPixelShader_EE.usf: Enslaved Enhanced modulative
+	shadow-projection replacement for the branching-PCF permutations. All three
+	entry points share the procedural 32-tap PCF from BranchingPCFCommon_EE.usf.
+=============================================================================*/
+#include "BranchingPCFCommon_EE.usf"
+#include "ModShadowCommon.usf"
+
+void Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+#if MODSHADOW_LIGHTTYPE_DIRECTIONAL
+	// no attenuation necessary for directional lights
+	half ShadowAtt = 1;
+#else
+	// attenuate between shadow color and white based on distance
+	half ShadowAtt = ShadowAttenuation(ScreenPosition,SceneW);
+#endif
+
+	// add modulated/attenuated shadow color to shadow
+	half4 ShadowedColor = lerp(half4(1,1,1,1),ShadowModulateColor,ShadowAtt);
+	half4 UnshadowedColor = half4(1,1,1,1);
+
+	// allow the alpha channel to supply the emissive mask (when enabled)
+	ShadowCoverage = ApplyEmissiveToShadowCoverage(ScreenPosition, ShadowCoverage);
+
+	OutColor = lerp(ShadowedColor,UnshadowedColor,ShadowCoverage * ShadowCoverage * ShadowCoverage);
+}
+
+void HardwarePCFMain(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+#if MODSHADOW_LIGHTTYPE_DIRECTIONAL
+	half ShadowAtt = 1;
+#else
+	half ShadowAtt = ShadowAttenuation(ScreenPosition,SceneW);
+#endif
+
+	half4 ShadowedColor = lerp(half4(1,1,1,1),ShadowModulateColor,ShadowAtt);
+	half4 UnshadowedColor = half4(1,1,1,1);
+
+	ShadowCoverage = ApplyEmissiveToShadowCoverage(ScreenPosition, ShadowCoverage);
+
+	OutColor = lerp(ShadowedColor,UnshadowedColor,ShadowCoverage * ShadowCoverage * ShadowCoverage);
+}
+
+void Fetch4Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+#if MODSHADOW_LIGHTTYPE_DIRECTIONAL
+	half ShadowAtt = 1;
+#else
+	half ShadowAtt = ShadowAttenuation(ScreenPosition,SceneW);
+#endif
+
+	half4 ShadowedColor = lerp(half4(1,1,1,1),ShadowModulateColor,ShadowAtt);
+	half4 UnshadowedColor = half4(1,1,1,1);
+
+	ShadowCoverage = ApplyEmissiveToShadowCoverage(ScreenPosition, ShadowCoverage);
+
+	OutColor = lerp(ShadowedColor,UnshadowedColor,ShadowCoverage * ShadowCoverage * ShadowCoverage);
+}

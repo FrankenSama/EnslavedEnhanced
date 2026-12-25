@@ -1,6 +1,7 @@
-/* Generated from hudgui_d3d10.hlsl (same folder) with the Windows SDK
-   fxc.exe: /T vs_4_0 /E VSMain and /T ps_4_0 /E PSMain. Embedded precompiled
-   bytecode; hudgui never compiles shaders at runtime. */
+/* Generated from src/shaders/imgui/hudgui_d3d10.hlsl with the Windows SDK
+   fxc.exe: /T vs_4_0 /E VSMain and /T ps_4_0 /E PSMain (rebuild/check with
+   src/shaders/imgui/rebuild.ps1). Embedded precompiled bytecode; hudgui
+   never compiles shaders at runtime. */
 
 static const unsigned char kHudGuiD3D10VS[876] = {
     0x44, 0x58, 0x42, 0x43, 0x0E, 0xFF, 0x99, 0x50, 0xF7, 0x0D, 0x0D, 0x2E,

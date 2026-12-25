@@ -45,7 +45,7 @@ does not modify Dear ImGui. ReShade is not bundled.
   `src/third_party/smaa/LICENSE.txt` and in the generated shader/data headers.
 - **Modifications:** the reference `SMAA.hlsl` is used with explicit sampler register bindings
   (`LinearSampler` s0, `PointSampler` s1) and SMAA_PRESET_HIGH + luma edge detection; small
-  entry-point wrappers (`tools/shadercompile/ee_postaa_smaa.hlsl`) adapt it to the pass's
+  entry-point wrappers (`src/shaders/postaa/ee_postaa_smaa.hlsl`, with `SMAA.hlsl` alongside) adapt it to the pass's
   full-screen VS, compiled offline with fxc to SM4 (`EdgePS`, `WeightPS`, `NeighborhoodPS`).
   The reference `AreaTex` (160x560 RG8) and `SearchTex` (64x16 R8) lookup textures are embedded
   unchanged as byte arrays. The pass is off by default.

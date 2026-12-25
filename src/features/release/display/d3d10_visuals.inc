@@ -621,8 +621,9 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
    allowed. The same pass is inserted after the D3D10 world shadow projection
    draw (shader 0xBA08E0D2 / any replacement whose RDEF carries
    ScreenToShadowMatrix + ShadowBufferSize without ShadowModulateColor). It uses
-   the precompiled SM4 pixel shader below and the overlay's full-screen vertex
-   shader; nothing is compiled at runtime. The pixel shader MUST declare an
+   the precompiled SM4 pixel shader below (source:
+   src/shaders/sm4/ee_shadow_blur_d3d10.hlsl) and the overlay's full-screen
+   vertex shader; nothing is compiled at runtime. The pixel shader MUST declare an
    SV_Position input even though it is unused: that puts TEXCOORD0 in input
    register v1, matching the overlay VS TEXCOORD0 output in o1. Without it the
    blur reads UV (0,0) and overwrites the shadow mask with one corner texel. */

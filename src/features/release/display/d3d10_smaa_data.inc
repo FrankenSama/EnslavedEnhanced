@@ -3,8 +3,9 @@
    (https://github.com/iryoku/smaa, Copyright (C) 2013 Jorge Jimenez,
    Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez;
    license: src/third_party/smaa/LICENSE.txt).
-   Shaders built from tools/shadercompile/ee_postaa_smaa.hlsl with fxc
-   (ps_4_0 /Gec /Gfa); AreaTex 160x560 RG8, SearchTex 64x16 R8. */
+   Shaders built from src/shaders/postaa/ee_postaa_smaa.hlsl with fxc
+   (ps_4_0 /Gec /Gfa; rebuild/check with src/shaders/postaa/rebuild.ps1);
+   AreaTex 160x560 RG8, SearchTex 64x16 R8. */
 static const unsigned char kD3D10SMAAEdgePS[1908] = {
     0x44, 0x58, 0x42, 0x43, 0x97, 0xFF, 0x2D, 0xFB, 0x29, 0xAA, 0xC5, 0x1F, 0xD8, 0x49, 0xCD, 0x51,
     0xAB, 0xF4, 0x52, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x74, 0x07, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,

@@ -1,0 +1,219 @@
+/*=============================================================================
+	UberPostProcessBlendPixelShader.usf: Pixel shader for blending multiple post processing results with the scene color.
+	Copyright 1998-2009 Epic Games, Inc. All Rights Reserved.
+=============================================================================*/
+
+#include "Common.usf"
+#include "DepthOfFieldCommon.usf"
+
+
+/* Enslaved Enhanced: live visual parameters bound by display.asi on b3. */
+cbuffer EEParams : register(b3)
+{
+    float4 EE_VisualParams0;  /* x enable, y GT7 strength, z saturation, w sharpen */
+    float4 EE_VisualParams1;  /* x dither scale, y width, z height, w texel x */
+    float4 EE_BloomParams;    /* x threshold, y knee, z Karis, w strength */
+    float4 EE_MotionParams0;  /* x strength, y depth, z forceStatic, w debug */
+    float4 EE_MotionParams1;  /* x shutter, y texel y, z jitter, w maxBlur */
+    float4 EE_ShadowParams;   /* x bias, y slope bias, z min clamp, w reserved */
+};
+
+half3 EE_Uchimura(half3 x) {
+	half P = 1.0f;
+	half a = 1.0f;
+	half m = 0.22f;
+	half l = 0.4f;
+	half c = 1.0f;
+	half b = 0.0f;
+
+	half l0 = ((P - m) * l) / a;
+	half S0 = m + l0;
+	half S1 = m + a * l0;
+	half C2 = (a * P) / (P - S1);
+	half CP = -C2 / P;
+
+	half3 w0 = 1.0f - smoothstep(0.0f, m, x);
+	half3 w2 = step(m + l0, x);
+	half3 w1 = 1.0f - w0 - w2;
+
+	half3 T = m * pow(x / m, c) + b;
+	half3 S = P - (P - S1) * exp(CP * (x - S0));
+	half3 L = m + a * (x - m);
+	return T * w0 + L * w1 + S * w2;
+}
+
+half3 EE_Tonemap(half3 c) {
+	/* SM4 uniform branches: skip the Uchimura curve / saturation work when the
+	   tonemap is disabled or its strength is zero. Matches the branchless
+	   result (disabled -> saturate(c); strength 0 keeps saturation at enabled). */
+	[branch]
+	if (EE_VisualParams0.x > 0.0f) {
+		half enabled = saturate(EE_VisualParams0.x);
+		half strength = saturate(enabled * EE_VisualParams0.y);
+		half3 mapped = c;
+		[branch]
+		if (strength > 0.0f) {
+			mapped = lerp(c, saturate(EE_Uchimura(saturate(c))), strength);
+		}
+		half saturation = EE_VisualParams0.z > 0.0f ? EE_VisualParams0.z : 1.0f;
+		saturation = lerp(1.0f, saturation, enabled);
+		half luma = dot(mapped, half3(0.299f, 0.587f, 0.114f));
+		return saturate(lerp(luma.xxx, mapped, saturation));
+	}
+	return saturate(c);
+}
+
+#if !defined(SEPARATE_BLOOM)
+#define SEPARATE_BLOOM 0
+#endif
+
+sampler2D BlurredImage;
+
+#if SEPARATE_BLOOM
+sampler2D BlurredImageSeperateBloom;
+#endif
+
+// scene material parameters
+
+float4 SceneShadowsAndDesaturation;  // RGB = SceneShadows, A = (1-SceneDesaturation)
+float4 SceneInverseHighLights;       // RGB = 1 / SceneHighLights
+float4 SceneMidTones;                // RGB = SceneMidTones
+float4 SceneScaledLuminanceWeights;  // RGB = LuminanceWeights * SceneDesaturation
+
+static float3 SceneShadows      = SceneShadowsAndDesaturation.rgb;
+static float  SceneDesaturation = SceneShadowsAndDesaturation.a;
+
+// gamma correction parameters
+
+float4 GammaColorScaleAndInverse;
+float4 GammaOverlayColor;
+
+static float3 GammaColorScale = GammaColorScaleAndInverse.rgb; 
+static float  GammaInverse    = GammaColorScaleAndInverse.a;
+
+#if MOTION_BLUR
+#include "MotionBlurCommon.usf"
+#endif
+
+/*=============================================================================
+ * Pixel Shader
+ *============================================================================*/
+
+void Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	in float2 FilterBufferUV : TEXCOORD1,
+	out float4 OutColor : COLOR0
+	)
+{
+	float2 UV = ScreenPosition.zw;
+	half4 FocusedSceneColorAndDepth = CalcSceneColorAndDepth(UV);
+
+	half eeSharpen = saturate(EE_VisualParams0.w);
+	if (eeSharpen > 0.0f) {
+		float2 eeTexel = float2(EE_VisualParams1.w, EE_MotionParams1.y);
+		half3 eeCenter = FocusedSceneColorAndDepth.rgb;
+		half3 eeSum = CalcSceneColor(UV + float2(eeTexel.x, 0.0f)) +
+		              CalcSceneColor(UV - float2(eeTexel.x, 0.0f)) +
+		              CalcSceneColor(UV + float2(0.0f, eeTexel.y)) +
+		              CalcSceneColor(UV - float2(0.0f, eeTexel.y));
+		half3 eeSharpened = eeCenter + eeSharpen * (eeCenter - eeSum * 0.25f);
+		FocusedSceneColorAndDepth.rgb = max(eeSharpened, 0.0f);
+	}
+
+#if MOTION_BLUR
+    half4 SceneColorRaw = CalcFullSceneColor( UV );
+	FocusedSceneColorAndDepth.rgb = MotionBlur( SceneColorRaw, ScreenPosition );
+#endif
+
+    // DOF and bloom effect
+
+//NT_GC_HACK - Removed this behaviour from the UberShader so that it matches the NTUberShader
+//			   As people insist on tweaking their scenes using the default post process chain
+//			   (which has a standard uber-shader on it) and then notice it looks different
+//			   with the NTUber in-game. This way what people see in-editor will match what they
+//			   see in-game WITHOUT us changing the NTUber which would change the look of the
+//			   entire game... it's a bit late in the day for that!
+//	FocusedSceneColorAndDepth.rgb = 1.0f - pow(4.0f, -.85f * FocusedSceneColorAndDepth.rgb);
+//NT_END
+
+	//focused scene color in rgb, depth in a
+	half  FocusedWeight = saturate(1 - CalcUnfocusedPercent(FocusedSceneColorAndDepth.a));
+
+	//UnfocusedSceneColor in .rgb, UnfocusedWeight in .a
+	//Scale color back up as it was compressed to the [0-1] range to fit in the fixed point filter buffer
+	half4 UnfocusedSceneColorAndWeight = MAX_SCENE_COLOR * tex2D(BlurredImage,FilterBufferUV);
+
+//	half  WeightSum = max(FocusedWeight + UnfocusedSceneColorAndWeight.a, 0.001);
+    half  WeightSum = FocusedWeight + UnfocusedSceneColorAndWeight.a;
+
+    half3 DOFResult = (FocusedSceneColorAndDepth.rgb * FocusedWeight + UnfocusedSceneColorAndWeight.rgb) / WeightSum;
+
+#if REFERENCE_DOF
+	// reference DOF (very inefficient but simple and best quality bokeh, not for production use, good to verify approximations and the possible look)
+	{
+		// Radius can be tweaked to get bigger bokeh (slower) 1->3x3, 2-> 5x5, 3->7x7, 4->9x9
+		const int PixelRadius = 2;
+		// slight offset to avoid too regular disk shape
+		const half2 PixelOffset = float2(0.25f, 0.25f); 
+		// bias value tweaked to align with offset
+		const half Bias = 0.37f;
+
+		half CenterCircleRadius = saturate(CalcUnfocusedPercent(FocusedSceneColorAndDepth.a)) * (PixelRadius + 1 - Bias * 2) + Bias;
+
+		float4 Accum = float4(0,0,0,0.00001f);
+		LOOP for(int y = -PixelRadius; y <= PixelRadius; ++y)
+		{
+			for(int x = -PixelRadius; x <= PixelRadius; ++x)
+			{
+				const float2 PixelRel = float2(x,y) + PixelOffset; 
+
+				half4 LocalSceneColorAndDepth = CalcSceneColorAndDepth(UV + MinMaxBlurClamp.zw * float2(x, y));
+
+				half CircleRadius = saturate(CalcUnfocusedPercent(LocalSceneColorAndDepth.a)) * (PixelRadius + 1 - Bias * 2) + Bias;
+
+				// to avoid leaking into a sharper center pixel from behind (more correct but often not visible)
+				if(CenterCircleRadius < CircleRadius && LocalSceneColorAndDepth.a > FocusedSceneColorAndDepth.a)
+					CircleRadius = CenterCircleRadius;
+
+				// soft comparison -> AA bokeh shape
+				float LocalWeight = saturate( - (length(PixelRel) - CircleRadius));
+
+				// bigger bokeh shapes become more transparent
+				LocalWeight /= CircleRadius*CircleRadius;
+
+				Accum += float4(LocalSceneColorAndDepth.rgb,1) * LocalWeight;
+			}
+		}
+		// normalize
+		DOFResult.rgb = Accum.rgb/Accum.w;
+	}
+#endif
+
+
+#if SEPARATE_BLOOM
+	DOFResult += MAX_SCENE_COLOR * tex2D(BlurredImageSeperateBloom,FilterBufferUV).rgb;
+#endif
+	// Material effect
+
+    half3 Color = pow(saturate(DOFResult - SceneShadows) * SceneInverseHighLights.rgb, SceneMidTones.rgb);
+    Color = EE_Tonemap(Color);
+    half3 ScaledLuminance = dot(Color.rgb, SceneScaledLuminanceWeights.rgb);
+
+    half3 MaterialResult = GammaOverlayColor.rgb + Color * SceneDesaturation + ScaledLuminance;
+
+	// Gamma correction (note that for some reason HLSL generates better code when we add a color to the
+    // MaterialResult, so I changed the code so that we add GammaOverlayColor / GammaColorScale to the
+    // MaterialResult as opposed to adding GammaOverlayColor to the LinearColor.
+
+	half3 LinearColor = MaterialResult.rgb * GammaColorScale.rgb;
+
+	half3 FinalColor = pow(saturate(LinearColor), GammaInverse);
+	/* SM4 integer pixel hash dither (replaces the float IGN frac() hash). */
+	uint2 eePixel = (uint2)(UV * EE_VisualParams1.yz);
+	uint eeH = eePixel.x * 1973u + eePixel.y * 9277u;
+	eeH ^= eeH >> 13; eeH *= 0x5bd1e995u; eeH ^= eeH >> 15;
+	float eeNoise = (eeH & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+	FinalColor += (eeNoise - 0.5f) * EE_VisualParams1.x;
+	OutColor = RETURN_COLOR( float4(FinalColor, 0.f) );
+
+}

@@ -1,0 +1,214 @@
+//------------------------------------------------------------------------------
+//
+// NTUberPostProcessBlendPixelShader.usf
+//
+// Created: Gavin Costello (NT_GC_PP) - 24th March 2009
+//
+// This shader is the single-pass uber post process shader with new (optional)
+// NT-specific additions.
+//
+// Copyright(c) Ninja Theory 2009.  All Rights Reserved.
+//
+//------------------------------------------------------------------------------
+
+#include "Common.usf"
+#include "DepthOfFieldCommon.usf"
+
+sampler2D BlurredImage;
+
+// scene material parameters
+
+float4 SceneShadowsAndDesaturation;  // RGB = SceneShadows, A = (1-SceneDesaturation)
+float4 SceneInverseHighLights;       // RGB = 1 / SceneHighLights
+float4 SceneMidTones;                // RGB = SceneMidTones
+float4 SceneScaledLuminanceWeights;  // RGB = LuminanceWeights * SceneDesaturation
+
+static float3 SceneShadows      = SceneShadowsAndDesaturation.rgb;
+static float  SceneDesaturation = SceneShadowsAndDesaturation.a;
+
+// gamma correction parameters
+
+float4 GammaColorScaleAndInverse;
+float4 GammaOverlayColor;
+
+static float3 GammaColorScale = GammaColorScaleAndInverse.rgb; 
+static float  GammaInverse    = GammaColorScaleAndInverse.a;
+
+#if !defined(MOTION_BLUR) || !XBOX
+#define MOTION_BLUR 0
+#endif
+
+#if !defined(LENS_GHOSTING)
+#define LENS_GHOSTING 0	//Off unless we specify otherwise.
+#endif
+
+#if MOTION_BLUR
+#include "MotionBlurCommon.usf"
+#endif
+
+#if LENS_GHOSTING
+
+//Try and keep this as low as possible without hurting visual quality. Expensive on 360, so drop to 6.
+//Unfortunately, as we are exposing per-loop parameters we need to cut this to a fixed value across all platforms,
+//so we drop to 6 on all.
+#define LENS_GHOST_LOOPS 6
+
+//We can specify a colour modulator per-sample too so that we can colourise each sample separately.
+//The .rgb is used as a colour multiplier for each channel, .a is used as a multiplier to define the intensity/contribution
+//of the sample to the final image.
+float4 LensGhostModulate[LENS_GHOST_LOOPS];
+
+//The scale value used for each of the lens-ghosts so that we can scale non-uniformally if we choose to (default values are
+//uniformally-spaced)
+float LensGhostScale[LENS_GHOST_LOOPS];
+
+sampler2D LensGhostVignette;
+
+#endif //LENS_GHOSTING
+
+
+/* Enslaved Enhanced: live visual parameters bound by display.asi on b3. */
+cbuffer EEParams : register(b3)
+{
+    float4 EE_VisualParams0;  /* x enable, y GT7 strength, z saturation, w sharpen */
+    float4 EE_VisualParams1;  /* x dither scale, y width, z height, w texel x */
+    float4 EE_BloomParams;    /* x threshold, y knee, z Karis, w strength */
+    float4 EE_MotionParams0;  /* x strength, y depth, z forceStatic, w debug */
+    float4 EE_MotionParams1;  /* x shutter, y texel y, z jitter, w maxBlur */
+    float4 EE_ShadowParams;   /* x bias, y slope bias, z min clamp, w reserved */
+};
+
+half3 EE_Uchimura(half3 x) {
+	half P = 1.0f;
+	half a = 1.0f;
+	half m = 0.22f;
+	half l = 0.4f;
+	half c = 1.0f;
+	half b = 0.0f;
+
+	half l0 = ((P - m) * l) / a;
+	half S0 = m + l0;
+	half S1 = m + a * l0;
+	half C2 = (a * P) / (P - S1);
+	half CP = -C2 / P;
+
+	half3 w0 = 1.0f - smoothstep(0.0f, m, x);
+	half3 w2 = step(m + l0, x);
+	half3 w1 = 1.0f - w0 - w2;
+
+	half3 T = m * pow(x / m, c) + b;
+	half3 S = P - (P - S1) * exp(CP * (x - S0));
+	half3 L = m + a * (x - m);
+	return T * w0 + L * w1 + S * w2;
+}
+
+half3 EE_Tonemap(half3 c) {
+	/* SM4 uniform branches: skip the Uchimura curve / saturation work when the
+	   tonemap is disabled or its strength is zero. Matches the branchless
+	   result (disabled -> saturate(c); strength 0 keeps saturation at enabled). */
+	[branch]
+	if (EE_VisualParams0.x > 0.0f) {
+		half enabled = saturate(EE_VisualParams0.x);
+		half strength = saturate(enabled * EE_VisualParams0.y);
+		half3 mapped = c;
+		[branch]
+		if (strength > 0.0f) {
+			mapped = lerp(c, saturate(EE_Uchimura(saturate(c))), strength);
+		}
+		half saturation = EE_VisualParams0.z > 0.0f ? EE_VisualParams0.z : 1.0f;
+		saturation = lerp(1.0f, saturation, enabled);
+		half luma = dot(mapped, half3(0.299f, 0.587f, 0.114f));
+		return saturate(lerp(luma.xxx, mapped, saturation));
+	}
+	return saturate(c);
+}
+
+/*=============================================================================
+ * Pixel Shader
+ *============================================================================*/
+
+void Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	in float2 FilterBufferUV : TEXCOORD1,
+	out float4 OutColor : COLOR0
+	)
+{
+	float2 UV = ScreenPosition.zw;
+	half4 FocusedSceneColorAndDepth = CalcSceneColorAndDepth(UV);
+	half eeSharpen = saturate(EE_VisualParams0.w);
+	if (eeSharpen > 0.0f) {
+		float2 eeTexel = float2(EE_VisualParams1.w, EE_MotionParams1.y);
+		half3 eeCenter = FocusedSceneColorAndDepth.rgb;
+		half3 eeSum = CalcSceneColor(UV + float2(eeTexel.x, 0.0f)) +
+		              CalcSceneColor(UV - float2(eeTexel.x, 0.0f)) +
+		              CalcSceneColor(UV + float2(0.0f, eeTexel.y)) +
+		              CalcSceneColor(UV - float2(0.0f, eeTexel.y));
+		half3 eeSharpened = eeCenter + eeSharpen * (eeCenter - eeSum * 0.25f);
+		FocusedSceneColorAndDepth.rgb = max(eeSharpened, 0.0f);
+	}
+
+#if MOTION_BLUR
+    half4 SceneColorRaw = CalcFullSceneColor( UV );
+	FocusedSceneColorAndDepth.rgb = MotionBlur( SceneColorRaw, ScreenPosition );
+#endif
+
+    // DOF and bloom effect
+#if USING_DOF
+	//Only perform the DOF calculation at all if we know (C++ side) that we are actually using it (i.e. we don't want
+	//to just go ahead and calculate this anyway if MaxNearBlurAmount and MaxFarBlurAmount are both 0)
+	
+	//focused scene color in rgb, depth in a
+	half  FocusedWeight = saturate(1 - CalcUnfocusedPercent(FocusedSceneColorAndDepth.a));
+#else
+	half FocusedWeight = 1.0f;
+#endif
+
+	//UnfocusedSceneColor in .rgb, UnfocusedWeight in .a
+	//Scale color back up as it was compressed to the [0-1] range to fit in the fixed point filter buffer
+	half4 UnfocusedSceneColorAndWeight = MAX_SCENE_COLOR * tex2D(BlurredImage,FilterBufferUV);
+
+//	half  WeightSum = max(FocusedWeight + UnfocusedSceneColorAndWeight.a, 0.001);
+    half  WeightSum = FocusedWeight + UnfocusedSceneColorAndWeight.a;
+
+    half3 DOFResult = (FocusedSceneColorAndDepth.rgb * FocusedWeight + UnfocusedSceneColorAndWeight.rgb) / WeightSum;
+
+#if LENS_GHOSTING
+	//Read the vignette value for this pixel from the provided texture.
+	float fVignetteValue = 1.0f - tex2D(LensGhostVignette,UV);
+
+	//Lens-ghosting bits for those that want it.
+	UNROLL;
+	for(int i = 0 ; i < LENS_GHOST_LOOPS ; i++)
+	{
+		float2 ScaledCoords = ((FilterBufferUV - 0.5f) * LensGhostScale[i]) + 0.5f;	//Scale the original texture coords about the centre of the screen.
+		//Now sample the filter buffer (contains bright-pass bloom info only) at the new coords.
+		half4 GhostSample = MAX_SCENE_COLOR * tex2D(BlurredImage, ScaledCoords);
+		//For now just naively add it to the scene (we can handle ramping etc once we see it working!)
+		DOFResult += ((GhostSample.rgb * LensGhostModulate[i].rgb) * LensGhostModulate[i].w) * fVignetteValue;
+	}
+#endif
+
+    // Material effect
+
+    half3 Color = pow(saturate(DOFResult - SceneShadows) * SceneInverseHighLights.rgb, SceneMidTones.rgb);
+    Color = EE_Tonemap(Color);
+    half3 ScaledLuminance = dot(Color.rgb, SceneScaledLuminanceWeights.rgb);
+
+    half3 MaterialResult = GammaOverlayColor.rgb + Color * SceneDesaturation + ScaledLuminance;
+
+	// Gamma correction (note that for some reason HLSL generates better code when we add a color to the
+    // MaterialResult, so I changed the code so that we add GammaOverlayColor / GammaColorScale to the
+    // MaterialResult as opposed to adding GammaOverlayColor to the LinearColor.
+
+	half3 LinearColor = MaterialResult.rgb * GammaColorScale.rgb;
+
+	half3 FinalColor = pow(saturate(LinearColor), GammaInverse);
+	/* SM4 integer pixel hash dither (replaces the float IGN frac() hash). */
+	uint2 eePixel = (uint2)(UV * EE_VisualParams1.yz);
+	uint eeH = eePixel.x * 1973u + eePixel.y * 9277u;
+	eeH ^= eeH >> 13; eeH *= 0x5bd1e995u; eeH ^= eeH >> 15;
+	float eeNoise = (eeH & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+	FinalColor += (eeNoise - 0.5f) * EE_VisualParams1.x;
+	OutColor = RETURN_COLOR( float4(FinalColor, 0.f) );
+
+}

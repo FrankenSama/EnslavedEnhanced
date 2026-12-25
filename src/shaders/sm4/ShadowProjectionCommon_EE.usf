@@ -1,0 +1,173 @@
+/*=============================================================================
+	ShadowProjectionCommon.usf: Contains functions that uniformly filter a depth buffer.
+	Copyright 1998-2009 Epic Games, Inc. All Rights Reserved.
+=============================================================================*/
+
+Texture2D ShadowDepthTexture : register(t1);
+SamplerComparisonState ShadowDepthSampler : register(s1);
+float4 SampleOffsets[NUM_SAMPLE_CHUNKS * 2];
+float2 ShadowBufferSize;
+
+/* Enslaved Enhanced: live visual parameters bound by display.asi on b3. */
+cbuffer EEParams : register(b3)
+{
+    float4 EE_VisualParams0;  /* x enable, y GT7 strength, z saturation, w sharpen */
+    float4 EE_VisualParams1;  /* x dither scale, y width, z height, w texel x */
+    float4 EE_BloomParams;    /* x threshold, y knee, z Karis, w strength */
+    float4 EE_MotionParams0;  /* x strength, y depth, z forceStatic, w debug */
+    float4 EE_MotionParams1;  /* x shutter, y texel y, z jitter, w maxBlur */
+    float4 EE_ShadowParams;   /* x bias, y slope bias, z min clamp, w tap radius */
+    float4 EE_Reserved;       /* slot 6: SpecAA in material blobs; unused here */
+    float4 EE_ShadowPCSSParams;  /* slot 7: x enable, y scale, z minR, w maxR */
+    float4 EE_ShadowPCSSParams1; /* slot 8: x search radius, yzw reserved */
+};
+
+/* Enslaved Enhanced: PCF iterations / default radius (shadow-map texels).
+   16 golden-spiral iterations x 2 rotations = 32 comparison taps. The radius
+   matches the owner-tuned engine ShadowFilterRadius=10 (the D3D9 32-tap rotated
+   PCF the shadow look was approved with, F-195); the earlier D3D10 2-texel
+   radius was 5x narrower and read as harsh/jagged in cutscene close-ups.
+   Overridable at compile time for tuning tests; display.asi passes a live
+   radius in EE_ShadowParams.w (hidden visuals.ini key ShadowRadius). */
+#ifndef EE_PCF_ITERS
+#define EE_PCF_ITERS 16
+#endif
+#ifndef EE_PCF_DEFAULT_RADIUS
+#define EE_PCF_DEFAULT_RADIUS 10.0f
+#endif
+/* Optional PCSS blocker-search taps (EE_ShadowPCSSParams.x enables it live).
+   Raw depth Load fetches need no extra sampler; 16 taps keeps the average
+   blocker depth stable enough to avoid penumbra-radius noise. */
+#ifndef EE_PCSS_SEARCH_ITERS
+#define EE_PCSS_SEARCH_ITERS 16
+#endif
+#ifndef EE_PCSS_BIAS_EPS
+#define EE_PCSS_BIAS_EPS 0.0005f
+#endif
+
+float CalculateOcclusion(float SceneDepth, float ShadowmapDepth)
+{
+	// The standard comparison is SceneDepth < ShadowmapDepth
+	// Using a soft transition based on depth difference
+	// Offsets shadows a bit but reduces self shadowing artifacts considerably
+//NT_GC_FIX - This seems to be broken... replaced it with the non-biased depth check.
+//	float TransitionScale = 60.0f;
+//	return saturate((ShadowmapDepth - SceneDepth) * TransitionScale + 1);
+	return (ShadowmapDepth > SceneDepth) ? 1.0f : 0.0f;
+//NT_END
+}
+
+/**
+* Takes samples and compares and averages manually.
+*
+* @return a PCF value between 0 and 1
+*/
+half ManualPCF(float4 ShadowPosition)
+{
+	/* Enslaved Enhanced: 32-tap per-pixel rotated PCF with receiver-side bias.
+	   The footprint is generated in shadow texels from ShadowBufferSize so it
+	   does not depend on engine-side SampleOffsets tables (unused by the stock
+	   D3D10 shader). */
+	float slope = max(abs(ddx(ShadowPosition.z)), abs(ddy(ShadowPosition.z)));
+	float bias = EE_ShadowParams.x + slope * EE_ShadowParams.y;
+	ShadowPosition.z = max(ShadowPosition.z - bias, EE_ShadowParams.z);
+	float2 texel = 1.0f / max(ShadowBufferSize.xy, float2(1.0f, 1.0f));
+	float radius = EE_ShadowParams.w > 0.0f ? EE_ShadowParams.w : EE_PCF_DEFAULT_RADIUS;
+	/* SM4 integer hash of the shadow position bits replaces the float sine
+	   hash (no sin/frac transcendental pair, uniform rotation per pixel). */
+	uint h = asuint(ShadowPosition.x) * 1973u + asuint(ShadowPosition.y) * 9277u;
+	h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+	float angle = (h & 0x00FFFFFFu) * (6.2831853f / 16777216.0f);
+	float ca = cos(angle);
+	float sa = sin(angle);
+	/* Second rotation = angle + golden angle (2.39996323 rad), via rotation
+	   constants instead of a second sincos pair. */
+	float ca2 = ca * -0.73736888f - sa * 0.67549029f;
+	float sa2 = sa * -0.73736888f + ca * 0.67549029f;
+	/* PCSS (EEParams slots 7/8; display.asi defaults it on since F-272, 0 = fixed): average the blocker
+	   depth over a fixed search disk with raw depth loads, then scale the PCF
+	   radius by the receiver-blocker distance (contact hardening). With
+	   EE_ShadowPCSSParams.x == 0 this leaves the fixed-radius F-269 look. */
+	[branch]
+	if (EE_ShadowPCSSParams.x > 0.5f)
+	{
+		float searchRadius = max(EE_ShadowPCSSParams1.x, 1.0f);
+		float2 bufSize = max(ShadowBufferSize.xy, float2(1.0f, 1.0f));
+		int2 maxCoord = int2(bufSize.x - 1.0f, bufSize.y - 1.0f);
+		float receiverZ = ShadowPosition.z;
+		float blockerSum = 0.0f;
+		float blockerCount = 0.0f;
+		UNROLL
+		for (int Blk = 0; Blk < EE_PCSS_SEARCH_ITERS; Blk++)
+		{
+			float bfi = (float)Blk;
+			float br = sqrt((bfi + 0.5f) / (float)EE_PCSS_SEARCH_ITERS) *
+			           searchRadius;
+			float btheta = bfi * 2.39996323f;
+			float2 bbase = float2(cos(btheta), sin(btheta)) * br * texel;
+			float2 buv = ShadowPosition.xy +
+			             float2(bbase.x * ca - bbase.y * sa,
+			                    bbase.x * sa + bbase.y * ca);
+			int2 bcoord = clamp(int2(buv * bufSize), int2(0, 0), maxCoord);
+			float bd = ShadowDepthTexture.Load(int3(bcoord, 0)).x;
+			if (bd < receiverZ - EE_PCSS_BIAS_EPS)
+			{
+				blockerSum += bd;
+				blockerCount += 1.0f;
+			}
+		}
+		if (blockerCount < 0.5f)
+		{
+			return 1.0f;
+		}
+		float avgBlocker = blockerSum / blockerCount;
+		float dist = max(receiverZ - avgBlocker, 0.0f);
+		float minR = max(EE_ShadowPCSSParams.z, 0.0f);
+		float maxR = max(EE_ShadowPCSSParams.w, minR);
+		radius = clamp(EE_ShadowPCSSParams.y * dist, minR, maxR);
+	}
+	half Shadow = 0.0f;
+	UNROLL
+	for (int Tap = 0; Tap < EE_PCF_ITERS; Tap++)
+	{
+		float fi = (float)Tap;
+		float r = sqrt((fi + 0.5f) / (float)EE_PCF_ITERS) * radius;
+		float theta = fi * 2.39996323f;
+		float2 base = float2(cos(theta), sin(theta)) * r * texel;
+		half2 o1 = half2(base.x * ca - base.y * sa,
+		                 base.x * sa + base.y * ca);
+		half2 o2 = half2(base.x * ca2 - base.y * sa2,
+		                 base.x * sa2 + base.y * ca2);
+		/* SM4 hardware comparison filtering: each tap bilinearly filters a
+		   2x2 block of depth comparisons, so 32 taps cover a 10-texel-radius
+		   disk with 128 texel comparisons and no manual compares. */
+		Shadow += ShadowDepthTexture.SampleCmpLevelZero(
+		              ShadowDepthSampler, ShadowPosition.xy + o1, ShadowPosition.z).r +
+		          ShadowDepthTexture.SampleCmpLevelZero(
+		              ShadowDepthSampler, ShadowPosition.xy + o2, ShadowPosition.z).r;
+	}
+	return Shadow * (1.0f / (float)(EE_PCF_ITERS * 2));
+}
+
+/**
+* Takes samples, compares and billinear filtering are done by hardware.
+*
+* @return a PCF value between 0 and 1
+*/
+half HardwarePCF(float4 ShadowPosition)
+{
+	/* D3D10 never fills SampleOffsets; use the same procedural 32-tap
+	   rotated footprint as ManualPCF for the hardware-entry variants. */
+	return ManualPCF(ShadowPosition);
+}
+
+/**
+* Takes refining samples, retrieving 4 neighboring values in every texture lookup using Fetch4.  
+* The neighboring values are then bilinearly filtered in the shader.
+*
+* @return a PCF value between 0 and 1
+*/
+half Fetch4PCF(float4 ShadowPosition)
+{
+	return ManualPCF(ShadowPosition);
+}

@@ -1,0 +1,49 @@
+/*=============================================================================
+	BranchingPCFProjectionPixelShader_EE.usf: Enslaved Enhanced world-shadow
+	replacement for the branching-PCF permutations. All three entry points share
+	the procedural 32-tap PCF from BranchingPCFCommon_EE.usf.
+=============================================================================*/
+#include "BranchingPCFCommon_EE.usf"
+
+void Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+	// ShadowCoverage raised to the 3rd power helps the penumbra edges blend into the surrounding shadow
+	OutColor = ShadowCoverage * ShadowCoverage * ShadowCoverage;
+}
+
+void HardwarePCFMain(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+	OutColor = ShadowCoverage * ShadowCoverage * ShadowCoverage;
+}
+
+void Fetch4Main(
+	in float4 ScreenPosition : TEXCOORD0,
+	out float4 OutColor : COLOR0
+	)
+{
+	half SceneW;
+	float4 ShadowPosition;
+	CalculateShadowPosition(ScreenPosition, ShadowPosition, SceneW);
+	half AngleGuard = LegacyAngleGuard(ScreenPosition);
+	half ShadowCoverage = ManualPCF(ShadowPosition) * AngleGuard;
+
+	OutColor = ShadowCoverage * ShadowCoverage * ShadowCoverage;
+}
