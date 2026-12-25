@@ -466,9 +466,13 @@ struct VisualValues {
     float shadowPCSSMinRadius;
     float shadowPCSSMaxRadius;
     float shadowPCSSSearchRadius;
+    int gtao;
+    float gtaoStrength;
+    float gtaoRadius;
+    float gtaoBias;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -530,6 +534,23 @@ void LoadVisualValues() {
     g_visualValues.shadowPCSSMinRadius = pcss.minRadius;
     g_visualValues.shadowPCSSMaxRadius = pcss.maxRadius;
     g_visualValues.shadowPCSSSearchRadius = pcss.searchRadius;
+    g_visualValues.gtao = GetPrivateProfileIntA(
+        "Visuals", "GTAO", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
+    GetPrivateProfileStringA("Visuals", "GTAOStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.gtaoStrength = (float)atof(buffer);
+    if (g_visualValues.gtaoStrength < 0.0f) g_visualValues.gtaoStrength = 0.0f;
+    if (g_visualValues.gtaoStrength > 2.0f) g_visualValues.gtaoStrength = 2.0f;
+    GetPrivateProfileStringA("Visuals", "GTAORadius", "120", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.gtaoRadius = (float)atof(buffer);
+    if (g_visualValues.gtaoRadius < 5.0f) g_visualValues.gtaoRadius = 5.0f;
+    if (g_visualValues.gtaoRadius > 400.0f) g_visualValues.gtaoRadius = 400.0f;
+    GetPrivateProfileStringA("Visuals", "GTAOBias", "4.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.gtaoBias = (float)atof(buffer);
+    if (g_visualValues.gtaoBias < 0.0f) g_visualValues.gtaoBias = 0.0f;
+    if (g_visualValues.gtaoBias > 50.0f) g_visualValues.gtaoBias = 50.0f;
     g_visualWritten = g_visualValues;
 }
 
@@ -636,6 +657,21 @@ void FlushVisualValues(bool force) {
         g_visualWritten.shadowPCSSSearchRadius) {
         WriteVisualFloat("ShadowPCSSSearchRadius",
                          g_visualValues.shadowPCSSSearchRadius);
+    }
+    if (g_visualValues.gtao != g_visualWritten.gtao) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", g_visualValues.gtao);
+        WritePrivateProfileStringA("Visuals", "GTAO", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.gtaoStrength != g_visualWritten.gtaoStrength) {
+        WriteVisualFloat("GTAOStrength", g_visualValues.gtaoStrength);
+    }
+    if (g_visualValues.gtaoRadius != g_visualWritten.gtaoRadius) {
+        WriteVisualFloat("GTAORadius", g_visualValues.gtaoRadius);
+    }
+    if (g_visualValues.gtaoBias != g_visualWritten.gtaoBias) {
+        WriteVisualFloat("GTAOBias", g_visualValues.gtaoBias);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1681,6 +1717,23 @@ void DrawVisualsPage() {
             "max 18, search 18. With 32 PCF taps keep max around 18; larger "
             "values can show sparse-tap stipple."));
 
+    SectionHeader(Tr("Ambient occlusion (GTAO)"));
+    {
+        bool gtao = g_visualValues.gtao != 0;
+        if (RowCheckbox(Tr("Enable GTAO"), &gtao, "live")) {
+            g_visualValues.gtao = gtao ? 1 : 0;
+        }
+        Hint(Tr("Ground-truth horizon AO from raw depth in the HDR scene "
+                "before DOF, bloom and tonemap. Grounds crevices, grass roots "
+                "and contact areas. Off by default; live."));
+        RowSliderFloat(Tr("AO strength"), &g_visualValues.gtaoStrength, 0.0f,
+                       2.0f, "%.2f", "live");
+        RowSliderFloat(Tr("AO radius (cm)"), &g_visualValues.gtaoRadius, 10.0f,
+                       300.0f, "%.0f", "live");
+        RowSliderFloat(Tr("AO bias (cm)"), &g_visualValues.gtaoBias, 0.0f,
+                       20.0f, "%.1f", "live");
+    }
+
     SectionHeader(Tr("Texture"));
     RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
@@ -1709,6 +1762,10 @@ void DrawVisualsPage() {
         g_visualValues.shadowPCSSMinRadius = (float)EE_PCSS_DEFAULT_MIN_RADIUS;
         g_visualValues.shadowPCSSMaxRadius = (float)EE_PCSS_DEFAULT_MAX_RADIUS;
         g_visualValues.shadowPCSSSearchRadius = (float)EE_PCSS_DEFAULT_SEARCH_RADIUS;
+        g_visualValues.gtao = 0;
+        g_visualValues.gtaoStrength = 1.0f;
+        g_visualValues.gtaoRadius = 120.0f;
+        g_visualValues.gtaoBias = 4.0f;
     }
 }
 

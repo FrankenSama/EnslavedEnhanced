@@ -203,6 +203,8 @@ typedef void (STDMETHODCALLTYPE *PSSetShader10Fn)(ID3D10Device*,
 typedef void (STDMETHODCALLTYPE *UpdateSubresource10Fn)(
     ID3D10Device*, ID3D10Resource*, UINT, const D3D10_BOX*, const void*, UINT,
     UINT);
+typedef void (STDMETHODCALLTYPE *ClearDepthStencilView10Fn)(
+    ID3D10Device*, ID3D10DepthStencilView*, UINT, FLOAT, UINT);
 typedef void (STDMETHODCALLTYPE *RSSetState10Fn)(
     ID3D10Device*, ID3D10RasterizerState*);
 typedef HRESULT (STDMETHODCALLTYPE *CreateRasterizerState10Fn)(
@@ -222,6 +224,7 @@ const int kVtable10OMSetBlendState        = 25;
 const int kVtable10OMSetDepthStencilState = 26;
 const int kVtable10RSSetState             = 29;
 const int kVtable10UpdateSubresource         = 34;
+const int kVtable10ClearDepthStencilView     = 36;
 const int kVtable10CheckMultisampleQualityLevels = 91;
 const int kVtable10CreateRasterizerState     = 85;
 const int kVtable10CreateSamplerState        = 86;
@@ -261,6 +264,7 @@ PSSetSamplers10Fn g_realD3D10PSSetSamplers = NULL;
 VSSetSamplers10Fn g_realD3D10VSSetSamplers = NULL;
 GSSetSamplers10Fn g_realD3D10GSSetSamplers = NULL;
 UpdateSubresource10Fn g_realD3D10UpdateSubresource = NULL;
+ClearDepthStencilView10Fn g_realD3D10ClearDepthStencilView = NULL;
 RSSetState10Fn g_realD3D10RSSetState = NULL;
 /* Main-menu reflection material pixel shader (hash 92CC63D1) and its live
    frame offset, driven by hudscale's F10 "Frame up / down" slider. */
@@ -323,6 +327,7 @@ struct D3D10DeviceEntry {
     PSSetShader10Fn psSetShader;
     PSSetSamplers10Fn psSetSamplers;
     UpdateSubresource10Fn updateSubresource;
+    ClearDepthStencilView10Fn clearDepthStencilView;
     RSSetState10Fn rsSetState;
     CreateRasterizerState10Fn createRasterizerState;
     VSSetSamplers10Fn vsSetSamplers;
@@ -383,6 +388,18 @@ struct D3D10DeviceEntry {
     bool loggedWaterReflectionClip;
     D3D10WaterClipRaster waterClipRasters[32];
     int waterClipRasterCount;
+    /* Main scene depth/HDR tracking for GTAO (F-299): persistent across
+       engine target switches so the pre-clear hook can recognise the main
+       scene depth clear and the full-size HDR target. */
+    ID3D10DepthStencilView* mainSceneDsv;
+    ID3D10Texture2D* mainHdrTexture;
+    UINT mainHdrWidth;
+    UINT mainHdrHeight;
+    DXGI_FORMAT mainHdrFormat;
+    DXGI_SAMPLE_DESC mainHdrSampleDesc;
+    UINT mainSceneDepthWidth;
+    UINT mainSceneDepthHeight;
+    bool mainSceneDepthDirty;
 };
 bool g_d3d10InHudRedirect = false;
 int g_d3d10BlendLogs = 0;
@@ -399,6 +416,12 @@ void RunD3D10ShadowBlur(D3D10DeviceEntry* entry);
 bool IsD3D10WorldShadowShader(ID3D10PixelShader* shader);
 void RunD3D10PostAA(IDXGISwapChain* swapChain);
 void ReleaseD3D10PostAATargets();
+void D3D10GTAOOnViewProj(const float* m);
+void D3D10GTAOOnDraw(D3D10DeviceEntry* entry);
+void D3D10GTAOOnClear(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv,
+                      UINT flags);
+void D3D10GTAOEndFrame();
+void ReleaseD3D10GTAOAll();
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -666,6 +689,62 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
             entry->engineTargetWidth = width;
             entry->engineTargetHeight = height;
             entry->engineTargetSampleDesc = sampleDesc;
+            /* Remember the full-size scene depth DSV for the GTAO pre-clear
+               snapshot. The 1920x1080 scene-capture view uses a smaller DSV
+               and must not replace the main one. */
+            if (depthStencil) {
+                UINT dw = 0;
+                UINT dh = 0;
+                DXGI_SAMPLE_DESC dsd = { 1, 0 };
+                if (DescribeD3D10DSV(depthStencil, &dw, &dh, &dsd) &&
+                    dw == width && dh == height) {
+                    const UINT64 area = (UINT64)dw * (UINT64)dh;
+                    const UINT64 current =
+                        (UINT64)entry->mainSceneDepthWidth *
+                        (UINT64)entry->mainSceneDepthHeight;
+                    if (!entry->mainSceneDsv || area >= current) {
+                        if (entry->mainSceneDsv != depthStencil) {
+                            if (entry->mainSceneDsv) {
+                                entry->mainSceneDsv->Release();
+                            }
+                            depthStencil->AddRef();
+                            entry->mainSceneDsv = depthStencil;
+                        }
+                        entry->mainSceneDepthWidth = dw;
+                        entry->mainSceneDepthHeight = dh;
+                    }
+                }
+            }
+            if (entry->engineRtv) {
+                ID3D10Resource* rtvResource = NULL;
+                entry->engineRtv->GetResource(&rtvResource);
+                if (rtvResource) {
+                    ID3D10Texture2D* hdrTexture = NULL;
+                    if (SUCCEEDED(rtvResource->QueryInterface(
+                            __uuidof(ID3D10Texture2D), (void**)&hdrTexture)) &&
+                        hdrTexture) {
+                        const UINT64 area = (UINT64)width * (UINT64)height;
+                        const UINT64 current =
+                            (UINT64)entry->mainHdrWidth *
+                            (UINT64)entry->mainHdrHeight;
+                        if (!entry->mainHdrTexture || area >= current) {
+                            if (entry->mainHdrTexture) {
+                                entry->mainHdrTexture->Release();
+                            }
+                            entry->mainHdrTexture = hdrTexture;
+                            hdrTexture = NULL;
+                            entry->mainHdrWidth = width;
+                            entry->mainHdrHeight = height;
+                            entry->mainHdrFormat = format;
+                            entry->mainHdrSampleDesc = sampleDesc;
+                        }
+                        if (hdrTexture) {
+                            hdrTexture->Release();
+                        }
+                    }
+                    rtvResource->Release();
+                }
+            }
         }
     }
 }
@@ -1492,6 +1571,7 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10GTAOOnDraw(entry);
     const bool sceneSmoke = indexCount == kD3D10SceneSmokeIndexCount;
     if (entry->pendingC7b4Redirect && !sceneSmoke) {
         D3D10StartHoloRedirectFromPending(entry);
@@ -1524,6 +1604,7 @@ void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10GTAOOnDraw(entry);
     if (entry->pendingC7b4Redirect) {
         D3D10StartHoloRedirectFromPending(entry);
     }
@@ -1545,6 +1626,7 @@ void STDMETHODCALLTYPE D3D10DrawIndexedInstancedDetour(
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10GTAOOnDraw(entry);
     entry->drawIndexedInstanced(device, indexCountPerInstance, instanceCount,
                                 startIndex, baseVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -1565,6 +1647,7 @@ void STDMETHODCALLTYPE D3D10DrawInstancedDetour(
         return;
     }
     D3D10BindEEParamsIfNeeded(device, entry);
+    D3D10GTAOOnDraw(entry);
     entry->drawInstanced(device, vertexCountPerInstance, instanceCount,
                          startVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -2219,6 +2302,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
         }
         MaintainD3D10WindowStyle();
         D3D10PerFrameWork();
+        D3D10GTAOEndFrame();
     }
     if (!g_realD3D10Present) {
         return DXGI_ERROR_INVALID_CALL;
@@ -2238,6 +2322,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
 
 void ReleaseD3D10SwapChainReferences() {
     ReleaseD3D10PostAATargets();
+    ReleaseD3D10GTAOAll();
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         D3D10DeviceEntry* entry = &g_d3d10Devices[i];
         if (!entry->device) {
@@ -2254,6 +2339,20 @@ void ReleaseD3D10SwapChainReferences() {
         entry->passSawC7b4 = false;
         entry->passSawSrcAlpha = false;
         ReleaseD3D10EngineTarget(entry);
+        if (entry->mainSceneDsv) {
+            entry->mainSceneDsv->Release();
+            entry->mainSceneDsv = NULL;
+        }
+        entry->mainSceneDepthWidth = 0;
+        entry->mainSceneDepthHeight = 0;
+        entry->mainSceneDepthDirty = false;
+        if (entry->mainHdrTexture) {
+            entry->mainHdrTexture->Release();
+            entry->mainHdrTexture = NULL;
+        }
+        entry->mainHdrWidth = 0;
+        entry->mainHdrHeight = 0;
+        entry->mainHdrFormat = DXGI_FORMAT_UNKNOWN;
         entry->overlay.usedThisFrame = false;
         entry->canvasOverlay.usedThisFrame = false;
         if (entry->omSetRenderTargets) {
@@ -3235,6 +3334,7 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
             const float det = D3D10MatrixDet4(cb);
             if (det > 1e-6f) {
                 entry->waterReflectionView = false;
+                D3D10GTAOOnViewProj(cb);
             } else if (det < -1e-6f) {
                 entry->waterReflectionView = true;
             }
@@ -3244,6 +3344,7 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
 
 #include "d3d10_visuals.inc"
 #include "d3d10_postaa.inc"
+#include "d3d10_gtao.inc"
 
 /* The D3D10 device vtable is hooked instead of the method code: under DXVK
    + ReShade the device object is ReShade's wrapper, whose vtable entries are
@@ -3256,6 +3357,7 @@ void* g_d3d10PrevOMSetBlendState = NULL;
 void* g_d3d10PrevOMSetDepthStencilState = NULL;
 void* g_d3d10PrevRSSetState = NULL;
 void* g_d3d10PrevUpdateSubresource = NULL;
+void* g_d3d10PrevClearDepthStencilView = NULL;
 void* g_d3d10PrevDrawIndexed = NULL;
 void* g_d3d10PrevDraw = NULL;
 void* g_d3d10PrevDrawIndexedInstanced = NULL;
@@ -3305,6 +3407,10 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10UpdateSubresourceDetour,
           &g_d3d10PrevUpdateSubresource,
           (void**)&entry->updateSubresource },
+        { kVtable10ClearDepthStencilView,
+          (void*)&D3D10ClearDepthStencilViewDetour,
+          &g_d3d10PrevClearDepthStencilView,
+          (void**)&entry->clearDepthStencilView },
         { kVtable10DrawIndexed, (void*)&D3D10DrawIndexedDetour,
           &g_d3d10PrevDrawIndexed, (void**)&entry->drawIndexed },
         { kVtable10Draw, (void*)&D3D10DrawDetour,
@@ -3378,6 +3484,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevUpdateSubresource) {
         g_realD3D10UpdateSubresource = entry->updateSubresource;
+    }
+    if (g_d3d10PrevClearDepthStencilView) {
+        g_realD3D10ClearDepthStencilView = entry->clearDepthStencilView;
     }
     if (g_d3d10PrevDrawIndexed) {
         g_realD3D10DrawIndexed = entry->drawIndexed;

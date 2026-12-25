@@ -231,6 +231,15 @@ struct VisualSettings {
     float shadowPCSSMinRadius; /* minimum PCF disk radius (shadow-map texels) */
     float shadowPCSSMaxRadius; /* maximum PCF disk radius (shadow-map texels) */
     float shadowPCSSSearchRadius; /* blocker search radius (shadow-map texels) */
+    int   gtao;             /* D3D10 GTAO ambient occlusion (off by default) */
+    float gtaoStrength;     /* AO darkening strength, 0..2 */
+    float gtaoRadius;       /* world-space AO radius in cm */
+    float gtaoBias;         /* AO depth bias in cm */
+    float gtaoFadeStart;    /* AO distance fade start in cm */
+    float gtaoFadeEnd;      /* AO distance fade end in cm */
+    int   gtaoSteps;        /* ray-march steps per slice side */
+    int   gtaoSlices;       /* number of slice lines (x2 sides) */
+    int   gtaoDebug;        /* 0 off, 1 AO mask, 2 linear depth, 3 normals */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
@@ -239,7 +248,9 @@ VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.
                              (float)EE_PCSS_DEFAULT_SCALE,
                              (float)EE_PCSS_DEFAULT_MIN_RADIUS,
                              (float)EE_PCSS_DEFAULT_MAX_RADIUS,
-                             (float)EE_PCSS_DEFAULT_SEARCH_RADIUS };
+                             (float)EE_PCSS_DEFAULT_SEARCH_RADIUS,
+                             0, 1.0f, 120.0f, 4.0f, 2500.0f, 6000.0f,
+                             5, 4, 0 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -527,6 +538,48 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.shadowPCSSMinRadius = pcss.minRadius;
     g_visuals.shadowPCSSMaxRadius = pcss.maxRadius;
     g_visuals.shadowPCSSSearchRadius = pcss.searchRadius;
+    /* D3D10 GTAO ambient occlusion (F-299; off by default, live). */
+    g_visuals.gtao = GetPrivateProfileIntA("Visuals", "GTAO", 0,
+                                           g_visualsIniPath.c_str()) != 0;
+    GetPrivateProfileStringA("Visuals", "GTAOStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.gtaoStrength = (float)atof(buffer);
+    if (g_visuals.gtaoStrength < 0.0f) g_visuals.gtaoStrength = 0.0f;
+    if (g_visuals.gtaoStrength > 2.0f) g_visuals.gtaoStrength = 2.0f;
+    GetPrivateProfileStringA("Visuals", "GTAORadius", "120", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.gtaoRadius = (float)atof(buffer);
+    if (g_visuals.gtaoRadius < 5.0f) g_visuals.gtaoRadius = 5.0f;
+    if (g_visuals.gtaoRadius > 400.0f) g_visuals.gtaoRadius = 400.0f;
+    GetPrivateProfileStringA("Visuals", "GTAOBias", "4.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.gtaoBias = (float)atof(buffer);
+    if (g_visuals.gtaoBias < 0.0f) g_visuals.gtaoBias = 0.0f;
+    if (g_visuals.gtaoBias > 50.0f) g_visuals.gtaoBias = 50.0f;
+    GetPrivateProfileStringA("Visuals", "GTAOFadeStart", "2500", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.gtaoFadeStart = (float)atof(buffer);
+    if (g_visuals.gtaoFadeStart < 100.0f) g_visuals.gtaoFadeStart = 100.0f;
+    if (g_visuals.gtaoFadeStart > 20000.0f) g_visuals.gtaoFadeStart = 20000.0f;
+    GetPrivateProfileStringA("Visuals", "GTAOFadeEnd", "6000", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.gtaoFadeEnd = (float)atof(buffer);
+    if (g_visuals.gtaoFadeEnd < 200.0f) g_visuals.gtaoFadeEnd = 200.0f;
+    if (g_visuals.gtaoFadeEnd > 20000.0f) g_visuals.gtaoFadeEnd = 20000.0f;
+    if (g_visuals.gtaoFadeEnd < g_visuals.gtaoFadeStart + 100.0f)
+        g_visuals.gtaoFadeEnd = g_visuals.gtaoFadeStart + 100.0f;
+    g_visuals.gtaoSteps = GetPrivateProfileIntA(
+        "Visuals", "GTAOSteps", 5, g_visualsIniPath.c_str());
+    if (g_visuals.gtaoSteps < 2) g_visuals.gtaoSteps = 2;
+    if (g_visuals.gtaoSteps > 16) g_visuals.gtaoSteps = 16;
+    g_visuals.gtaoSlices = GetPrivateProfileIntA(
+        "Visuals", "GTAOSlices", 4, g_visualsIniPath.c_str());
+    if (g_visuals.gtaoSlices < 2) g_visuals.gtaoSlices = 2;
+    if (g_visuals.gtaoSlices > 8) g_visuals.gtaoSlices = 8;
+    g_visuals.gtaoDebug = GetPrivateProfileIntA(
+        "Visuals", "GTAODebug", 0, g_visualsIniPath.c_str());
+    if (g_visuals.gtaoDebug < 0) g_visuals.gtaoDebug = 0;
+    if (g_visuals.gtaoDebug > 3) g_visuals.gtaoDebug = 3;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -5389,7 +5442,26 @@ const char* kDefaultVisualsIni =
     "; PCSS maximum filter radius in shadow-map texels, 8-32 (keep near 18 with 32 taps).\r\n"
     "ShadowPCSSMaxRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_MAX_RADIUS) "\r\n"
     "; PCSS blocker-search disk radius in shadow-map texels, 4-32.\r\n"
-    "ShadowPCSSSearchRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_SEARCH_RADIUS) "\r\n";
+    "ShadowPCSSSearchRadius=" EE_INI_TEXT(EE_PCSS_DEFAULT_SEARCH_RADIUS) "\r\n"
+    "\r\n"
+    "; 1 = enable GTAO ambient occlusion on the D3D10 renderer (HDR pre-post); 0 = off.\r\n"
+    "GTAO=0\r\n"
+    "; GTAO darkening strength, 0.0-2.0 (1.0 = full AO).\r\n"
+    "GTAOStrength=1.0\r\n"
+    "; GTAO world-space radius in cm, 5-400.\r\n"
+    "GTAORadius=120\r\n"
+    "; GTAO depth bias in cm, 0.0-50.0.\r\n"
+    "GTAOBias=4.0\r\n"
+    "; GTAO distance fade start in cm, 100-20000 (hidden live key).\r\n"
+    "GTAOFadeStart=2500\r\n"
+    "; GTAO distance fade end in cm, 200-20000 (hidden live key).\r\n"
+    "GTAOFadeEnd=6000\r\n"
+    "; GTAO ray-march steps per slice side, 2-16 (hidden live key).\r\n"
+    "GTAOSteps=5\r\n"
+    "; GTAO slice lines (each has two sides), 2-8 (hidden live key).\r\n"
+    "GTAOSlices=4\r\n"
+    "; GTAO debug view: 0 = off, 1 = AO mask, 2 = linear depth, 3 = normals (hidden).\r\n"
+    "GTAODebug=0\r\n";
 
 void WriteDefaultVisualsIniIfMissing(const std::string& path) {
     if (path.empty()) {
@@ -5681,13 +5753,18 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     Log(EE_LEVEL_INFO,
         "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u "
         "postAA=%d shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
-        "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f",
+        "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f gtao=%d "
+        "gtaoStrength=%.2f gtaoRadius=%.0f gtaoBias=%.1f gtaoSteps=%d "
+        "gtaoSlices=%d gtaoDebug=%d",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
         g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
         g_visuals.shadowRadius,
         g_visuals.shadowDenoise, g_visuals.shadowPCSS,
         g_visuals.shadowPCSSScale, g_visuals.shadowPCSSMinRadius,
-        g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius);
+        g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius,
+        g_visuals.gtao, g_visuals.gtaoStrength, g_visuals.gtaoRadius,
+        g_visuals.gtaoBias, g_visuals.gtaoSteps, g_visuals.gtaoSlices,
+        g_visuals.gtaoDebug);
 
     /* The engine asks for its viewport size before it creates the device - the
        log shows the request about 28 ms earlier. Seed the decided size now so

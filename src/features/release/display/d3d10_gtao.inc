@@ -1,0 +1,803 @@
+/* ---- D3D10 GTAO (ground-truth ambient occlusion) (F-299) ----------------
+   Runs inside the engine's pre-clear ClearDepthStencilView hook, while the
+   main scene depth buffer and the finished HDR scene target are both valid.
+   The raw R24 scene depth SRV is bound only after OM is switched off the
+   scene DSV (binding order verified in F-297 under DXVK 3.2). Passes:
+     1. quarter-resolution GTAO mask: Algorithm 1 of Jimenez et al. 2016
+        (slices around the view vector, horizon search, analytic cosine-
+        weighted inner integral), packed RGBA16F R = AO, G = view depth W;
+     2. 5x5 quarter-res depth-aware bilateral blur (same packed layout);
+     3. full-res depth-aware bilinear upsample + alpha-preserving multiply
+        blend into the engine HDR target before DOF/bloom/tonemap run.
+   HDR alpha (the engine's 1/W depth encoding for DOF/motion blur) is kept
+   untouched by the blend (RGB = DEST_COLOR * src, alpha = DEST alpha).
+   Single-sample raw depth only (MSAA scene targets skip AO). Off by default;
+   live visuals.ini keys drive it. */
+
+#include "d3d10_gtao_data.inc"
+
+struct EEGTAOConstants {
+    float c0[4];   /* x radius cm, y bias cm, z strength, w steps */
+    float c1[4];   /* x slices, y max screen radius fraction, z debug */
+    float c2[4];   /* x depthW, y depthH, z AO width, w AO height */
+    float c3[4];   /* x linearA, y linearB, z projX, w projY */
+    float c4[4];   /* x fade start, y fade end */
+};
+
+struct D3D10GTAOState {
+    ID3D10Device* ownerDevice;
+    ID3D10VertexShader* vs;
+    ID3D10PixelShader* maskPs;
+    ID3D10PixelShader* blurPs;
+    ID3D10PixelShader* applyPs;
+    ID3D10RasterizerState* raster;
+    ID3D10DepthStencilState* depthState;
+    ID3D10BlendState* multiplyBlend;
+    ID3D10BlendState* replaceRgbBlend;
+    ID3D10Buffer* params;
+    bool failed;
+    bool loggedActive;
+    bool loggedUnsupported;
+    bool loggedMsaaSkip;
+    UINT width;
+    UINT height;
+    DXGI_FORMAT format;
+    UINT aoWidth;
+    UINT aoHeight;
+    ID3D10Resource* hdrSrcResource;
+    ID3D10RenderTargetView* hdrRtv;
+    ID3D10Texture2D* aoTexture;
+    ID3D10RenderTargetView* aoRtv;
+    ID3D10ShaderResourceView* aoSrv;
+    ID3D10Texture2D* aoBlurTexture;
+    ID3D10RenderTargetView* aoBlurRtv;
+    ID3D10ShaderResourceView* aoBlurSrv;
+    ID3D10Resource* depthSrcResource;
+    ID3D10ShaderResourceView* depthSrcSrv;
+};
+D3D10GTAOState g_d3d10GTAO;
+float g_d3d10GTAOViewProj[16];
+bool g_d3d10GTAOViewProjValid = false;
+
+void D3D10GTAOOnViewProj(const float* m) {
+    if (!m) {
+        return;
+    }
+    memcpy(g_d3d10GTAOViewProj, m, sizeof(g_d3d10GTAOViewProj));
+    g_d3d10GTAOViewProjValid = true;
+}
+
+bool D3D10GTAOInvertMatrix4(const float* m, float* out) {
+    float a[4][8];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            a[r][c] = m[r * 4 + c];
+            a[r][c + 4] = (r == c) ? 1.0f : 0.0f;
+        }
+    }
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        float best = fabsf(a[pivot][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            const float v = fabsf(a[r][col]);
+            if (v > best) {
+                best = v;
+                pivot = r;
+            }
+        }
+        if (best < 1e-9f) {
+            return false;
+        }
+        if (pivot != col) {
+            for (int c = 0; c < 8; ++c) {
+                const float t = a[col][c];
+                a[col][c] = a[pivot][c];
+                a[pivot][c] = t;
+            }
+        }
+        const float inv = 1.0f / a[col][col];
+        for (int c = 0; c < 8; ++c) {
+            a[col][c] *= inv;
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) {
+                continue;
+            }
+            const float f = a[r][col];
+            if (f != 0.0f) {
+                for (int c = 0; c < 8; ++c) {
+                    a[r][c] -= f * a[col][c];
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            out[r * 4 + c] = a[r][c + 4];
+        }
+    }
+    return true;
+}
+
+void D3D10GTAOUnprojectCPU(const float* invViewProj, float nx, float ny,
+                           float z, float out[3]) {
+    const float v[4] = { nx, ny, z, 1.0f };
+    float h[4];
+    for (int c = 0; c < 4; ++c) {
+        h[c] = v[0] * invViewProj[0 * 4 + c] +
+               v[1] * invViewProj[1 * 4 + c] +
+               v[2] * invViewProj[2 * 4 + c] +
+               v[3] * invViewProj[3 * 4 + c];
+    }
+    const float w = (fabsf(h[3]) > 1e-12f) ? 1.0f / h[3] : 0.0f;
+    out[0] = h[0] * w;
+    out[1] = h[1] * w;
+    out[2] = h[2] * w;
+}
+
+bool D3D10SameDepthResource(ID3D10DepthStencilView* a,
+                            ID3D10DepthStencilView* b) {
+    if (!a || !b) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    ID3D10Resource* ra = NULL;
+    ID3D10Resource* rb = NULL;
+    a->GetResource(&ra);
+    b->GetResource(&rb);
+    const bool same = ra && rb && ra == rb;
+    if (ra) ra->Release();
+    if (rb) rb->Release();
+    return same;
+}
+
+void ReleaseD3D10GTAOTargets() {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (s.depthSrcSrv) { s.depthSrcSrv->Release(); s.depthSrcSrv = NULL; }
+    if (s.depthSrcResource) { s.depthSrcResource->Release(); s.depthSrcResource = NULL; }
+    if (s.aoBlurSrv) { s.aoBlurSrv->Release(); s.aoBlurSrv = NULL; }
+    if (s.aoBlurRtv) { s.aoBlurRtv->Release(); s.aoBlurRtv = NULL; }
+    if (s.aoBlurTexture) { s.aoBlurTexture->Release(); s.aoBlurTexture = NULL; }
+    if (s.aoSrv) { s.aoSrv->Release(); s.aoSrv = NULL; }
+    if (s.aoRtv) { s.aoRtv->Release(); s.aoRtv = NULL; }
+    if (s.aoTexture) { s.aoTexture->Release(); s.aoTexture = NULL; }
+    if (s.hdrRtv) { s.hdrRtv->Release(); s.hdrRtv = NULL; }
+    if (s.hdrSrcResource) { s.hdrSrcResource->Release(); s.hdrSrcResource = NULL; }
+    s.width = 0;
+    s.height = 0;
+    s.aoWidth = 0;
+    s.aoHeight = 0;
+    s.format = DXGI_FORMAT_UNKNOWN;
+}
+
+void ReleaseD3D10GTAOAll() {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    ReleaseD3D10GTAOTargets();
+    if (s.vs) { s.vs->Release(); s.vs = NULL; }
+    if (s.maskPs) { s.maskPs->Release(); s.maskPs = NULL; }
+    if (s.blurPs) { s.blurPs->Release(); s.blurPs = NULL; }
+    if (s.applyPs) { s.applyPs->Release(); s.applyPs = NULL; }
+    if (s.raster) { s.raster->Release(); s.raster = NULL; }
+    if (s.depthState) { s.depthState->Release(); s.depthState = NULL; }
+    if (s.multiplyBlend) { s.multiplyBlend->Release(); s.multiplyBlend = NULL; }
+    if (s.replaceRgbBlend) { s.replaceRgbBlend->Release(); s.replaceRgbBlend = NULL; }
+    if (s.params) { s.params->Release(); s.params = NULL; }
+    s.ownerDevice = NULL;
+    s.failed = false;
+    s.loggedActive = false;
+    s.loggedUnsupported = false;
+    s.loggedMsaaSkip = false;
+    g_d3d10GTAOViewProjValid = false;
+}
+
+bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (!entry || !entry->device) {
+        return false;
+    }
+    ID3D10Device* device = entry->device;
+    if (s.ownerDevice && s.ownerDevice != device) {
+        ReleaseD3D10GTAOAll();
+    }
+    s.ownerDevice = device;
+    if (s.failed) {
+        return false;
+    }
+    CreateVertexShader10Fn realVS = entry->createVertexShader
+        ? entry->createVertexShader : g_realD3D10CreateVertexShader;
+    CreatePixelShader10Fn realPS = entry->createPixelShader
+        ? entry->createPixelShader : g_realD3D10CreatePixelShader;
+    if (!s.vs) {
+        if (!realVS || FAILED(realVS(device, kD3D10OverlayVS,
+                                     sizeof(kD3D10OverlayVS), &s.vs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: vertex shader creation "
+                "failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.maskPs) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAOMaskPS,
+                                     sizeof(kD3D10GTAOMaskPS), &s.maskPs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: AO mask shader "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.blurPs) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAOBlurPS,
+                                     sizeof(kD3D10GTAOBlurPS), &s.blurPs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: blur shader "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.applyPs) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAOApplyPS,
+                                     sizeof(kD3D10GTAOApplyPS), &s.applyPs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: apply shader "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.raster) {
+        if (!entry->createRasterizerState) {
+            s.failed = true;
+            return false;
+        }
+        D3D10_RASTERIZER_DESC raster;
+        ZeroMemory(&raster, sizeof(raster));
+        raster.FillMode = D3D10_FILL_SOLID;
+        raster.CullMode = D3D10_CULL_NONE;
+        raster.DepthClipEnable = FALSE;
+        if (FAILED(entry->createRasterizerState(device, &raster, &s.raster))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: rasterizer state "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.depthState) {
+        D3D10_DEPTH_STENCIL_DESC depth;
+        ZeroMemory(&depth, sizeof(depth));
+        depth.DepthEnable = FALSE;
+        depth.StencilEnable = FALSE;
+        if (FAILED(device->CreateDepthStencilState(&depth, &s.depthState))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: depth-stencil state "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.multiplyBlend || !s.replaceRgbBlend) {
+        D3D10_BLEND_DESC bd;
+        ZeroMemory(&bd, sizeof(bd));
+        bd.BlendEnable[0] = TRUE;
+        bd.BlendOp = D3D10_BLEND_OP_ADD;
+        bd.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        bd.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        /* RGB *= source colour; alpha preserved (ZERO / ONE). */
+        bd.SrcBlend = D3D10_BLEND_DEST_COLOR;
+        bd.DestBlend = D3D10_BLEND_ZERO;
+        bd.SrcBlendAlpha = D3D10_BLEND_ZERO;
+        bd.DestBlendAlpha = D3D10_BLEND_ONE;
+        if (!s.multiplyBlend &&
+            (FAILED(device->CreateBlendState(&bd, &s.multiplyBlend)) ||
+             !s.multiplyBlend)) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: multiply blend state "
+                "creation failed; AO disabled");
+            return false;
+        }
+        /* RGB replaced by source colour; alpha preserved (debug views). */
+        bd.SrcBlend = D3D10_BLEND_ONE;
+        bd.DestBlend = D3D10_BLEND_ZERO;
+        if (!s.replaceRgbBlend &&
+            (FAILED(device->CreateBlendState(&bd, &s.replaceRgbBlend)) ||
+             !s.replaceRgbBlend)) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: replace blend state "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.params) {
+        D3D10_BUFFER_DESC buffer;
+        ZeroMemory(&buffer, sizeof(buffer));
+        buffer.ByteWidth = sizeof(float) * 4 * 5;
+        buffer.Usage = D3D10_USAGE_DEFAULT;
+        buffer.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+        if (FAILED(device->CreateBuffer(&buffer, NULL, &s.params))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: constant buffer "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
+                            DXGI_FORMAT format) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    /* Quarter-resolution AO mask: keeps the horizon pass near ~1 ms at 4K
+       on the target laptop (half-res was much heavier); the raw R24 depth is
+       sampled directly, so no intermediate depth copy pass is needed. */
+    const UINT aoWidth = (width + 3) / 4;
+    const UINT aoHeight = (height + 3) / 4;
+    if (s.aoTexture && s.aoBlurTexture &&
+        s.width == width && s.height == height && s.aoWidth == aoWidth &&
+        s.aoHeight == aoHeight && s.format == format) {
+        return true;
+    }
+    ReleaseD3D10GTAOTargets();
+    ID3D10Device* device = entry->device;
+
+    D3D10_TEXTURE2D_DESC ad;
+    ZeroMemory(&ad, sizeof(ad));
+    ad.Width = aoWidth;
+    ad.Height = aoHeight;
+    ad.MipLevels = 1;
+    ad.ArraySize = 1;
+    ad.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    ad.SampleDesc.Count = 1;
+    ad.Usage = D3D10_USAGE_DEFAULT;
+    ad.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&ad, NULL, &s.aoTexture)) ||
+        !s.aoTexture ||
+        FAILED(device->CreateRenderTargetView(s.aoTexture, NULL, &s.aoRtv)) ||
+        !s.aoRtv ||
+        FAILED(device->CreateShaderResourceView(s.aoTexture, NULL, &s.aoSrv)) ||
+        !s.aoSrv) {
+        Log(EE_LEVEL_WARN, "display: D3D10 GTAO: AO mask target creation "
+            "failed (%ux%u)", aoWidth, aoHeight);
+        ReleaseD3D10GTAOTargets();
+        return false;
+    }
+    if (FAILED(device->CreateTexture2D(&ad, NULL, &s.aoBlurTexture)) ||
+        !s.aoBlurTexture ||
+        FAILED(device->CreateRenderTargetView(s.aoBlurTexture, NULL,
+                                              &s.aoBlurRtv)) || !s.aoBlurRtv ||
+        FAILED(device->CreateShaderResourceView(s.aoBlurTexture, NULL,
+                                                &s.aoBlurSrv)) || !s.aoBlurSrv) {
+        Log(EE_LEVEL_WARN, "display: D3D10 GTAO: AO blur target creation "
+            "failed (%ux%u)", aoWidth, aoHeight);
+        ReleaseD3D10GTAOTargets();
+        return false;
+    }
+    s.width = width;
+    s.height = height;
+    s.aoWidth = aoWidth;
+    s.aoHeight = aoHeight;
+    s.format = format;
+    return true;
+}
+
+bool EnsureD3D10GTAOHdrRtv(D3D10DeviceEntry* entry, ID3D10Texture2D* hdr) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (s.hdrRtv && s.hdrSrcResource == (ID3D10Resource*)hdr) {
+        return true;
+    }
+    if (s.hdrRtv) { s.hdrRtv->Release(); s.hdrRtv = NULL; }
+    if (s.hdrSrcResource) { s.hdrSrcResource->Release(); s.hdrSrcResource = NULL; }
+    if (FAILED(entry->device->CreateRenderTargetView(hdr, NULL, &s.hdrRtv)) ||
+        !s.hdrRtv) {
+        if (s.hdrRtv) { s.hdrRtv->Release(); s.hdrRtv = NULL; }
+        return false;
+    }
+    hdr->AddRef();
+    s.hdrSrcResource = (ID3D10Resource*)hdr;
+    return true;
+}
+
+ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
+    D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (!entry || !entry->device || !dsv) {
+        return NULL;
+    }
+    ID3D10Resource* res = NULL;
+    dsv->GetResource(&res);
+    if (!res) {
+        return NULL;
+    }
+    if (s.depthSrcSrv && s.depthSrcResource == res) {
+        res->Release();
+        return s.depthSrcSrv;
+    }
+    ID3D10Texture2D* tex = NULL;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D10Texture2D), (void**)&tex)) ||
+        !tex) {
+        res->Release();
+        return NULL;
+    }
+    D3D10_TEXTURE2D_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    tex->GetDesc(&desc);
+    tex->Release();
+    if (desc.SampleDesc.Count != 1) {
+        res->Release();
+        return NULL;
+    }
+    DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
+    if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+        desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+        srvFmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    } else if (desc.Format == DXGI_FORMAT_R32_TYPELESS ||
+               desc.Format == DXGI_FORMAT_R32_FLOAT) {
+        srvFmt = DXGI_FORMAT_R32_FLOAT;
+    } else if (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
+               desc.Format == DXGI_FORMAT_R16_UNORM) {
+        srvFmt = DXGI_FORMAT_R16_UNORM;
+    }
+    if (srvFmt == DXGI_FORMAT_UNKNOWN) {
+        res->Release();
+        return NULL;
+    }
+    D3D10_SHADER_RESOURCE_VIEW_DESC sd;
+    ZeroMemory(&sd, sizeof(sd));
+    sd.Format = srvFmt;
+    sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ID3D10ShaderResourceView* srv = NULL;
+    if (FAILED(entry->device->CreateShaderResourceView(res, &sd, &srv)) ||
+        !srv) {
+        res->Release();
+        return NULL;
+    }
+    if (s.depthSrcSrv) s.depthSrcSrv->Release();
+    if (s.depthSrcResource) s.depthSrcResource->Release();
+    s.depthSrcResource = res;
+    s.depthSrcSrv = srv;
+    return srv;
+}
+
+void SetD3D10GTAOViewport(ID3D10Device* device, UINT width, UINT height) {
+    D3D10_VIEWPORT vp;
+    vp.TopLeftX = 0;
+    vp.TopLeftY = 0;
+    vp.Width = width;
+    vp.Height = height;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    device->RSSetViewports(1, &vp);
+}
+
+void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (!entry || !entry->device || !dsv || g_inD3D10InternalCall) {
+        return;
+    }
+    if (s.failed && s.ownerDevice == entry->device) {
+        return;
+    }
+    ID3D10Texture2D* hdr = entry->mainHdrTexture;
+    if (!hdr || entry->mainHdrWidth < 640 || entry->mainHdrHeight < 360 ||
+        entry->mainHdrFormat != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        if (!s.loggedUnsupported) {
+            s.loggedUnsupported = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: no full-size HDR scene "
+                "target tracked; AO disabled");
+        }
+        return;
+    }
+    if (entry->mainHdrSampleDesc.Count != 1) {
+        if (!s.loggedMsaaSkip) {
+            s.loggedMsaaSkip = true;
+            Log(EE_LEVEL_INFO, "display: D3D10 GTAO: skipped on %ux MSAA "
+                "scene target (raw 1x depth path only)",
+                entry->mainHdrSampleDesc.Count);
+        }
+        return;
+    }
+    D3D10_TEXTURE2D_DESC hdesc;
+    ZeroMemory(&hdesc, sizeof(hdesc));
+    hdr->GetDesc(&hdesc);
+    if (hdesc.Width < 640 || hdesc.Height < 360 ||
+        hdesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        hdesc.SampleDesc.Count != 1) {
+        return;
+    }
+    UINT depthW = 0, depthH = 0;
+    DXGI_SAMPLE_DESC depthSamples = { 1, 0 };
+    if (!DescribeD3D10DSV(dsv, &depthW, &depthH, &depthSamples) ||
+        depthW != hdesc.Width || depthH != hdesc.Height ||
+        depthSamples.Count != 1) {
+        return;
+    }
+
+    float invViewProj[16];
+    float linearA = 0.0f;
+    float linearB = 1.0f;
+    if (!g_d3d10GTAOViewProjValid ||
+        !D3D10GTAOInvertMatrix4(g_d3d10GTAOViewProj, invViewProj)) {
+        if (!s.loggedUnsupported) {
+            s.loggedUnsupported = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: main view projection "
+                "not captured; AO disabled");
+        }
+        return;
+    }
+    float p0[3], p5[3];
+    D3D10GTAOUnprojectCPU(invViewProj, 0.0f, 0.0f, 0.0f, p0);
+    D3D10GTAOUnprojectCPU(invViewProj, 0.0f, 0.0f, 0.5f, p5);
+    float fx = p5[0] - p0[0];
+    float fy = p5[1] - p0[1];
+    float fz = p5[2] - p0[2];
+    const float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+    bool viewOk = false;
+    if (flen > 1e-6f) {
+        fx /= flen;
+        fy /= flen;
+        fz /= flen;
+        const float w0 = p0[0] * fx + p0[1] * fy + p0[2] * fz;
+        const float w5 = p5[0] * fx + p5[1] * fy + p5[2] * fz;
+        const float denom = w5 - w0;
+        if (w0 > 0.0f && w5 > w0 + 1e-4f && denom > 1e-6f) {
+            linearB = 0.5f * w5 / denom;
+            linearA = w0 * linearB;
+            viewOk = true;
+        }
+    }
+    const float* m = g_d3d10GTAOViewProj;
+    const float projX = sqrtf(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+    const float projY = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+    if (!viewOk || projX < 0.1f || projY < 0.1f ||
+        linearA <= 0.0f || linearB <= 0.0f) {
+        if (!s.loggedUnsupported) {
+            s.loggedUnsupported = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: main view projection "
+                "not usable; AO disabled");
+        }
+        return;
+    }
+    if (!CreateD3D10GTAOStates(entry) ||
+        !EnsureD3D10GTAOTargets(entry, hdesc.Width, hdesc.Height,
+                                hdesc.Format) ||
+        !EnsureD3D10GTAOHdrRtv(entry, hdr)) {
+        return;
+    }
+
+    const float strength = (g_visuals.gtaoStrength < 0.0f) ? 0.0f :
+        ((g_visuals.gtaoStrength > 2.0f) ? 2.0f : g_visuals.gtaoStrength);
+    float radius = (g_visuals.gtaoRadius < 5.0f) ? 5.0f :
+        ((g_visuals.gtaoRadius > 400.0f) ? 400.0f : g_visuals.gtaoRadius);
+    float bias = (g_visuals.gtaoBias < 0.0f) ? 0.0f :
+        ((g_visuals.gtaoBias > 50.0f) ? 50.0f : g_visuals.gtaoBias);
+    int steps = g_visuals.gtaoSteps;
+    if (steps < 2) steps = 2;
+    if (steps > 16) steps = 16;
+    int slices = g_visuals.gtaoSlices;
+    if (slices < 2) slices = 2;
+    if (slices > 8) slices = 8;
+    float fadeStart = g_visuals.gtaoFadeStart;
+    if (fadeStart < 100.0f) fadeStart = 100.0f;
+    float fadeEnd = g_visuals.gtaoFadeEnd;
+    if (fadeEnd < fadeStart + 100.0f) fadeEnd = fadeStart + 100.0f;
+    int debugMode = g_visuals.gtaoDebug;
+    if (debugMode < 0) debugMode = 0;
+    if (debugMode > 3) debugMode = 3;
+
+    EEGTAOConstants k;
+    ZeroMemory(&k, sizeof(k));
+    k.c0[0] = radius;
+    k.c0[1] = bias;
+    k.c0[2] = strength;
+    k.c0[3] = (float)steps;
+    k.c1[0] = (float)slices;
+    k.c1[1] = 0.30f;
+    k.c1[2] = (float)debugMode;
+    k.c1[3] = 0.0f;
+    k.c2[0] = (float)s.width;
+    k.c2[1] = (float)s.height;
+    k.c2[2] = (float)s.aoWidth;
+    k.c2[3] = (float)s.aoHeight;
+    k.c3[0] = linearA;
+    k.c3[1] = linearB;
+    k.c3[2] = projX;
+    k.c3[3] = projY;
+    k.c4[0] = fadeStart;
+    k.c4[1] = fadeEnd;
+    k.c4[2] = 0.0f;
+    k.c4[3] = 0.0f;
+
+    ID3D10Device* device = entry->device;
+    g_inD3D10InternalCall = true;
+
+    ID3D10RenderTargetView* savedRTVs[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ZeroMemory(savedRTVs, sizeof(savedRTVs));
+    UINT savedRTVCount = 0;
+    ID3D10DepthStencilView* savedDSV = NULL;
+    ID3D10VertexShader* savedVS = NULL;
+    ID3D10PixelShader* savedPS = NULL;
+    ID3D10GeometryShader* savedGS = NULL;
+    ID3D10InputLayout* savedLayout = NULL;
+    ID3D10BlendState* savedBlend = NULL;
+    FLOAT savedBlendFactor[4] = { 1, 1, 1, 1 };
+    UINT savedSampleMask = 0xFFFFFFFF;
+    ID3D10DepthStencilState* savedDepth = NULL;
+    UINT savedStencilRef = 0;
+    ID3D10RasterizerState* savedRaster = NULL;
+    ID3D10ShaderResourceView* savedSRVs[3] = { NULL, NULL, NULL };
+    ID3D10Buffer* savedCB = NULL;
+    D3D10_PRIMITIVE_TOPOLOGY savedTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    UINT savedViewportCount = 16;
+    D3D10_VIEWPORT savedViewports[16];
+    ZeroMemory(savedViewports, sizeof(savedViewports));
+
+    device->OMGetRenderTargets(D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                               savedRTVs, &savedDSV);
+    for (UINT i = 0; i < D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (savedRTVs[i]) {
+            savedRTVCount = i + 1;
+        }
+    }
+    device->VSGetShader(&savedVS);
+    device->PSGetShader(&savedPS);
+    device->GSGetShader(&savedGS);
+    device->IAGetInputLayout(&savedLayout);
+    device->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+    device->OMGetDepthStencilState(&savedDepth, &savedStencilRef);
+    device->RSGetState(&savedRaster);
+    device->PSGetShaderResources(0, 3, savedSRVs);
+    device->PSGetConstantBuffers(0, 1, &savedCB);
+    device->IAGetPrimitiveTopology(&savedTopology);
+    device->RSGetViewports(&savedViewportCount, savedViewports);
+
+    device->UpdateSubresource(s.params, 0, NULL, &k, 0, 0);
+    device->IASetInputLayout(NULL);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    device->GSSetShader(NULL);
+    device->VSSetShader(s.vs);
+    device->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+    device->OMSetDepthStencilState(s.depthState, 0);
+    device->RSSetState(s.raster);
+    device->PSSetConstantBuffers(0, 1, &s.params);
+
+    /* Switch OM off the engine scene target/DSV before binding the raw depth
+       SRV: binding a depth SRV while its DSV is still active reads zero under
+       DXVK (F-297). */
+    device->OMSetRenderTargets(1, &s.aoRtv, NULL);
+    ID3D10ShaderResourceView* depthSrc = PrepareD3D10GTAODepthSRV(entry, dsv);
+    if (depthSrc) {
+        /* Pass 1: quarter-res horizon AO mask from raw R24 depth. */
+        SetD3D10GTAOViewport(device, s.aoWidth, s.aoHeight);
+        device->PSSetShader(s.maskPs);
+        device->PSSetShaderResources(0, 1, &depthSrc);
+        device->Draw(3, 0);
+
+        /* Pass 2: quarter-res depth-aware bilateral blur (packed AO+depth). */
+        device->OMSetRenderTargets(1, &s.aoBlurRtv, NULL);
+        device->PSSetShader(s.blurPs);
+        device->PSSetShaderResources(0, 1, &s.aoSrv);
+        device->Draw(3, 0);
+
+        /* Pass 3: depth-aware AO upsample multiplied into the engine HDR
+           target with alpha-preserving additive blending (no HDR copy and
+           no scene colour read). */
+        device->OMSetRenderTargets(1, &s.hdrRtv, NULL);
+        SetD3D10GTAOViewport(device, s.width, s.height);
+        device->PSSetShader(s.applyPs);
+        ID3D10ShaderResourceView* applySrvs[2] = { s.aoBlurSrv, depthSrc };
+        device->PSSetShaderResources(0, 2, applySrvs);
+        device->OMSetBlendState(debugMode != 0 ? s.replaceRgbBlend
+                                               : s.multiplyBlend,
+                                NULL, 0xFFFFFFFF);
+        device->Draw(3, 0);
+    } else if (!s.loggedUnsupported) {
+        s.loggedUnsupported = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 GTAO: raw depth resource is not "
+            "supported/single-sample; AO skipped");
+    }
+
+    if (savedRTVCount > 0) {
+        device->OMSetRenderTargets(savedRTVCount, savedRTVs, savedDSV);
+    } else {
+        device->OMSetRenderTargets(0, NULL, savedDSV);
+    }
+    if (savedViewportCount > 0) {
+        device->RSSetViewports(savedViewportCount, savedViewports);
+    }
+    device->IASetInputLayout(savedLayout);
+    device->IASetPrimitiveTopology(savedTopology);
+    device->GSSetShader(savedGS);
+    device->VSSetShader(savedVS);
+    device->PSSetShader(savedPS);
+    device->PSSetConstantBuffers(0, 1, &savedCB);
+    device->PSSetShaderResources(0, 3, savedSRVs);
+    device->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+    device->OMSetDepthStencilState(savedDepth, savedStencilRef);
+    device->RSSetState(savedRaster);
+    g_inD3D10InternalCall = false;
+
+    for (UINT i = 0; i < D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (savedRTVs[i]) savedRTVs[i]->Release();
+    }
+    if (savedDSV) savedDSV->Release();
+    if (savedVS) savedVS->Release();
+    if (savedPS) savedPS->Release();
+    if (savedGS) savedGS->Release();
+    if (savedLayout) savedLayout->Release();
+    if (savedBlend) savedBlend->Release();
+    if (savedDepth) savedDepth->Release();
+    if (savedRaster) savedRaster->Release();
+    for (int i = 0; i < 3; ++i) {
+        if (savedSRVs[i]) savedSRVs[i]->Release();
+    }
+    if (savedCB) savedCB->Release();
+
+    if (!depthSrc) {
+        return;
+    }
+    if (!s.loggedActive) {
+        s.loggedActive = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 GTAO active: quarter-res horizon "
+            "AO at %ux%u (mask %ux%u + depth-aware blur; raw R24 depth; "
+            "radius=%.0fcm bias=%.1f strength=%.2f steps=%d slices=%d "
+            "fade=%.0f..%.0f; HDR pre-post multiply blend, scene alpha "
+            "preserved)",
+            s.width, s.height, s.aoWidth, s.aoHeight, radius, bias, strength,
+            steps, slices, fadeStart, fadeEnd);
+    }
+}
+
+/* Called at the end of the four draw detours: a draw into the main scene
+   depth resource means the depth prepass/scene passes produced fresh depth
+   that the next main-scene depth clear should snapshot for AO. */
+void D3D10GTAOOnDraw(D3D10DeviceEntry* entry) {
+    if (!entry || g_inD3D10InternalCall || entry->redirectMode != 0) {
+        return;
+    }
+    if (!g_visuals.gtao && g_visuals.gtaoDebug == 0) {
+        return;
+    }
+    if (entry->mainSceneDsv && entry->engineDsv == entry->mainSceneDsv) {
+        entry->mainSceneDepthDirty = true;
+    }
+}
+
+void D3D10GTAOOnClear(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv,
+                      UINT flags) {
+    if (!entry || !dsv || !entry->mainSceneDsv ||
+        !(flags & D3D10_CLEAR_DEPTH)) {
+        return;
+    }
+    if (!entry->mainSceneDepthDirty) {
+        return;
+    }
+    if (!g_visuals.gtao && g_visuals.gtaoDebug == 0) {
+        entry->mainSceneDepthDirty = false;
+        return;
+    }
+    if (!D3D10SameDepthResource(entry->mainSceneDsv, dsv)) {
+        return;
+    }
+    RunD3D10GTAO(entry, dsv);
+    entry->mainSceneDepthDirty = false;
+}
+
+void D3D10GTAOEndFrame() {
+    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+        g_d3d10Devices[i].mainSceneDepthDirty = false;
+    }
+}
+
+void STDMETHODCALLTYPE D3D10ClearDepthStencilViewDetour(
+    ID3D10Device* device, ID3D10DepthStencilView* dsv, UINT flags,
+    FLOAT depth, UINT stencil) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (entry && !g_inD3D10InternalCall) {
+        D3D10GTAOOnClear(entry, dsv, flags);
+    }
+    ClearDepthStencilView10Fn real = (entry && entry->clearDepthStencilView)
+        ? entry->clearDepthStencilView : g_realD3D10ClearDepthStencilView;
+    if (real) {
+        real(device, dsv, flags, depth, stencil);
+    }
+}
