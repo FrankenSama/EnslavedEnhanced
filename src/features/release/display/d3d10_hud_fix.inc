@@ -14,10 +14,12 @@
    pulls those scene layers out of the engine HDR target, which breaks their
    tonemap/blend and makes them bypass cutscene fades (F-303). The depth-tested
    holo redirect is therefore limited per draw to the ring/wheel geometry
-   (924-index DrawIndexed draws with the UI alpha blends); the fullscreen
-   RGB-only menu/shop backdrop tint quad is still matched by its depth-off
-   overlay state. All other translucent/layer draws stay in the engine HDR
-   target and keep the engine's tonemap, bloom and fades.
+   (924-index DrawIndexed draws with the UI alpha blends); the SRC_ALPHA/
+   INV_SRC_ALPHA (5434) layer only starts a redirect in a pass that has
+   already used ONE/ONE additive blending (F-306, matching pre-F-303); the
+   fullscreen RGB-only menu/shop backdrop tint quad is still matched by its
+   depth-off overlay state. All other translucent/layer draws stay in the
+   engine HDR target and keep the engine's tonemap, bloom and fades.
 
    This layer hooks the native D3D10 device's DrawIndexed, Draw,
    OMSetRenderTargets, OMSetBlendState, OMSetDepthStencilState and
@@ -369,6 +371,10 @@ struct D3D10DeviceEntry {
     D3D10_DEPTH_STENCIL_DESC trackedDepthDesc;
     bool passBlendSet;
     bool passDepthSet;
+    /* Set when the current render-target pass has used ONE/ONE additive
+       blending; a SRC_ALPHA/INV_SRC_ALPHA (5434) 924-index holo draw only
+       starts a redirect when the pass already used ONE/ONE additive (F-306). */
+    bool passSawOneOne;
     int redirectMode; /* 0 = none, 1 = canvas (no depth), 2 = holo/UI (depth) */
     bool loggedHoloRedirect;
     /* Water-reflection near-plane clip fix (F-290). The mirrored capture
@@ -604,7 +610,8 @@ bool D3D10DepthLooksLikeUiGeometry(const D3D10_DEPTH_STENCIL_DESC& desc) {
    UI"; the draw hook decides per draw whether it really is one of the holo
    ring/wheel draws:
    - depth-tested holo ring/wheel geometry: 924-index DrawIndexed draws with
-     SRC_ALPHA/INV_SRC_ALPHA (5434) or SRC_ALPHA/ONE (5774);
+     SRC_ALPHA/ONE (5774), or SRC_ALPHA/INV_SRC_ALPHA (5434) once the pass has
+     used ONE/ONE additive blending (or a holo redirect is already active);
    - the RGB-only depth-off fullscreen menu/shop backdrop tint quad
      (7534-style) is still matched by its state.
    Everything else stays in the engine HDR target so the engine tonemap/bloom
@@ -657,7 +664,19 @@ bool D3D10HoloDrawWanted(const D3D10DeviceEntry* entry, bool indexed,
         return false;
     }
     const D3D10_BLEND_DESC& blend = entry->trackedBlendDesc;
-    return D3D10BlendIsSrcAlphaOver(blend) || D3D10BlendIsSrcAlphaOne(blend);
+    if (D3D10BlendIsSrcAlphaOne(blend)) {
+        return true;
+    }
+    if (!D3D10BlendIsSrcAlphaOver(blend)) {
+        return false;
+    }
+    /* The 5434 layer only starts the redirect in a pass that has already used
+       ONE/ONE additive blending (or when a holo redirect is already active):
+       the main-menu frontend face pass draws one such 924 draw in a fresh
+       target before any additive layer; redirecting it pulls that layer out
+       of the HDR scene and composites it over the final frame as a detached
+       duplicate eye/eyelash on the forehead (F-306, pre-F-303 behaviour). */
+    return entry->redirectMode == 2 || entry->passSawOneOne;
 }
 
 void ReleaseD3D10EngineTarget(D3D10DeviceEntry* entry) {
@@ -1655,6 +1674,7 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
     }
     entry->passBlendSet = false;
     entry->passDepthSet = false;
+    entry->passSawOneOne = false;
     if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
         UINT width = 0;
         UINT height = 0;
@@ -1722,6 +1742,9 @@ void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
         }
         entry->trackedBlendValid = true;
         entry->passBlendSet = true;
+        if (D3D10BlendIsOneOne(entry->trackedBlendDesc)) {
+            entry->passSawOneOne = true;
+        }
     }
     if (entry->inHudBlendRedirect && !g_inD3D10InternalCall) {
         if (entry->hudSavedBlend) {
@@ -2304,6 +2327,7 @@ void ReleaseD3D10SwapChainReferences() {
         entry->redirectMode = 0;
         entry->passBlendSet = false;
         entry->passDepthSet = false;
+        entry->passSawOneOne = false;
         ReleaseD3D10EngineTarget(entry);
         if (entry->mainSceneDsv) {
             entry->mainSceneDsv->Release();
