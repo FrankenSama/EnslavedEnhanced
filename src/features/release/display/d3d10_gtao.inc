@@ -8,7 +8,11 @@
         weighted inner integral), packed RGBA16F R = AO, G = view depth W;
      2. quarter-res temporal resolve against the reprojected previous frame
         (camera motion from the captured view matrices + PreViewTranslation
-        delta, no motion vectors), packed R = AO, G = W, B = sample count;
+        delta, no motion vectors; camera cuts/teleports reset history),
+        packed R = AO, G = W, B = sample count. History is depth-checked per
+        bilinear tap with a quarter-res-aware relative tolerance, the count
+        is kept whenever the footprint is usable, and the mask pass freezes
+        its dither pattern on pixels whose history is short/reset;
      3. 5x5 quarter-res depth-aware bilateral blur with [1,2,2,2,1] weights
         (cancels the 4x4 ordered dither phases; keeps count in B);
      4. full-res depth-aware bilinear upsample + alpha-preserving multiply
@@ -515,6 +519,32 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
     return srv;
 }
 
+bool D3D10GTAOIsCameraCut(const float* cur, const float* curTrans,
+                           const float* prev, const float* prevTrans) {
+    /* ViewProjection column 3 is the view forward axis. A large rotation
+       or a teleport between consecutive AO frames is a cutscene camera cut:
+       reset history explicitly instead of trusting the depth test alone
+       across unrelated shots. Smooth zooms are left to the exact inverse-VP
+       reprojection (which handles projection changes). */
+    const float cfx = cur[3], cfy = cur[7], cfz = cur[11];
+    const float pfx = prev[3], pfy = prev[7], pfz = prev[11];
+    const float cl = sqrtf(cfx * cfx + cfy * cfy + cfz * cfz);
+    const float pl = sqrtf(pfx * pfx + pfy * pfy + pfz * pfz);
+    if (cl > 1e-6f && pl > 1e-6f) {
+        const float c = (cfx * pfx + cfy * pfy + cfz * pfz) / (cl * pl);
+        if (c < 0.985f) { /* > ~10 degrees in one frame */
+            return true;
+        }
+    }
+    const float dx = curTrans[0] - prevTrans[0];
+    const float dy = curTrans[1] - prevTrans[1];
+    const float dz = curTrans[2] - prevTrans[2];
+    if (dx * dx + dy * dy + dz * dz > 150.0f * 150.0f) {
+        return true;
+    }
+    return false;
+}
+
 void SetD3D10GTAOViewport(ID3D10Device* device, UINT width, UINT height) {
     D3D10_VIEWPORT vp;
     vp.TopLeftX = 0;
@@ -668,7 +698,10 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     k.c4[1] = fadeEnd;
     /* Reprojection: cur clip -> cur translated world -> prev translated
        world (PreViewTranslation delta) -> prev clip (row-vector matrices). */
-    const bool useHistory = s.histValid;
+    const bool cutDetected = s.histValid &&
+        D3D10GTAOIsCameraCut(g_d3d10GTAOViewProj, g_d3d10GTAOTrans,
+                             s.prevViewProj, s.prevTrans);
+    const bool useHistory = s.histValid && !cutDetected;
     k.c4[2] = useHistory ? 1.0f : 0.0f;
     k.c4[3] = (float)(s.frameIndex & 1023u);
     if (useHistory) {
@@ -760,15 +793,19 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     device->OMSetRenderTargets(1, &s.aoRtv, NULL);
     ID3D10ShaderResourceView* depthSrc = PrepareD3D10GTAODepthSRV(entry, dsv);
     if (depthSrc) {
-        /* Pass 1: quarter-res horizon AO mask from raw R24 depth. */
+        /* Pass 1: quarter-res horizon AO mask from raw R24 depth. The
+           previous history is bound on t1 so pixels with an empty/short
+           history can freeze the dither pattern instead of rotating it. */
         SetD3D10GTAOViewport(device, s.aoWidth, s.aoHeight);
         device->PSSetShader(s.maskPs);
-        device->PSSetShaderResources(0, 1, &depthSrc);
+        const int histPrev = 1 - s.histCur;
+        const int histNew = s.histCur;
+        ID3D10ShaderResourceView* maskSrvs[2] = { depthSrc,
+                                                  s.histSrv[histPrev] };
+        device->PSSetShaderResources(0, 2, maskSrvs);
         device->Draw(3, 0);
 
         /* Pass 2: temporal resolve against the reprojected previous frame. */
-        const int histPrev = 1 - s.histCur;
-        const int histNew = s.histCur;
         device->OMSetRenderTargets(1, &s.histRtv[histNew], NULL);
         device->PSSetShader(s.temporalPs);
         ID3D10ShaderResourceView* tSrvs[2] = { s.aoSrv, s.histSrv[histPrev] };
