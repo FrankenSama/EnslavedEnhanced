@@ -470,13 +470,13 @@ struct VisualValues {
     float gtaoStrength;
     float gtaoRadius;
     float gtaoBias;
-    float skinWrap;         /* D3D10 material extras (F-307), 0..1 */
-    float foliageBacklight; /* D3D10 material extras (F-307), 0..1 */
-    float reshadeLighting;  /* D3D10 material extras (F-307), 0..1 */
     int specularAAMode;     /* D3D10 Specular AA algorithm: 0 classic, 1 Toksvig */
+    int skinWrapMode;       /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
+    int foliageBacklightMode; /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
+    int reshadeLightingMode;  /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0 };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0 };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -555,30 +555,36 @@ void LoadVisualValues() {
     g_visualValues.gtaoBias = (float)atof(buffer);
     if (g_visualValues.gtaoBias < 0.0f) g_visualValues.gtaoBias = 0.0f;
     if (g_visualValues.gtaoBias > 50.0f) g_visualValues.gtaoBias = 50.0f;
-    GetPrivateProfileStringA("Visuals", "SkinWrap", "0.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.skinWrap = (float)atof(buffer);
-    if (g_visualValues.skinWrap < 0.0f) g_visualValues.skinWrap = 0.0f;
-    if (g_visualValues.skinWrap > 1.0f) g_visualValues.skinWrap = 1.0f;
-    GetPrivateProfileStringA("Visuals", "FoliageBacklight", "0.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.foliageBacklight = (float)atof(buffer);
-    if (g_visualValues.foliageBacklight < 0.0f) g_visualValues.foliageBacklight = 0.0f;
-    if (g_visualValues.foliageBacklight > 1.0f) g_visualValues.foliageBacklight = 1.0f;
-    GetPrivateProfileStringA("Visuals", "ReshadeLighting", "0.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.reshadeLighting = (float)atof(buffer);
-    if (g_visualValues.reshadeLighting < 0.0f) g_visualValues.reshadeLighting = 0.0f;
-    if (g_visualValues.reshadeLighting > 1.0f) g_visualValues.reshadeLighting = 1.0f;
     g_visualValues.specularAAMode =
         GetPrivateProfileIntA("Visuals", "SpecularAAMode", 0,
                               g_visualsIniPath.c_str()) != 0 ? 1 : 0;
+    g_visualValues.skinWrapMode =
+        GetPrivateProfileIntA("Visuals", "SkinWrapMode",
+                              EE_MATERIAL_PRESET_CLASSIC,
+                              g_visualsIniPath.c_str()) != 0
+            ? EE_MATERIAL_PRESET_ENHANCED : EE_MATERIAL_PRESET_CLASSIC;
+    g_visualValues.foliageBacklightMode =
+        GetPrivateProfileIntA("Visuals", "FoliageBacklightMode",
+                              EE_MATERIAL_PRESET_CLASSIC,
+                              g_visualsIniPath.c_str()) != 0
+            ? EE_MATERIAL_PRESET_ENHANCED : EE_MATERIAL_PRESET_CLASSIC;
+    g_visualValues.reshadeLightingMode =
+        GetPrivateProfileIntA("Visuals", "ReshadeLightingMode",
+                              EE_MATERIAL_PRESET_CLASSIC,
+                              g_visualsIniPath.c_str()) != 0
+            ? EE_MATERIAL_PRESET_ENHANCED : EE_MATERIAL_PRESET_CLASSIC;
     g_visualWritten = g_visualValues;
 }
 
 void WriteVisualFloat(const char* key, float value) {
     char text[32];
     _snprintf_s(text, sizeof(text), _TRUNCATE, "%.3f", value);
+    WritePrivateProfileStringA("Visuals", key, text, g_visualsIniPath.c_str());
+}
+
+void WriteVisualInt(const char* key, int value) {
+    char text[16];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
     WritePrivateProfileStringA("Visuals", key, text, g_visualsIniPath.c_str());
 }
 
@@ -695,21 +701,21 @@ void FlushVisualValues(bool force) {
     if (g_visualValues.gtaoBias != g_visualWritten.gtaoBias) {
         WriteVisualFloat("GTAOBias", g_visualValues.gtaoBias);
     }
-    if (g_visualValues.skinWrap != g_visualWritten.skinWrap) {
-        WriteVisualFloat("SkinWrap", g_visualValues.skinWrap);
-    }
-    if (g_visualValues.foliageBacklight != g_visualWritten.foliageBacklight) {
-        WriteVisualFloat("FoliageBacklight", g_visualValues.foliageBacklight);
-    }
-    if (g_visualValues.reshadeLighting != g_visualWritten.reshadeLighting) {
-        WriteVisualFloat("ReshadeLighting", g_visualValues.reshadeLighting);
-    }
     if (g_visualValues.specularAAMode != g_visualWritten.specularAAMode) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.specularAAMode);
-        WritePrivateProfileStringA("Visuals", "SpecularAAMode", text,
-                                   g_visualsIniPath.c_str());
+        WriteVisualInt("SpecularAAMode", g_visualValues.specularAAMode);
+    }
+    if (g_visualValues.skinWrapMode != g_visualWritten.skinWrapMode) {
+        WriteVisualInt("SkinWrapMode", g_visualValues.skinWrapMode);
+    }
+    if (g_visualValues.foliageBacklightMode !=
+        g_visualWritten.foliageBacklightMode) {
+        WriteVisualInt("FoliageBacklightMode",
+                       g_visualValues.foliageBacklightMode);
+    }
+    if (g_visualValues.reshadeLightingMode !=
+        g_visualWritten.reshadeLightingMode) {
+        WriteVisualInt("ReshadeLightingMode",
+                       g_visualValues.reshadeLightingMode);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1783,24 +1789,26 @@ void DrawVisualsPage() {
 
     if (g_backend == kPanelBackendDx10) {
         SectionHeader(Tr("Material lighting (D3D10)"));
-        RowSliderFloat(Tr("Skin wrap"), &g_visualValues.skinWrap, 0.0f, 1.0f,
-                       "%.2f", "live");
-        RowSliderFloat(Tr("Foliage backlight"),
-                       &g_visualValues.foliageBacklight, 0.0f, 1.0f, "%.2f",
-                       "live");
-        RowSliderFloat(Tr("Reshaded lighting"),
-                       &g_visualValues.reshadeLighting, 0.0f, 1.0f, "%.2f",
-                       "live");
-        Hint(Tr("Live material-shader extras; 0 = stock look. Skin wrap adds "
-                "warm wrap light past the terminator, Foliage backlight lets "
-                "light shine through leaves and backlit surfaces, Reshaded "
-                "lighting adds a Fresnel specular sheen."));
+        const char* materialPresetItems[] = { Tr("Classic"), Tr("Enhanced") };
+        RowCombo(Tr("Skin wrap"), &g_visualValues.skinWrapMode,
+                 materialPresetItems, 2, "live");
+        Hint(Tr("Enhanced softly wraps warm light around shadowed skin so "
+                "faces and bodies look less harshly lit."));
+        RowCombo(Tr("Foliage backlight"),
+                 &g_visualValues.foliageBacklightMode, materialPresetItems, 2,
+                 "live");
+        Hint(Tr("Enhanced lets sunlight glow through leaves, grass and other "
+                "backlit surfaces for a more natural forest look."));
+        RowCombo(Tr("Reshaded lighting"),
+                 &g_visualValues.reshadeLightingMode, materialPresetItems, 2,
+                 "live");
+        Hint(Tr("Enhanced adds a subtle glossy sheen on angled surfaces so "
+                "metal, armor and wet areas catch the light more naturally."));
         const char* specAAModeItems[] = { Tr("Classic"), Tr("Toksvig") };
         RowCombo(Tr("Specular AA algorithm"),
                  &g_visualValues.specularAAMode, specAAModeItems, 2, "live");
-        Hint(Tr("Classic is the F-268 width heuristic; Toksvig uses a "
-                "variance-based specular-power remap. Strength and variance "
-                "remain on the hidden SpecularAAStrength/SpecularAAVariance keys."));
+        Hint(Tr("Toksvig calms sparkling highlights on detailed surfaces more "
+                "gently than Classic, keeping reflections cleaner."));
     }
 
     SectionHeader(Tr("Texture"));
@@ -1835,10 +1843,10 @@ void DrawVisualsPage() {
         g_visualValues.gtaoStrength = 1.0f;
         g_visualValues.gtaoRadius = 120.0f;
         g_visualValues.gtaoBias = 4.0f;
-        g_visualValues.skinWrap = 0.0f;
-        g_visualValues.foliageBacklight = 0.0f;
-        g_visualValues.reshadeLighting = 0.0f;
         g_visualValues.specularAAMode = 0;
+        g_visualValues.skinWrapMode = EE_MATERIAL_PRESET_CLASSIC;
+        g_visualValues.foliageBacklightMode = EE_MATERIAL_PRESET_CLASSIC;
+        g_visualValues.reshadeLightingMode = EE_MATERIAL_PRESET_CLASSIC;
     }
 }
 

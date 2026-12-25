@@ -419,10 +419,14 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     /* [8] EE_ShadowPCSSParams1 (shadow blobs): x search radius */
     params[8][0] = g_visuals.shadowPCSSSearchRadius;
     /* [9] EE_MaterialParams (material blobs at offset 144): x wrapped skin,
-       y two-sided foliage backlight, z reshade Fresnel sheen, w reserved */
-    params[9][0] = g_visuals.skinWrap;
-    params[9][1] = g_visuals.foliageBacklight;
-    params[9][2] = g_visuals.reshadeLighting;
+       y foliage/translucency backlight, z reshade Fresnel sheen, w reserved.
+       F-308: live Classic/Enhanced presets map to the tuned strengths here. */
+    params[9][0] = g_visuals.skinWrapMode == EE_MATERIAL_PRESET_ENHANCED
+        ? EE_SKIN_WRAP_ENHANCED : 0.0f;
+    params[9][1] = g_visuals.foliageBacklightMode == EE_MATERIAL_PRESET_ENHANCED
+        ? EE_FOLIAGE_BACKLIGHT_ENHANCED : 0.0f;
+    params[9][2] = g_visuals.reshadeLightingMode == EE_MATERIAL_PRESET_ENHANCED
+        ? EE_RESHADE_LIGHTING_ENHANCED : 0.0f;
     params[9][3] = 0.0f;
     entry->device->UpdateSubresource((ID3D10Resource*)entry->eeParamsBuffer,
                                      0, NULL, params, 0, 0);

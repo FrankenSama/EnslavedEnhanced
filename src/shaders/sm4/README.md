@@ -210,7 +210,11 @@ reserved placeholders occupying the shared shadow PCSS slots, and field 9 is
 w reserved). `EE_SpecAAParams.z` selects the Specular AA algorithm (0 = F-268 classic width
 heuristic, 1 = Toksvig-style variance remap using RMS normal derivative energy and a sqrt
 response). All live values are delivered by `display.asi` (`d3d10_visuals.inc`); defaults
-0 / classic reproduce the F-268 look. The light additions live in `GetMaterialPointLightTransfer`:
+0 / classic reproduce the F-268 look. Since F-308, `visuals.ini` keys `SkinWrapMode`,
+`FoliageBacklightMode` and `ReshadeLightingMode` select Classic (`0`, strengths 0) or Enhanced
+(`1`, strengths 0.65 / 0.65 / 0.55 from `src/include/visual_defaults.h`) in F10 Visuals >
+Material lighting (D3D10); no shader bake is needed to change those strengths. The light
+additions live in `GetMaterialPointLightTransfer`:
 - **wrapped skin:** PHONG only; adds `DiffuseColor * (1.0, 0.88, 0.76) * max(wrap(N.L) - saturate(N.L), 0) * SkinWrap` (wrap = `saturate((N.L + 0.45) / 1.45)`), scaled by attenuation and shadow;
 - **foliage backlight:** PHONG only; adds `DiffuseColor * (0.94, 1.0, 0.80) * saturate(-N.L)^2 * 0.85 * FoliageBacklight` (light through leaves/foliage and other backlit surfaces), scaled by attenuation only — not by `ShadowFactor`, because transmitted light must not be killed by the shadow map on back-lit surfaces;
 - **reshade sheen:** PHONG and ANISOTROPIC; adds `SpecularColor * (1 - saturate(N.V))^3 * saturate(N.L + 0.15) * 0.85 * ReshadeLighting`, scaled by attenuation and shadow.

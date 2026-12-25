@@ -12,6 +12,15 @@
 #define EE_PCSS_DEFAULT_MAX_RADIUS    18.0
 #define EE_PCSS_DEFAULT_SEARCH_RADIUS 18.0
 
+/* D3D10 material lighting presets (F-308; visuals.ini *Mode keys, live):
+   0 = Classic (stock look, strength 0), 1 = Enhanced. The Enhanced values
+   are the EE_MaterialParams strengths uploaded to the material shaders. */
+#define EE_MATERIAL_PRESET_CLASSIC    0
+#define EE_MATERIAL_PRESET_ENHANCED   1
+#define EE_SKIN_WRAP_ENHANCED         0.65f
+#define EE_FOLIAGE_BACKLIGHT_ENHANCED 0.65f
+#define EE_RESHADE_LIGHTING_ENHANCED  0.55f
+
 /* Turns a default into the text written to visuals.ini. */
 #define EE_INI_TEXT2(value) #value
 #define EE_INI_TEXT(value) EE_INI_TEXT2(value)
