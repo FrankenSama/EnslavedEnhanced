@@ -1743,29 +1743,10 @@ void DrawVisualsPage() {
     if (RowCheckbox(Tr("Enable PCSS soft shadows"), &pcss, "live")) {
         g_visualValues.shadowPCSS = pcss ? 1 : 0;
     }
-    Hint(Tr("Percentage-Closer Soft Shadows (D3D10 renderer): blocker search + "
-            "adaptive PCF radius, so contact shadows stay crisp while distant "
-            "shadows soften. Live."));
-    RowSliderFloat(Tr("PCSS scale"), &g_visualValues.shadowPCSSScale, 200.0f,
-                   4000.0f, "%.0f", "live");
-    Hint(Tr("Penumbra width per unit of receiver-blocker depth difference. "
-            "Default 1600."));
-    /* The two radii push each other so the minimum never exceeds the maximum. */
-    if (RowSliderFloat(Tr("PCSS min radius"), &g_visualValues.shadowPCSSMinRadius,
-                       1.0f, 16.0f, "%.1f", "live") &&
-        g_visualValues.shadowPCSSMaxRadius < g_visualValues.shadowPCSSMinRadius) {
-        g_visualValues.shadowPCSSMaxRadius = g_visualValues.shadowPCSSMinRadius;
-    }
-    if (RowSliderFloat(Tr("PCSS max radius"), &g_visualValues.shadowPCSSMaxRadius,
-                       8.0f, 32.0f, "%.1f", "live") &&
-        g_visualValues.shadowPCSSMinRadius > g_visualValues.shadowPCSSMaxRadius) {
-        g_visualValues.shadowPCSSMinRadius = g_visualValues.shadowPCSSMaxRadius;
-    }
-    RowSliderFloat(Tr("PCSS search radius"), &g_visualValues.shadowPCSSSearchRadius,
-                   4.0f, 32.0f, "%.1f", "live");
-    Hint(Tr("Radii in shadow-map texels. Tuned defaults: scale 1600, min 6, "
-            "max 18, search 18. With 32 PCF taps keep max around 18; larger "
-            "values can show sparse-tap stipple."));
+    Hint(Tr("Makes shadows crisp near an object and softer farther away, like "
+            "real sunlight; off keeps the simpler uniform softness."));
+    /* F-309: the tuned PCSS scale/radius/search values stay in visuals.ini
+       (defaults restored by Reset category) but are no longer panel sliders. */
 
     SectionHeader(Tr("Ambient occlusion (GTAO)"));
     {
@@ -1773,18 +1754,15 @@ void DrawVisualsPage() {
         if (RowCheckbox(Tr("Enable GTAO"), &gtao, "live")) {
             g_visualValues.gtao = gtao ? 1 : 0;
         }
-        Hint(Tr("Ground-truth horizon AO from raw depth in the HDR scene "
-                "before DOF, bloom and tonemap. Grounds crevices, grass roots "
-                "and contact areas. Off by default; live."));
+        Hint(Tr("Adds natural darkening in cracks, corners, grass roots and "
+                "where objects meet, so the scene looks grounded and less "
+                "flat; off keeps the original look without the extra "
+                "darkening."));
         Hint(Tr("Known limitation: GTAO is disabled while MSAA is 2x/4x/8x "
                 "(raw 1x depth only). Keep MSAA Off to use GTAO; use SMAA and "
                 "SSAA instead."));
-        RowSliderFloat(Tr("AO strength"), &g_visualValues.gtaoStrength, 0.0f,
-                       2.0f, "%.2f", "live");
-        RowSliderFloat(Tr("AO radius (cm)"), &g_visualValues.gtaoRadius, 10.0f,
-                       300.0f, "%.0f", "live");
-        RowSliderFloat(Tr("AO bias (cm)"), &g_visualValues.gtaoBias, 0.0f,
-                       20.0f, "%.1f", "live");
+        /* F-309: AO strength/radius/bias stay in visuals.ini (defaults
+           restored by Reset category) but are no longer panel sliders. */
     }
 
     if (g_backend == kPanelBackendDx10) {
