@@ -1,0 +1,154 @@
+# Screenshot gallery - DXVK edition 4K before/after showcase (2026-12-26)
+
+Clean 4K captures taken on the local `dxvk-edition` line (commit `d46c144`, F-314 binaries) running
+the game's native **Direct3D 10** renderer through **DXVK 3.2 x32** to Vulkan at 3840x2160 borderless.
+All capture frames come from the D3D10 backbuffer read just before present, so there is no RTSS OSD
+or NVIDIA overlay baked into the images. ReShade was disabled for the runs; subtitles were disabled;
+the gameplay HUD was hidden with the patch's own **HideHud** option for cleaner stills except in the
+HUD-fix pair. Owner configs and saves were backed up and restored byte/mtime-identical after every run.
+
+Everything here is free to use when posting the mod on GitHub or Nexus Mods. The comparison images are
+3840x1080 JPEGs: two full 1920x1080 frames side by side (left = before/off/classic, right =
+after/on/enhanced), each with the small black corner label naming the difference, in the same style
+as the existing `assets/hud-compare.gif` / `assets/ultrawide-compare.gif` GIFs.
+
+Every side-by-side comparison is also available as two **individual 1920x1080 frames** (each with
+its corner label) in [`individual/`](individual/), for posting or uploading one state at a time.
+Close-up zoom comparisons for SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight and
+Specular AA (cropped on the area where the effect shows, not the whole frame) are in [`zoom/`](zoom/).
+
+## Comparison images (`assets/screenshots/`)
+
+| File | Left label | Right label | What it shows |
+|---|---|---|---|
+| [`04-before-after-overall.jpg`](04-before-after-overall.jpg) | ENHANCEMENTS OFF | ENHANCEMENTS ON | Chapter 3 forest: all optional visual effects off (neutral shaders, stock tonemap/bias) vs the full Enhanced stack (GTAO, PCSS, SMAA 1x, material lighting, Specular AA Toksvig, Bloom). Every effect toggles live in F10 -> Visuals; both frames are the same build. |
+| [`05-before-after-hud-fix.jpg`](05-before-after-hud-fix.jpg) | HUD FIXES OFF | HUD FIXES ON | Stock D3D10 HUD path (`D3D10HudFix=0`, bars blown out, icons washed away) vs the fixed LDR HUD overlay (default). Still version of `assets/hud-compare.gif`. |
+| [`06-before-after-smaa.jpg`](06-before-after-smaa.jpg) | SMAA OFF | SMAA ON | SMAA 1x post-AA off vs on (Chapter 3 forest, HUD hidden). Live toggle. |
+| [`07-before-after-msaa.jpg`](07-before-after-msaa.jpg) | MSAA OFF | MSAA 4X | Native D3D10 MSAA Off (1x) vs 4x (Chapter 3 forest; SMAA and GTAO off so only geometric edges differ). Applies on launch. |
+| [`08-before-after-gtao.jpg`](08-before-after-gtao.jpg) | GTAO OFF | GTAO ON | GTAO off vs on at the default 100% strength (Chapter 3 forest, frozen camera, HUD hidden). Deliberately subtle; a 200% boosted reference frame is in `4k/gtao-on-200-boosted.jpg`. |
+| [`09-before-after-pcss.jpg`](09-before-after-pcss.jpg) | PCSS OFF | PCSS ON | Fixed 10-texel PCF vs contact-hardening PCSS (Chapter 5 overlook, matched camera). Subtle in a still; clearest on long shadows and in motion. |
+| [`10-before-after-material-lighting.jpg`](10-before-after-material-lighting.jpg) | MATERIAL LIGHTING CLASSIC | MATERIAL LIGHTING ENHANCED | All three material lighting presets Classic vs Enhanced (Chapter 5 overlook, matched camera). |
+| [`11-before-after-skin-wrap.jpg`](11-before-after-skin-wrap.jpg) | SKIN WRAP CLASSIC | SKIN WRAP ENHANCED | Skin wrap preset alone (Enhanced 0.65): wrapped light past the terminator on PHONG materials. |
+| [`12-before-after-foliage-backlight.jpg`](12-before-after-foliage-backlight.jpg) | FOLIAGE BACKLIGHT CLASSIC | FOLIAGE BACKLIGHT ENHANCED | Foliage backlight preset alone (Enhanced 0.65), rotated Chapter 5 view: transmitted light on leaves, grass and other backlit surfaces. |
+| [`13-before-after-reshaded-lighting.jpg`](13-before-after-reshaded-lighting.jpg) | RESHADED LIGHTING CLASSIC | RESHADED LIGHTING ENHANCED | Reshaded lighting preset alone (Enhanced 0.55): Fresnel-weighted grazing specular sheen. |
+| [`14-before-after-specular-aa.jpg`](14-before-after-specular-aa.jpg) | SPECULAR AA CLASSIC | SPECULAR AA TOKSVIG | Classic width heuristic vs Toksvig-style normal-variance Specular AA. Shown with the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512` setting so the difference is visible; shipped defaults are 0.5 / 64. |
+| [`15-before-after-motion-blur.jpg`](15-before-after-motion-blur.jpg) | MOTION BLUR OFF | MOTION BLUR ON | Off vs the 15-tap replacement motion blur while the camera sweeps (Chapter 3 forest; ON run logs `55D5A193` active). Separate `MotionBlur=False`/`True` launches with deterministic mouse sweeps. |
+| [`16-before-after-water-reflections.jpg`](16-before-after-water-reflections.jpg) | WATER REFLECTIONS STOCK | WATER REFLECTIONS ENHANCED | Stock 256 / cached capture vs 1024 every-frame capture (Chapter 5 overlook). Subtle in a still; clearest in motion. Applies on next launch. |
+| [`17-panel-material-lighting.jpg`](17-panel-material-lighting.jpg) | - | - | Clean F10 -> Visuals -> Material lighting (D3D10) panel crop (1700x1180): dropdowns and plain-language hints. |
+| [`18-panel-pcss-gtao.jpg`](18-panel-pcss-gtao.jpg) | - | - | Clean F10 -> Visuals -> Shadows (PCSS) and Ambient occlusion (GTAO) toggle-only rows (1700x1180). |
+
+### 4K individual frames (`assets/screenshots/4k/`)
+
+| File | Scene / what it shows |
+|---|---|
+| [`hero-forest-chapter3.jpg`](4k/hero-forest-chapter3.jpg) | Chapter 3 forest, full Enhanced stack, HUD hidden |
+| [`hero-overlook-chapter5-hud.jpg`](4k/hero-overlook-chapter5-hud.jpg) | Chapter 5 overlook, full stack, fixed HUD visible |
+| [`hero-overlook-chapter5-clean.jpg`](4k/hero-overlook-chapter5-clean.jpg) | Chapter 5 overlook, full stack, HUD hidden |
+| [`hero-main-menu.jpg`](4k/hero-main-menu.jpg) | Main menu (fixed D3D10 HUD/holo path) |
+| [`overall-off.jpg`](4k/overall-off.jpg) / [`overall-on.jpg`](4k/overall-on.jpg) | Chapter 3, visual stack neutral vs full Enhanced stack |
+| [`hud-fix-off.jpg`](4k/hud-fix-off.jpg) / [`hud-fix-on.jpg`](4k/hud-fix-on.jpg) | Stock overbright HUD (`D3D10HudFix=0`) vs fixed HUD (default) |
+| [`smaa-off.jpg`](4k/smaa-off.jpg) / [`smaa-on.jpg`](4k/smaa-on.jpg) | SMAA 1x off vs on (Chapter 3) |
+| [`msaa-1x.jpg`](4k/msaa-1x.jpg) / [`msaa-4x.jpg`](4k/msaa-4x.jpg) | Native D3D10 MSAA Off (1x) vs 4x (SMAA off, GTAO off) |
+| [`gtao-off.jpg`](4k/gtao-off.jpg), [`gtao-on-default.jpg`](4k/gtao-on-default.jpg), [`gtao-on-200-boosted.jpg`](4k/gtao-on-200-boosted.jpg) | GTAO off, on at default 100%, and at 200% strength (boosted only to make the darkening easy to see) |
+| [`pcss-off.jpg`](4k/pcss-off.jpg) / [`pcss-on.jpg`](4k/pcss-on.jpg) | PCSS off (fixed PCF) vs on (Chapter 5 overlook, matched camera) |
+| [`material-classic.jpg`](4k/material-classic.jpg) / [`material-enhanced.jpg`](4k/material-enhanced.jpg) | Material lighting Classic vs all three presets Enhanced (Chapter 5 overlook) |
+| [`foliage-backlight-classic.jpg`](4k/foliage-backlight-classic.jpg) / [`foliage-backlight-enhanced.jpg`](4k/foliage-backlight-enhanced.jpg) | Foliage backlight Classic vs Enhanced (rotated Chapter 5 view) |
+| [`motion-blur-off.jpg`](4k/motion-blur-off.jpg) / [`motion-blur-on.jpg`](4k/motion-blur-on.jpg) | Motion blur off vs 15-tap replacement on while the camera sweeps (Chapter 3) |
+| [`water-reflections-stock.jpg`](4k/water-reflections-stock.jpg) / [`water-reflections-enhanced.jpg`](4k/water-reflections-enhanced.jpg) | Water reflections stock 256/cached vs 1024 every frame (Chapter 5 overlook) |
+
+### Individual comparison frames (`assets/screenshots/individual/`)
+
+Each side-by-side image above is also split into its two original 1920x1080 frames here (same corner labels):
+
+| Pair | Before / off / classic / stock frame | After / on / enhanced frame |
+|---|---|---|
+| 04 Overall (Ch3 forest) | [`04-overall-off.jpg`](individual/04-overall-off.jpg) - ENHANCEMENTS OFF | [`04-overall-on.jpg`](individual/04-overall-on.jpg) - ENHANCEMENTS ON |
+| 05 D3D10 HUD fix | [`05-hud-fix-off.jpg`](individual/05-hud-fix-off.jpg) - HUD FIXES OFF | [`05-hud-fix-on.jpg`](individual/05-hud-fix-on.jpg) - HUD FIXES ON |
+| 06 SMAA 1x | [`06-smaa-off.jpg`](individual/06-smaa-off.jpg) - SMAA OFF | [`06-smaa-on.jpg`](individual/06-smaa-on.jpg) - SMAA ON |
+| 07 Native MSAA | [`07-msaa-off.jpg`](individual/07-msaa-off.jpg) - MSAA OFF | [`07-msaa-4x.jpg`](individual/07-msaa-4x.jpg) - MSAA 4X |
+| 08 GTAO | [`08-gtao-off.jpg`](individual/08-gtao-off.jpg) - GTAO OFF | [`08-gtao-on.jpg`](individual/08-gtao-on.jpg) - GTAO ON |
+| 09 PCSS | [`09-pcss-off.jpg`](individual/09-pcss-off.jpg) - PCSS OFF | [`09-pcss-on.jpg`](individual/09-pcss-on.jpg) - PCSS ON |
+| 10 Material lighting | [`10-material-lighting-classic.jpg`](individual/10-material-lighting-classic.jpg) - MATERIAL LIGHTING CLASSIC | [`10-material-lighting-enhanced.jpg`](individual/10-material-lighting-enhanced.jpg) - MATERIAL LIGHTING ENHANCED |
+| 11 Skin wrap | [`11-skin-wrap-classic.jpg`](individual/11-skin-wrap-classic.jpg) - SKIN WRAP CLASSIC | [`11-skin-wrap-enhanced.jpg`](individual/11-skin-wrap-enhanced.jpg) - SKIN WRAP ENHANCED |
+| 12 Foliage backlight | [`12-foliage-backlight-classic.jpg`](individual/12-foliage-backlight-classic.jpg) - FOLIAGE BACKLIGHT CLASSIC | [`12-foliage-backlight-enhanced.jpg`](individual/12-foliage-backlight-enhanced.jpg) - FOLIAGE BACKLIGHT ENHANCED |
+| 13 Reshaded lighting | [`13-reshaded-lighting-classic.jpg`](individual/13-reshaded-lighting-classic.jpg) - RESHADED LIGHTING CLASSIC | [`13-reshaded-lighting-enhanced.jpg`](individual/13-reshaded-lighting-enhanced.jpg) - RESHADED LIGHTING ENHANCED |
+| 14 Specular AA | [`14-specular-aa-classic.jpg`](individual/14-specular-aa-classic.jpg) - SPECULAR AA CLASSIC | [`14-specular-aa-toksvig.jpg`](individual/14-specular-aa-toksvig.jpg) - SPECULAR AA TOKSVIG |
+| 15 Motion blur | [`15-motion-blur-off.jpg`](individual/15-motion-blur-off.jpg) - MOTION BLUR OFF | [`15-motion-blur-on.jpg`](individual/15-motion-blur-on.jpg) - MOTION BLUR ON |
+| 16 Water reflections | [`16-water-reflections-stock.jpg`](individual/16-water-reflections-stock.jpg) - WATER REFLECTIONS STOCK | [`16-water-reflections-enhanced.jpg`](individual/16-water-reflections-enhanced.jpg) - WATER REFLECTIONS ENHANCED |
+
+### Zoom detail comparisons (`assets/screenshots/zoom/`)
+
+Close-up crops framed on the area where the effect actually shows (left = off/classic, right = on/enhanced,
+same corner labels; 3840x1080 JPEGs at quality 94 / 4:4:4). All are cropped from the same 4K captures
+listed above except GTAO, which uses owner-supplied older-build reference captures (see caveats). Each
+pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](zoom/individual/).
+
+| Zoom pair | Source crop (4K pixels) | What the zoom shows |
+|---|---|---|
+| [`smaa-zoom.jpg`](zoom/smaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Crane lattice, traffic light, roofline, chain-link fence and leaves: jagged geometry vs SMAA 1x smoothed edges. |
+| [`msaa-zoom.jpg`](zoom/msaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Same static geometry with SMAA/GTAO off: geometric aliasing vs native 4x MSAA. |
+| [`gtao-zoom.jpg`](zoom/gtao-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Character, grass tufts, ferns and ruins: off vs on GTAO contact occlusion (darker grass bases, foliage, creases and debris). **Older-build reference captures** (owner-supplied `off.png` / `on_final.png`), see caveats. |
+| [`pcss-zoom.jpg`](zoom/pcss-zoom.jpg) | 1280x720 scaled 1.5x (x450-1730, y1440-2160) | Monkey's cast shadow on the overlook stone, boots and railing base: fixed 10-texel PCF vs contact-hardening PCSS penumbra. |
+| [`material-lighting-zoom.jpg`](zoom/material-lighting-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Torso/skin wrap, sash, bracer and the blue water-orb glow: all three material presets Classic vs Enhanced. |
+| [`skin-wrap-zoom.jpg`](zoom/skin-wrap-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y600-1320) | Back, shoulder and arm skin: Classic vs wrapped Enhanced light past the terminator. |
+| [`foliage-backlight-zoom.jpg`](zoom/foliage-backlight-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y1000-2080) | Plant bed by the railing: transmitted leaf/grass backlight brightens the yellow-green leaves in Enhanced. |
+| [`specular-aa-zoom.jpg`](zoom/specular-aa-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y980-1700) | Bracer, red armour and gold studs: Classic width heuristic vs Toksvig normal-variance highlights (hidden 1.0 / 512 shown; defaults 0.5 / 64). |
+
+Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label):
+
+| Feature | First (off / classic) frame | Second (on / enhanced) frame |
+|---|---|---|
+| SMAA 1x | [`smaa-off.jpg`](zoom/individual/smaa-off.jpg) - SMAA OFF | [`smaa-on.jpg`](zoom/individual/smaa-on.jpg) - SMAA ON |
+| Native MSAA | [`msaa-off.jpg`](zoom/individual/msaa-off.jpg) - MSAA OFF | [`msaa-4x.jpg`](zoom/individual/msaa-4x.jpg) - MSAA 4X |
+| GTAO (older-build reference) | [`gtao-off.jpg`](zoom/individual/gtao-off.jpg) - GTAO OFF | [`gtao-on.jpg`](zoom/individual/gtao-on.jpg) - GTAO ON |
+| PCSS | [`pcss-off.jpg`](zoom/individual/pcss-off.jpg) - PCSS OFF | [`pcss-on.jpg`](zoom/individual/pcss-on.jpg) - PCSS ON |
+| Material lighting | [`material-lighting-classic.jpg`](zoom/individual/material-lighting-classic.jpg) - MATERIAL LIGHTING CLASSIC | [`material-lighting-enhanced.jpg`](zoom/individual/material-lighting-enhanced.jpg) - MATERIAL LIGHTING ENHANCED |
+| Skin wrap | [`skin-wrap-classic.jpg`](zoom/individual/skin-wrap-classic.jpg) - SKIN WRAP CLASSIC | [`skin-wrap-enhanced.jpg`](zoom/individual/skin-wrap-enhanced.jpg) - SKIN WRAP ENHANCED |
+| Foliage backlight | [`foliage-backlight-classic.jpg`](zoom/individual/foliage-backlight-classic.jpg) - FOLIAGE BACKLIGHT CLASSIC | [`foliage-backlight-enhanced.jpg`](zoom/individual/foliage-backlight-enhanced.jpg) - FOLIAGE BACKLIGHT ENHANCED |
+| Specular AA | [`specular-aa-classic.jpg`](zoom/individual/specular-aa-classic.jpg) - SPECULAR AA CLASSIC | [`specular-aa-toksvig.jpg`](zoom/individual/specular-aa-toksvig.jpg) - SPECULAR AA TOKSVIG |
+
+## Capture notes and honest caveats
+
+- **Camera/world**: live-toggle pairs (SMAA, GTAO, PCSS, material presets, Specular AA) were captured
+  with the camera and world time frozen so the same view could be compared. The shipped GTAO default
+  is `GTAOStrength=1.0` (the owner's tuned file uses `0.75`).
+- **GTAO status / reference zoom**: the current-build GTAO captures in this gallery (`08-before-after-gtao.jpg`,
+  `individual/08-gtao-*.jpg`, `4k/gtao-*.jpg`) were taken while the F-314 D3D10 build was logging
+  `display: D3D10 GTAO: raw depth resource is not supported/single-sample; AO skipped` - i.e. GTAO did
+  not run in those runs, so they currently show no real AO difference (the 200% 4K frame was a boosted
+  capture from the same skipped state and should not be used as a GTAO showcase). The zoom pair
+  `zoom/gtao-zoom.jpg` and its `zoom/individual/gtao-off.jpg` / `gtao-on.jpg` crops therefore use the
+  owner-supplied 4K reference captures of an **older build where GTAO ran** (`off.png`
+  `C4AD2B91D0DFDBF8` / `on_final.png` `B34FBF2F54488756`, copied to
+  `research/artifacts/showcase-screenshots-20261225/gtao/ref/`). They show the intended GTAO look:
+  clear contact darkening on grass tufts, ferns, character creases and debris (along with the older
+  build's tonemapping). Fixing GTAO on the current D3D10 build is a separate follow-up.
+- **Specular AA**: the comparison uses the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512`
+  setting so the Classic vs Toksvig difference is visible; the shipped defaults are 0.5 / 64 and the
+  F10 row switches Classic / Toksvig live. Frames captured at the default setting are in the raw
+  evidence folder.
+- **PCSS**: contact-hardening penumbra changes are subtle in a still image; they are most visible on
+  long shadows and in motion. Defaults were used (`scale 1600, min 6, max 18, search 18`).
+- **MSAA**: alpha-tested foliage still relies on SMAA or SSAA, so SMAA is off in the MSAA pair to
+  isolate geometric edge smoothing; GTAO is off there because it uses 1x raw depth and is skipped
+  while MSAA > 1x (documented limitation, also shown in the F10 panel). MSAA 1x/4x are separate
+  launches, so the idle pose/world time differs slightly between the two frames.
+- **Launch-time settings**: HUD fix, MSAA and water reflections are read at launch (`display.ini`);
+  those pairs come from separate launches of the same save, while the other pairs are live toggles.
+- **Water reflections**: the every-frame 1024 target vs stock 256/cached difference is subtle in a
+  still; it is clearest in motion. Both frames also benefit from the near-plane clipping fix.
+- **Zoom crops**: the `zoom/` images are crops from the same 4K captures listed above (GTAO excepted -
+  older-build reference captures), not new runs. Native
+  1920x1080 crops are 1:1 pixels from the 4K source; the 1280x720 crops are scaled 1.5x with Lanczos to
+  1920x1080 (still 3x zoom relative to a 1080p full frame). Corner labels are the same 38 px boxes as the
+  comparison frames. Crop regions are listed in the table.
+- **Scenes**: Chapter 3 forest uses the owner's `Ch3_Down34th` save as the test save; Chapter 5 uses
+  the `07FC4A25` overlook test save after the opening flyover finished. The HUD was hidden live
+  through `hudscale.ini` `HideHud=1` for clean stills except in the HUD-fix pair.
+
+## Evidence
+
+Raw 4K PNG captures, capture scripts, logs and hashes are in
+`research/artifacts/showcase-screenshots-20261225/` (`summary.txt` has the full index). Owner files
+were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` after every run (including
+the owner's MAINSAVE `C62A0A9C7713BF8C` with subtitles disabled).

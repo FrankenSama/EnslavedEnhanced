@@ -23,6 +23,32 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 
 ## Screenshots
 
+**DXVK edition - 4K before/after gallery (2026-12-26):** clean 4K captures of the native D3D10 -> DXVK 3.2 line. Full-resolution 3840x2160 frames are in [`assets/screenshots/4k/`](assets/screenshots/4k/), and the full gallery with captions and capture notes is in [`assets/screenshots/README.md`](assets/screenshots/README.md).
+
+**Overall look - enhancements off vs full stack (Chapter 3 forest):**
+
+![Overall before/after](assets/screenshots/04-before-after-overall.jpg)
+
+**D3D10 HUD fix - stock overbright HUD vs corrected HUD:**
+
+![D3D10 HUD fix before/after](assets/screenshots/05-before-after-hud-fix.jpg)
+
+**High-quality motion blur - off vs on while spinning the camera:**
+
+![Motion blur before/after](assets/screenshots/15-before-after-motion-blur.jpg)
+
+Each comparison image is a plain side-by-side pair in the same style as the HUD/ultrawide GIFs below: two full 1920x1080 frames, with the small black corner label naming the difference (left = before/off/classic, right = after/on/enhanced). Each pair is also available as two separate 1920x1080 frames in [`assets/screenshots/individual/`](assets/screenshots/individual/). Close-up zoom-ins of the areas that actually change (SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight, Specular AA) are in [`assets/screenshots/zoom/`](assets/screenshots/zoom/) as side-by-side pairs and individual 1920x1080 crops (the GTAO zoom uses older-build reference captures while the current-build GTAO skip is investigated). More comparisons: [SMAA 1x](assets/screenshots/06-before-after-smaa.jpg) | [Native D3D10 MSAA 4x](assets/screenshots/07-before-after-msaa.jpg) | [GTAO](assets/screenshots/08-before-after-gtao.jpg) | [PCSS shadows](assets/screenshots/09-before-after-pcss.jpg) | [Material lighting](assets/screenshots/10-before-after-material-lighting.jpg) | [Skin wrap](assets/screenshots/11-before-after-skin-wrap.jpg) | [Foliage backlight](assets/screenshots/12-before-after-foliage-backlight.jpg) | [Reshaded lighting](assets/screenshots/13-before-after-reshaded-lighting.jpg) | [Specular AA](assets/screenshots/14-before-after-specular-aa.jpg) | [Water reflections](assets/screenshots/16-before-after-water-reflections.jpg)
+
+4K hero shots: [Chapter 3 forest](assets/screenshots/4k/hero-forest-chapter3.jpg) | [Chapter 5 overlook with HUD](assets/screenshots/4k/hero-overlook-chapter5-hud.jpg) | [Chapter 5 overlook, clean](assets/screenshots/4k/hero-overlook-chapter5-clean.jpg) | [Main menu](assets/screenshots/4k/hero-main-menu.jpg)
+
+**Settings panel (new Material lighting dropdowns and toggle-only PCSS/GTAO):**
+
+![Material lighting panel](assets/screenshots/17-panel-material-lighting.jpg)
+
+![PCSS and GTAO panel](assets/screenshots/18-panel-pcss-gtao.jpg)
+
+**Older screenshots (0.5.1 / 0.5.0 line):**
+
 **Settings panel:**
 
 ![F10 settings panel](assets/panel-1080.jpg)
