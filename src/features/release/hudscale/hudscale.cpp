@@ -47,6 +47,8 @@
 #include "core/pe.h"
 #include "include/eeloader_api.h"
 
+void PushMenuFrameOffset();
+
 namespace {
 
 const EELoaderApi* g_api = NULL;
@@ -165,6 +167,7 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                }
 void LoadSettings(const std::string& path);
 void SyncMenuCaptureDivider();
+FILETIME g_iniLastWrite = { 0, 0 };   /* hudscale.ini as last loaded */
 extern unsigned g_textPairCount;
 
 /* Defined with the radial-ring material code below; the master switch calls
@@ -1265,19 +1268,17 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
         reloadTick = 0;
         WIN32_FILE_ATTRIBUTE_DATA info;
         if (GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard, &info)) {
-            static FILETIME lastWrite = { 0, 0 };
-            if (lastWrite.dwLowDateTime != info.ftLastWriteTime.dwLowDateTime ||
-                lastWrite.dwHighDateTime != info.ftLastWriteTime.dwHighDateTime) {
-                if (lastWrite.dwLowDateTime != 0 || lastWrite.dwHighDateTime != 0) {
-                    LoadSettings(g_iniPath);
-                    Log(EE_LEVEL_INFO, "hudscale: settings reloaded from disk "
-                        "(HUD %u%%, icons %d%%, subtitles %u%%, ring %u%%, "
-                        "command icons %u%%)",
-                        g_settings.scalePercent, g_settings.barIconScale,
-                        g_settings.subtitleScale, g_settings.overlayScale,
-                        g_settings.overlayIconScale);
-                }
-                lastWrite = info.ftLastWriteTime;
+            if (g_iniLastWrite.dwLowDateTime != info.ftLastWriteTime.dwLowDateTime ||
+                g_iniLastWrite.dwHighDateTime != info.ftLastWriteTime.dwHighDateTime) {
+                g_iniLastWrite = info.ftLastWriteTime;
+                LoadSettings(g_iniPath);
+                ::PushMenuFrameOffset();
+                Log(EE_LEVEL_INFO, "hudscale: settings reloaded from disk "
+                    "(HUD %u%%, icons %d%%, subtitles %u%%, ring %u%%, "
+                    "command icons %u%%)",
+                    g_settings.scalePercent, g_settings.barIconScale,
+                    g_settings.subtitleScale, g_settings.overlayScale,
+                    g_settings.overlayIconScale);
             }
         }
     }
@@ -6709,6 +6710,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     const std::string directory = ModuleDirectory();
     g_iniPath = directory.empty() ? std::string() : directory + "\\hudscale.ini";
     WriteDefaultIniIfMissing(g_iniPath);
+    WIN32_FILE_ATTRIBUTE_DATA iniInfo;
+    if (GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard, &iniInfo)) {
+        g_iniLastWrite = iniInfo.ftLastWriteTime;
+    }
     LoadSettings(g_iniPath);
     PushMenuFrameOffset();
 

@@ -271,9 +271,9 @@ void LoadHudValues() {
     g_values.barIconScale      = ReadKeyCompat("BarIconScale", "IconScale", 100);
     g_values.tripsStatusScale  = ReadKeyCompat("TripsStatusScale", "CornerIconScale", 100);
     g_values.barIconOffsetX    = ReadKeyCompat("BarIconOffsetX", "IconOffsetX", 0);
-    g_values.barIconOffsetY    = ReadKeyCompat("BarIconOffsetY", "IconOffsetY", 0);
-    g_values.orbTextDX       = ReadKey("OrbTextDX", 0);
-    g_values.orbTextDY       = ReadKey("OrbTextDY", 0);
+    g_values.barIconOffsetY    = ReadKeyCompat("BarIconOffsetY", "IconOffsetY", -10);
+    g_values.orbTextDX       = ReadKey("OrbTextDX", 50);
+    g_values.orbTextDY       = ReadKey("OrbTextDY", 39);
     g_values.debugOrb        = ReadKey("DebugOrb", 0);
     g_values.debugOrbValue   = ReadKey("DebugOrbValue", 1234);
     g_values.subtitleScale   = ReadKey("SubtitleScale", 100);
@@ -1628,14 +1628,17 @@ void DrawVisualsPage() {
                    "%.2f", "live");
 
     SectionHeader(Tr("Supersampling"));
+    /* display.asi reads Supersampling once at launch: the engine viewport is
+       sized at startup, so changing it mid-session would only resize the
+       backbuffer on a later Reset. */
     RowSliderInt(Tr("Supersampling (% pixels)"), &g_visualValues.renderScale, 100,
-                 400, "%d%%", "load");
+                 400, "%d%%", "restart");
     const float linearScale =
         sqrtf((float)g_visualValues.renderScale / 100.0f);
     char scaleNote[320];
     _snprintf_s(scaleNote, sizeof(scaleNote), _TRUNCATE,
                 Tr("Renders above the window, then downsamples. 100%% = off. "
-                   "Current linear scale: %.2fx. Applies on the next level load or reset."),
+                   "Current linear scale: %.2fx. Applies on the next launch."),
                 linearScale);
     Hint(scaleNote);
 
@@ -3252,15 +3255,15 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         }
     }
 
+    if (!g_imguiReady) {
+        return;
+    }
+
     const bool down = (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
     if (down && !g_keyWasDown) {
         ApplyPanelOpen(!g_open);
     }
     g_keyWasDown = down;
-
-    if (!g_imguiReady) {
-        return;
-    }
 
     /* The game hides the system cursor and keeps it hidden, so a single
        ShowCursor on open is cancelled a frame later - which is why the

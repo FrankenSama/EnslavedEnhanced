@@ -346,13 +346,19 @@ void ReadVisualsIni(bool force = false) {
         g_visuals.msaa != 4 && g_visuals.msaa != 8) {
         g_visuals.msaa = 0;
     }
-    g_visuals.renderScale = (unsigned)GetPrivateProfileIntA(
-        "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
-    if (g_visuals.renderScale < 100) {
-        g_visuals.renderScale = 100;
-    }
-    if (g_visuals.renderScale > 400) {
-        g_visuals.renderScale = 400;
+    /* Read once: the engine viewport is sized at launch, so a later value
+       would resize only the backbuffer at the next Reset. */
+    static bool renderScaleRead = false;
+    if (!renderScaleRead) {
+        renderScaleRead = true;
+        g_visuals.renderScale = (unsigned)GetPrivateProfileIntA(
+            "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
+        if (g_visuals.renderScale < 100) {
+            g_visuals.renderScale = 100;
+        }
+        if (g_visuals.renderScale > 400) {
+            g_visuals.renderScale = 400;
+        }
     }
     g_visuals.postAA = GetPrivateProfileIntA("Visuals", "PostAA", 0,
                                              g_visualsIniPath.c_str()) != 0;
@@ -1419,9 +1425,19 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         }
     } else if (g_settings.refreshHz > 0 &&
                p->FullScreen_RefreshRateInHz != g_settings.refreshHz) {
-        Log(EE_LEVEL_INFO, "display: %s: refresh %uHz -> %uHz", where,
-            p->FullScreen_RefreshRateInHz, g_settings.refreshHz);
-        p->FullScreen_RefreshRateInHz = g_settings.refreshHz;
+        IDirect3D9* d3d = NULL;
+        D3DDEVICE_CREATION_PARAMETERS creation;
+        ZeroMemory(&creation, sizeof(creation));
+        if (SUCCEEDED(device->GetDirect3D(&d3d)) && d3d) {
+            if (SUCCEEDED(device->GetCreationParameters(&creation)) &&
+                ModeExists(d3d, creation.AdapterOrdinal, p->BackBufferWidth,
+                           p->BackBufferHeight, g_settings.refreshHz)) {
+                Log(EE_LEVEL_INFO, "display: %s: refresh %uHz -> %uHz", where,
+                    p->FullScreen_RefreshRateInHz, g_settings.refreshHz);
+                p->FullScreen_RefreshRateInHz = g_settings.refreshHz;
+            }
+            d3d->Release();
+        }
     }
 
     ReadVisualsIni(true);
@@ -2673,13 +2689,8 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     if (SUCCEEDED(result)) {
         UpdateTenBitState(self, "reset");
         /* D3D9 shader objects survive Reset (they are not default-pool
-           resources). Keep the post-shader registry, otherwise the tonemap
-           constant stops being injected after an alt-tab or resolution change.
-           The other lists are re-registered as their objects are created. */
-        g_shadowShaderCount = 0;
-        g_bloomShaderCount = 0;
-        g_motionShaderCount = 0;
-        g_worldShadowShader = NULL;
+           resources) and are never created again, so every shader registry is
+           kept; clearing one stops its constants being set until restart. */
         g_shadowBlurArmed = false;
     }
 
@@ -3327,8 +3338,8 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
 
     if (g_settings.enabled) {
         ApplyUserEngineIniOverrides();
+        PollInGameMotionBlur();
     }
-    PollInGameMotionBlur();
 
     /* Pick up Visuals-tab changes without a restart. The file is tiny and
        checked four times a second. */
