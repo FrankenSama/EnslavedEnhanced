@@ -470,9 +470,13 @@ struct VisualValues {
     float gtaoStrength;
     float gtaoRadius;
     float gtaoBias;
+    float skinWrap;         /* D3D10 material extras (F-307), 0..1 */
+    float foliageBacklight; /* D3D10 material extras (F-307), 0..1 */
+    float reshadeLighting;  /* D3D10 material extras (F-307), 0..1 */
+    int specularAAMode;     /* D3D10 Specular AA algorithm: 0 classic, 1 Toksvig */
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0 };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0 };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -551,6 +555,24 @@ void LoadVisualValues() {
     g_visualValues.gtaoBias = (float)atof(buffer);
     if (g_visualValues.gtaoBias < 0.0f) g_visualValues.gtaoBias = 0.0f;
     if (g_visualValues.gtaoBias > 50.0f) g_visualValues.gtaoBias = 50.0f;
+    GetPrivateProfileStringA("Visuals", "SkinWrap", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.skinWrap = (float)atof(buffer);
+    if (g_visualValues.skinWrap < 0.0f) g_visualValues.skinWrap = 0.0f;
+    if (g_visualValues.skinWrap > 1.0f) g_visualValues.skinWrap = 1.0f;
+    GetPrivateProfileStringA("Visuals", "FoliageBacklight", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.foliageBacklight = (float)atof(buffer);
+    if (g_visualValues.foliageBacklight < 0.0f) g_visualValues.foliageBacklight = 0.0f;
+    if (g_visualValues.foliageBacklight > 1.0f) g_visualValues.foliageBacklight = 1.0f;
+    GetPrivateProfileStringA("Visuals", "ReshadeLighting", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.reshadeLighting = (float)atof(buffer);
+    if (g_visualValues.reshadeLighting < 0.0f) g_visualValues.reshadeLighting = 0.0f;
+    if (g_visualValues.reshadeLighting > 1.0f) g_visualValues.reshadeLighting = 1.0f;
+    g_visualValues.specularAAMode =
+        GetPrivateProfileIntA("Visuals", "SpecularAAMode", 0,
+                              g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     g_visualWritten = g_visualValues;
 }
 
@@ -672,6 +694,22 @@ void FlushVisualValues(bool force) {
     }
     if (g_visualValues.gtaoBias != g_visualWritten.gtaoBias) {
         WriteVisualFloat("GTAOBias", g_visualValues.gtaoBias);
+    }
+    if (g_visualValues.skinWrap != g_visualWritten.skinWrap) {
+        WriteVisualFloat("SkinWrap", g_visualValues.skinWrap);
+    }
+    if (g_visualValues.foliageBacklight != g_visualWritten.foliageBacklight) {
+        WriteVisualFloat("FoliageBacklight", g_visualValues.foliageBacklight);
+    }
+    if (g_visualValues.reshadeLighting != g_visualWritten.reshadeLighting) {
+        WriteVisualFloat("ReshadeLighting", g_visualValues.reshadeLighting);
+    }
+    if (g_visualValues.specularAAMode != g_visualWritten.specularAAMode) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.specularAAMode);
+        WritePrivateProfileStringA("Visuals", "SpecularAAMode", text,
+                                   g_visualsIniPath.c_str());
     }
     g_visualWritten = g_visualValues;
 }
@@ -1743,6 +1781,28 @@ void DrawVisualsPage() {
                        20.0f, "%.1f", "live");
     }
 
+    if (g_backend == kPanelBackendDx10) {
+        SectionHeader(Tr("Material lighting (D3D10)"));
+        RowSliderFloat(Tr("Skin wrap"), &g_visualValues.skinWrap, 0.0f, 1.0f,
+                       "%.2f", "live");
+        RowSliderFloat(Tr("Foliage backlight"),
+                       &g_visualValues.foliageBacklight, 0.0f, 1.0f, "%.2f",
+                       "live");
+        RowSliderFloat(Tr("Reshaded lighting"),
+                       &g_visualValues.reshadeLighting, 0.0f, 1.0f, "%.2f",
+                       "live");
+        Hint(Tr("Live material-shader extras; 0 = stock look. Skin wrap adds "
+                "warm wrap light past the terminator, Foliage backlight lets "
+                "light shine through leaves and backlit surfaces, Reshaded "
+                "lighting adds a Fresnel specular sheen."));
+        const char* specAAModeItems[] = { Tr("Classic"), Tr("Toksvig") };
+        RowCombo(Tr("Specular AA algorithm"),
+                 &g_visualValues.specularAAMode, specAAModeItems, 2, "live");
+        Hint(Tr("Classic is the F-268 width heuristic; Toksvig uses a "
+                "variance-based specular-power remap. Strength and variance "
+                "remain on the hidden SpecularAAStrength/SpecularAAVariance keys."));
+    }
+
     SectionHeader(Tr("Texture"));
     RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
@@ -1775,6 +1835,10 @@ void DrawVisualsPage() {
         g_visualValues.gtaoStrength = 1.0f;
         g_visualValues.gtaoRadius = 120.0f;
         g_visualValues.gtaoBias = 4.0f;
+        g_visualValues.skinWrap = 0.0f;
+        g_visualValues.foliageBacklight = 0.0f;
+        g_visualValues.reshadeLighting = 0.0f;
+        g_visualValues.specularAAMode = 0;
     }
 }
 

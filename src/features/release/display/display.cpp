@@ -225,6 +225,10 @@ struct VisualSettings {
     int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
     float specularAAStrength; /* D3D10 material Specular AA strength, 0..1 */
     float specularAAVariance; /* D3D10 material Specular AA variance scale */
+    int   specularAAMode;   /* D3D10 Specular AA algorithm: 0 legacy, 1 Toksvig-style */
+    float skinWrap;         /* D3D10 material extras: wrapped skin, 0..1 */
+    float foliageBacklight; /* D3D10 material extras: foliage backlight, 0..1 */
+    float reshadeLighting;  /* D3D10 material extras: reshade Fresnel sheen, 0..1 */
     int   shadowDenoise;    /* D3D10 shadow-mask 3x3 denoise pass on/off */
     int   shadowPCSS;       /* D3D10 opt-in PCSS blocker search + adaptive PCF */
     float shadowPCSSScale;  /* penumbra texels per unit depth difference */
@@ -243,7 +247,8 @@ struct VisualSettings {
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1,
+                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 0,
+                             0.0f, 0.0f, 0.0f, 1,
                              EE_PCSS_DEFAULT_ENABLED,
                              (float)EE_PCSS_DEFAULT_SCALE,
                              (float)EE_PCSS_DEFAULT_MIN_RADIUS,
@@ -531,6 +536,24 @@ void ReadVisualsIni(bool force = false) {
     if (g_visuals.specularAAVariance > 512.0f) {
         g_visuals.specularAAVariance = 512.0f;
     }
+    g_visuals.specularAAMode = GetPrivateProfileIntA(
+        "Visuals", "SpecularAAMode", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
+    /* D3D10 material/light extras (F-307; live, default 0 = stock look). */
+    GetPrivateProfileStringA("Visuals", "SkinWrap", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.skinWrap = (float)atof(buffer);
+    if (g_visuals.skinWrap < 0.0f) g_visuals.skinWrap = 0.0f;
+    if (g_visuals.skinWrap > 1.0f) g_visuals.skinWrap = 1.0f;
+    GetPrivateProfileStringA("Visuals", "FoliageBacklight", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.foliageBacklight = (float)atof(buffer);
+    if (g_visuals.foliageBacklight < 0.0f) g_visuals.foliageBacklight = 0.0f;
+    if (g_visuals.foliageBacklight > 1.0f) g_visuals.foliageBacklight = 1.0f;
+    GetPrivateProfileStringA("Visuals", "ReshadeLighting", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.reshadeLighting = (float)atof(buffer);
+    if (g_visuals.reshadeLighting < 0.0f) g_visuals.reshadeLighting = 0.0f;
+    if (g_visuals.reshadeLighting > 1.0f) g_visuals.reshadeLighting = 1.0f;
     /* Hidden A/B key: 0 turns the D3D10 shadow-mask denoise pass off. Read
        only; never written back. */
     g_visuals.shadowDenoise =
@@ -5443,6 +5466,14 @@ const char* kDefaultVisualsIni =
     "SpecularAAStrength=0.5\r\n"
     "; Hidden D3D10 Specular AA variance scale, 0.0-512.0.\r\n"
     "SpecularAAVariance=64.0\r\n"
+    "; D3D10 Specular AA algorithm: 0 = classic width heuristic, 1 = Toksvig-style variance remap.\r\n"
+    "SpecularAAMode=0\r\n"
+    "; D3D10 material lighting: wrapped skin strength, 0.0-1.0 (0 = off).\r\n"
+    "SkinWrap=0.0\r\n"
+    "; D3D10 material lighting: foliage/translucency backlight strength, 0.0-1.0 (0 = off).\r\n"
+    "FoliageBacklight=0.0\r\n"
+    "; D3D10 material lighting: reshaded Fresnel specular sheen, 0.0-1.0 (0 = off).\r\n"
+    "ReshadeLighting=0.0\r\n"
     "\r\n"
     "; 1 = enable PCSS soft shadows on the D3D10 renderer; 0 = fixed-radius PCF.\r\n"
     "ShadowPCSS=" EE_INI_TEXT(EE_PCSS_DEFAULT_ENABLED) "\r\n"
@@ -5766,7 +5797,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         "postAA=%d shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
         "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f gtao=%d "
         "gtaoStrength=%.2f gtaoRadius=%.0f gtaoBias=%.1f gtaoSteps=%d "
-        "gtaoSlices=%d gtaoDebug=%d",
+        "gtaoSlices=%d gtaoDebug=%d specAAMode=%d skinWrap=%.2f "
+        "foliageBacklight=%.2f reshadeLighting=%.2f",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
         g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
         g_visuals.shadowRadius,
@@ -5775,7 +5807,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius,
         g_visuals.gtao, g_visuals.gtaoStrength, g_visuals.gtaoRadius,
         g_visuals.gtaoBias, g_visuals.gtaoSteps, g_visuals.gtaoSlices,
-        g_visuals.gtaoDebug);
+        g_visuals.gtaoDebug, g_visuals.specularAAMode, g_visuals.skinWrap,
+        g_visuals.foliageBacklight, g_visuals.reshadeLighting);
 
     /* The engine asks for its viewport size before it creates the device - the
        log shows the request about 28 ms earlier. Seed the decided size now so

@@ -243,32 +243,53 @@ void LogD3D10ShaderCreated(const char* kind, unsigned hash,
 /* ---- live visual constant buffer (EEParams, pixel cbuffer b3) --------------
    The visual-stack replacement SM4 pixel shaders declare the same 6-float4
    EEParams cbuffer on register b3 and read the live Visuals-tab values from
-   it. The Specular AA material blobs declare the same cbuffer plus a 7th
-   float4 EE_SpecAAParams (offset 96; the 128-byte buffer already had two
-   spare float4 slots) for live strength/variance without recompiling the 887
-   material blobs. The engine's own constant buffers (b0 $Globals, b2
+   it. The material blobs (Wave 3 / F-307) declare the same cbuffer plus
+   EE_SpecAAParams (offset 96: x strength, y variance, z algorithm mode),
+   two reserved float4s occupying the shared shadow PCSS slots (offsets 112
+   and 128) and EE_MaterialParams at offset 144 (x wrapped skin, y foliage
+   backlight, z reshade sheen) in a 160-byte (10 float4) buffer, so all
+   material/light extras stay live without another bake. Material-blob
+   registry capacity is 4096 entries (2210 material blobs in the F-307 map).
+   The engine's own
+   constant buffers (b0 $Globals, b2
    PSOffsetConstants) keep the exact layouts the cooked shaders expect. The
    buffer is bound whenever a tracked EEParams pixel shader is bound or a draw
-   is about to run under one (tracked per device via currentPSUsesEEParams so
-   the 887 material shaders do not need a linear search per draw). */
+   is about to run under one (tracked per device via currentPSUsesEEParams).
+   The F-307 material map has 2210 blobs, so shaders are kept in an
+   open-addressing pointer table (flags bit 0 = EEParams shader, bit 1 =
+   material/SpecAA shader bound on b4) for O(1) lookup per PSSetShader. */
 
-ID3D10PixelShader* g_d3d10EEPixelShaders[1024];
-unsigned g_d3d10EEPixelShaderCount = 0;
-ID3D10PixelShader* g_d3d10SpecAAShaders[1024];
-unsigned g_d3d10SpecAAShaderCount = 0;
+struct D3D10EEShaderSlot {
+    ID3D10PixelShader* shader;
+    unsigned char flags;
+};
+const unsigned kD3D10EEShaderTableSize = 8192;
+D3D10EEShaderSlot g_d3d10EEShaders[kD3D10EEShaderTableSize];
 bool g_d3d10LoggedEEParams = false;
 bool g_d3d10LoggedSpecAAShader = false;
 
-bool IsEED3D10ReplacementShader(ID3D10PixelShader* shader) {
+D3D10EEShaderSlot* FindD3D10EEShaderSlot(ID3D10PixelShader* shader) {
     if (!shader) {
-        return false;
+        return NULL;
     }
-    for (unsigned i = 0; i < g_d3d10EEPixelShaderCount; ++i) {
-        if (g_d3d10EEPixelShaders[i] == shader) {
-            return true;
+    unsigned index = (((unsigned)(uintptr_t)shader >> 4) * 2654435761u) &
+                     (kD3D10EEShaderTableSize - 1);
+    for (unsigned n = 0; n < kD3D10EEShaderTableSize; ++n) {
+        D3D10EEShaderSlot& slot = g_d3d10EEShaders[index];
+        if (!slot.shader) {
+            return NULL;
         }
+        if (slot.shader == shader) {
+            return &slot;
+        }
+        index = (index + 1) & (kD3D10EEShaderTableSize - 1);
     }
-    return false;
+    return NULL;
+}
+
+bool IsEED3D10ReplacementShader(ID3D10PixelShader* shader) {
+    D3D10EEShaderSlot* slot = FindD3D10EEShaderSlot(shader);
+    return slot != NULL && (slot->flags & 1u) != 0;
 }
 
 ID3D10PixelShader* g_d3d10WorldShadowShaders[8] = { NULL };
@@ -302,35 +323,42 @@ bool IsD3D10WorldShadowShader(ID3D10PixelShader* shader) {
 }
 
 bool IsD3D10SpecAAShader(ID3D10PixelShader* shader) {
-    if (!shader) {
-        return false;
-    }
-    for (unsigned i = 0; i < g_d3d10SpecAAShaderCount; ++i) {
-        if (g_d3d10SpecAAShaders[i] == shader) {
-            return true;
-        }
-    }
-    return false;
+    D3D10EEShaderSlot* slot = FindD3D10EEShaderSlot(shader);
+    return slot != NULL && (slot->flags & 2u) != 0;
 }
 
 void RegisterD3D10EEPixelShader(ID3D10PixelShader* shader, unsigned hash,
                                 bool specAA) {
-    if (!shader || IsEED3D10ReplacementShader(shader)) {
+    if (!shader) {
         return;
     }
-    if (g_d3d10EEPixelShaderCount <
-        sizeof(g_d3d10EEPixelShaders) / sizeof(g_d3d10EEPixelShaders[0])) {
-        g_d3d10EEPixelShaders[g_d3d10EEPixelShaderCount++] = shader;
+    const unsigned char wantFlags =
+        (unsigned char)(1u | (specAA ? 2u : 0u));
+    D3D10EEShaderSlot* existing = FindD3D10EEShaderSlot(shader);
+    if (existing) {
+        existing->flags |= wantFlags;
+        return;
     }
-    if (specAA) {
-        if (g_d3d10SpecAAShaderCount <
-            sizeof(g_d3d10SpecAAShaders) / sizeof(g_d3d10SpecAAShaders[0])) {
-            g_d3d10SpecAAShaders[g_d3d10SpecAAShaderCount++] = shader;
+    unsigned index = (((unsigned)(uintptr_t)shader >> 4) * 2654435761u) &
+                     (kD3D10EEShaderTableSize - 1);
+    D3D10EEShaderSlot* slot = NULL;
+    for (unsigned n = 0; n < kD3D10EEShaderTableSize; ++n) {
+        if (!g_d3d10EEShaders[index].shader) {
+            slot = &g_d3d10EEShaders[index];
+            break;
         }
+        index = (index + 1) & (kD3D10EEShaderTableSize - 1);
+    }
+    if (!slot) {
+        return;
+    }
+    slot->shader = shader;
+    slot->flags = wantFlags;
+    if (specAA) {
         if (!g_d3d10LoggedSpecAAShader) {
             g_d3d10LoggedSpecAAShader = true;
             Log(EE_LEVEL_INFO, "display: D3D10 Specular AA material shaders "
-                "active (hash %08X); live strength/variance on EEParams b4",
+                "active (hash %08X); live parameters on EEParams b4",
                 hash);
         }
         return;
@@ -345,7 +373,7 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     }
     float width = (float)(g_activeWidth ? g_activeWidth : 3840u);
     float height = (float)(g_activeHeight ? g_activeHeight : 2160u);
-    float params[9][4];
+    float params[10][4];
     ZeroMemory(params, sizeof(params));
     /* [0] EE_VisualParams0 */
     params[0][0] = g_visuals.tonemapEnabled ? 1.0f : 0.0f;
@@ -377,10 +405,11 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     params[5][1] = g_visuals.shadowSlopeBias;
     params[5][2] = 0.0f;
     params[5][3] = g_visuals.shadowRadius; /* PCF disk radius, shadow-map texels */
-    /* [6] EE_SpecAAParams (material blobs): x strength, y variance scale */
+    /* [6] EE_SpecAAParams (material blobs): x strength, y variance scale,
+       z algorithm mode (0 legacy, 1 Toksvig-style) */
     params[6][0] = g_visuals.specularAAStrength;
     params[6][1] = g_visuals.specularAAVariance;
-    params[6][2] = 0.0f;
+    params[6][2] = g_visuals.specularAAMode ? 1.0f : 0.0f;
     params[6][3] = 0.0f;
     /* [7] EE_ShadowPCSSParams (shadow blobs): x enable, y scale, z minR, w maxR */
     params[7][0] = g_visuals.shadowPCSS ? 1.0f : 0.0f;
@@ -389,6 +418,12 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     params[7][3] = g_visuals.shadowPCSSMaxRadius;
     /* [8] EE_ShadowPCSSParams1 (shadow blobs): x search radius */
     params[8][0] = g_visuals.shadowPCSSSearchRadius;
+    /* [9] EE_MaterialParams (material blobs at offset 144): x wrapped skin,
+       y two-sided foliage backlight, z reshade Fresnel sheen, w reserved */
+    params[9][0] = g_visuals.skinWrap;
+    params[9][1] = g_visuals.foliageBacklight;
+    params[9][2] = g_visuals.reshadeLighting;
+    params[9][3] = 0.0f;
     entry->device->UpdateSubresource((ID3D10Resource*)entry->eeParamsBuffer,
                                      0, NULL, params, 0, 0);
 }
@@ -409,7 +444,7 @@ ID3D10Buffer* EnsureD3D10EEParamsBuffer(ID3D10Device* device,
     }
     D3D10_BUFFER_DESC desc;
     ZeroMemory(&desc, sizeof(desc));
-    desc.ByteWidth = sizeof(float) * 4u * 9u;
+    desc.ByteWidth = sizeof(float) * 4u * 10u;
     desc.Usage = D3D10_USAGE_DEFAULT;
     desc.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
     ID3D10Buffer* buffer = NULL;
