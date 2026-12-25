@@ -239,7 +239,7 @@ struct VisualSettings {
     float gtaoFadeEnd;      /* AO distance fade end in cm */
     int   gtaoSteps;        /* ray-march steps per slice side */
     int   gtaoSlices;       /* number of slice lines (x2 sides) */
-    int   gtaoDebug;        /* 0 off, 1 AO mask, 2 linear depth, 3 normals */
+    int   gtaoDebug;        /* 0 off, 1 AO mask, 2 linear depth, 3 normals, 4 temporal count */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
@@ -579,7 +579,7 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.gtaoDebug = GetPrivateProfileIntA(
         "Visuals", "GTAODebug", 0, g_visualsIniPath.c_str());
     if (g_visuals.gtaoDebug < 0) g_visuals.gtaoDebug = 0;
-    if (g_visuals.gtaoDebug > 3) g_visuals.gtaoDebug = 3;
+    if (g_visuals.gtaoDebug > 4) g_visuals.gtaoDebug = 4;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -5460,7 +5460,7 @@ const char* kDefaultVisualsIni =
     "GTAOSteps=5\r\n"
     "; GTAO slice lines (each has two sides), 2-8 (hidden live key).\r\n"
     "GTAOSlices=4\r\n"
-    "; GTAO debug view: 0 = off, 1 = AO mask, 2 = linear depth, 3 = normals (hidden).\r\n"
+    "; GTAO debug view: 0 = off, 1 = AO mask, 2 = linear depth, 3 = normals, 4 = temporal count (hidden).\r\n"
     "GTAODebug=0\r\n";
 
 void WriteDefaultVisualsIniIfMissing(const std::string& path) {

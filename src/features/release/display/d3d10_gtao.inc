@@ -6,13 +6,17 @@
      1. quarter-resolution GTAO mask: Algorithm 1 of Jimenez et al. 2016
         (slices around the view vector, horizon search, analytic cosine-
         weighted inner integral), packed RGBA16F R = AO, G = view depth W;
-     2. 5x5 quarter-res depth-aware bilateral blur (same packed layout);
-     3. full-res depth-aware bilinear upsample + alpha-preserving multiply
+     2. quarter-res temporal resolve against the reprojected previous frame
+        (camera motion from the captured view matrices + PreViewTranslation
+        delta, no motion vectors), packed R = AO, G = W, B = sample count;
+     3. 5x5 quarter-res depth-aware bilateral blur with [1,2,2,2,1] weights
+        (cancels the 4x4 ordered dither phases; keeps count in B);
+     4. full-res depth-aware bilinear upsample + alpha-preserving multiply
         blend into the engine HDR target before DOF/bloom/tonemap run.
    HDR alpha (the engine's 1/W depth encoding for DOF/motion blur) is kept
    untouched by the blend (RGB = DEST_COLOR * src, alpha = DEST alpha).
    Single-sample raw depth only (MSAA scene targets skip AO). Off by default;
-   live visuals.ini keys drive it. */
+   live visuals.ini keys drive it. GTAODebug=4 shows the temporal count. */
 
 #include "d3d10_gtao_data.inc"
 
@@ -21,7 +25,11 @@ struct EEGTAOConstants {
     float c1[4];   /* x slices, y max screen radius fraction, z debug */
     float c2[4];   /* x depthW, y depthH, z AO width, w AO height */
     float c3[4];   /* x linearA, y linearB, z projX, w projY */
-    float c4[4];   /* x fade start, y fade end */
+    float c4[4];   /* x fade start, y fade end, z history valid, w frame */
+    float c5[4];   /* reprojection matrix rows (cur clip -> prev clip) */
+    float c6[4];
+    float c7[4];
+    float c8[4];
 };
 
 struct D3D10GTAOState {
@@ -30,6 +38,7 @@ struct D3D10GTAOState {
     ID3D10PixelShader* maskPs;
     ID3D10PixelShader* blurPs;
     ID3D10PixelShader* applyPs;
+    ID3D10PixelShader* temporalPs;
     ID3D10RasterizerState* raster;
     ID3D10DepthStencilState* depthState;
     ID3D10BlendState* multiplyBlend;
@@ -54,16 +63,29 @@ struct D3D10GTAOState {
     ID3D10ShaderResourceView* aoBlurSrv;
     ID3D10Resource* depthSrcResource;
     ID3D10ShaderResourceView* depthSrcSrv;
+    ID3D10Texture2D* histTexture[2];
+    ID3D10RenderTargetView* histRtv[2];
+    ID3D10ShaderResourceView* histSrv[2];
+    int histCur;          /* index of the texture written this frame */
+    bool histValid;       /* history holds a frame reprojectable by prev* */
+    bool histRanThisFrame;/* AO ran since the last Present (else history
+                             is stale after a gap and must be reset) */
+    UINT frameIndex;
+    float prevViewProj[16];
+    float prevTrans[3];
 };
 D3D10GTAOState g_d3d10GTAO;
 float g_d3d10GTAOViewProj[16];
 bool g_d3d10GTAOViewProjValid = false;
+float g_d3d10GTAOTrans[3];
 
 void D3D10GTAOOnViewProj(const float* m) {
     if (!m) {
         return;
     }
     memcpy(g_d3d10GTAOViewProj, m, sizeof(g_d3d10GTAOViewProj));
+    /* PreViewTranslation sits at floats 20..22 of the VSOffsetConstants. */
+    memcpy(g_d3d10GTAOTrans, m + 20, sizeof(g_d3d10GTAOTrans));
     g_d3d10GTAOViewProjValid = true;
 }
 
@@ -157,6 +179,14 @@ void ReleaseD3D10GTAOTargets() {
     D3D10GTAOState& s = g_d3d10GTAO;
     if (s.depthSrcSrv) { s.depthSrcSrv->Release(); s.depthSrcSrv = NULL; }
     if (s.depthSrcResource) { s.depthSrcResource->Release(); s.depthSrcResource = NULL; }
+    for (int i = 0; i < 2; ++i) {
+        if (s.histSrv[i]) { s.histSrv[i]->Release(); s.histSrv[i] = NULL; }
+        if (s.histRtv[i]) { s.histRtv[i]->Release(); s.histRtv[i] = NULL; }
+        if (s.histTexture[i]) { s.histTexture[i]->Release(); s.histTexture[i] = NULL; }
+    }
+    s.histValid = false;
+    s.histRanThisFrame = false;
+    s.histCur = 0;
     if (s.aoBlurSrv) { s.aoBlurSrv->Release(); s.aoBlurSrv = NULL; }
     if (s.aoBlurRtv) { s.aoBlurRtv->Release(); s.aoBlurRtv = NULL; }
     if (s.aoBlurTexture) { s.aoBlurTexture->Release(); s.aoBlurTexture = NULL; }
@@ -179,6 +209,7 @@ void ReleaseD3D10GTAOAll() {
     if (s.maskPs) { s.maskPs->Release(); s.maskPs = NULL; }
     if (s.blurPs) { s.blurPs->Release(); s.blurPs = NULL; }
     if (s.applyPs) { s.applyPs->Release(); s.applyPs = NULL; }
+    if (s.temporalPs) { s.temporalPs->Release(); s.temporalPs = NULL; }
     if (s.raster) { s.raster->Release(); s.raster = NULL; }
     if (s.depthState) { s.depthState->Release(); s.depthState = NULL; }
     if (s.multiplyBlend) { s.multiplyBlend->Release(); s.multiplyBlend = NULL; }
@@ -241,6 +272,16 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
                                      sizeof(kD3D10GTAOApplyPS), &s.applyPs))) {
             s.failed = true;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: apply shader "
+                "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.temporalPs) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAOTemporalPS,
+                                     sizeof(kD3D10GTAOTemporalPS),
+                                     &s.temporalPs))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: temporal shader "
                 "creation failed; AO disabled");
             return false;
         }
@@ -309,7 +350,7 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
     if (!s.params) {
         D3D10_BUFFER_DESC buffer;
         ZeroMemory(&buffer, sizeof(buffer));
-        buffer.ByteWidth = sizeof(float) * 4 * 5;
+        buffer.ByteWidth = sizeof(EEGTAOConstants);
         buffer.Usage = D3D10_USAGE_DEFAULT;
         buffer.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
         if (FAILED(device->CreateBuffer(&buffer, NULL, &s.params))) {
@@ -370,6 +411,22 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
         ReleaseD3D10GTAOTargets();
         return false;
     }
+    for (int i = 0; i < 2; ++i) {
+        if (FAILED(device->CreateTexture2D(&ad, NULL, &s.histTexture[i])) ||
+            !s.histTexture[i] ||
+            FAILED(device->CreateRenderTargetView(s.histTexture[i], NULL,
+                                                  &s.histRtv[i])) ||
+            !s.histRtv[i] ||
+            FAILED(device->CreateShaderResourceView(s.histTexture[i], NULL,
+                                                    &s.histSrv[i])) ||
+            !s.histSrv[i]) {
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: history target creation "
+                "failed (%ux%u)", aoWidth, aoHeight);
+            ReleaseD3D10GTAOTargets();
+            return false;
+        }
+    }
+    s.histValid = false;
     s.width = width;
     s.height = height;
     s.aoWidth = aoWidth;
@@ -512,15 +569,20 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         return;
     }
 
+    if (!g_d3d10GTAOViewProjValid) {
+        /* The first depth clear of the session can fire before the engine's
+           first main-view VSOffsetConstants upload; just wait for it rather
+           than logging a spurious startup warning. */
+        return;
+    }
     float invViewProj[16];
     float linearA = 0.0f;
     float linearB = 1.0f;
-    if (!g_d3d10GTAOViewProjValid ||
-        !D3D10GTAOInvertMatrix4(g_d3d10GTAOViewProj, invViewProj)) {
+    if (!D3D10GTAOInvertMatrix4(g_d3d10GTAOViewProj, invViewProj)) {
         if (!s.loggedUnsupported) {
             s.loggedUnsupported = true;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: main view projection "
-                "not captured; AO disabled");
+                "is not invertible; AO disabled");
         }
         return;
     }
@@ -582,7 +644,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     if (fadeEnd < fadeStart + 100.0f) fadeEnd = fadeStart + 100.0f;
     int debugMode = g_visuals.gtaoDebug;
     if (debugMode < 0) debugMode = 0;
-    if (debugMode > 3) debugMode = 3;
+    if (debugMode > 4) debugMode = 4;
 
     EEGTAOConstants k;
     ZeroMemory(&k, sizeof(k));
@@ -604,8 +666,40 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     k.c3[3] = projY;
     k.c4[0] = fadeStart;
     k.c4[1] = fadeEnd;
-    k.c4[2] = 0.0f;
-    k.c4[3] = 0.0f;
+    /* Reprojection: cur clip -> cur translated world -> prev translated
+       world (PreViewTranslation delta) -> prev clip (row-vector matrices). */
+    const bool useHistory = s.histValid;
+    k.c4[2] = useHistory ? 1.0f : 0.0f;
+    k.c4[3] = (float)(s.frameIndex & 1023u);
+    if (useHistory) {
+        float td[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+                         s.prevTrans[0] - g_d3d10GTAOTrans[0],
+                         s.prevTrans[1] - g_d3d10GTAOTrans[1],
+                         s.prevTrans[2] - g_d3d10GTAOTrans[2], 1 };
+        float tmp[16], reproj[16];
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                float a = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    a += invViewProj[r * 4 + i] * td[i * 4 + c];
+                }
+                tmp[r * 4 + c] = a;
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                float a = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    a += tmp[r * 4 + i] * s.prevViewProj[i * 4 + c];
+                }
+                reproj[r * 4 + c] = a;
+            }
+        }
+        memcpy(k.c5, reproj + 0, sizeof(k.c5));
+        memcpy(k.c6, reproj + 4, sizeof(k.c6));
+        memcpy(k.c7, reproj + 8, sizeof(k.c7));
+        memcpy(k.c8, reproj + 12, sizeof(k.c8));
+    }
 
     ID3D10Device* device = entry->device;
     g_inD3D10InternalCall = true;
@@ -672,13 +766,22 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         device->PSSetShaderResources(0, 1, &depthSrc);
         device->Draw(3, 0);
 
-        /* Pass 2: quarter-res depth-aware bilateral blur (packed AO+depth). */
-        device->OMSetRenderTargets(1, &s.aoBlurRtv, NULL);
-        device->PSSetShader(s.blurPs);
-        device->PSSetShaderResources(0, 1, &s.aoSrv);
+        /* Pass 2: temporal resolve against the reprojected previous frame. */
+        const int histPrev = 1 - s.histCur;
+        const int histNew = s.histCur;
+        device->OMSetRenderTargets(1, &s.histRtv[histNew], NULL);
+        device->PSSetShader(s.temporalPs);
+        ID3D10ShaderResourceView* tSrvs[2] = { s.aoSrv, s.histSrv[histPrev] };
+        device->PSSetShaderResources(0, 2, tSrvs);
         device->Draw(3, 0);
 
-        /* Pass 3: depth-aware AO upsample multiplied into the engine HDR
+        /* Pass 3: quarter-res depth-aware bilateral blur (packed AO+depth). */
+        device->OMSetRenderTargets(1, &s.aoBlurRtv, NULL);
+        device->PSSetShader(s.blurPs);
+        device->PSSetShaderResources(0, 1, &s.histSrv[histNew]);
+        device->Draw(3, 0);
+
+        /* Pass 4: depth-aware AO upsample multiplied into the engine HDR
            target with alpha-preserving additive blending (no HDR copy and
            no scene colour read). */
         device->OMSetRenderTargets(1, &s.hdrRtv, NULL);
@@ -735,13 +838,19 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     if (!depthSrc) {
         return;
     }
+    s.histCur = 1 - s.histCur;
+    s.histValid = true;
+    s.histRanThisFrame = true;
+    memcpy(s.prevViewProj, g_d3d10GTAOViewProj, sizeof(s.prevViewProj));
+    memcpy(s.prevTrans, g_d3d10GTAOTrans, sizeof(s.prevTrans));
+    ++s.frameIndex;
     if (!s.loggedActive) {
         s.loggedActive = true;
         Log(EE_LEVEL_INFO, "display: D3D10 GTAO active: quarter-res horizon "
-            "AO at %ux%u (mask %ux%u + depth-aware blur; raw R24 depth; "
-            "radius=%.0fcm bias=%.1f strength=%.2f steps=%d slices=%d "
-            "fade=%.0f..%.0f; HDR pre-post multiply blend, scene alpha "
-            "preserved)",
+            "AO + temporal resolve at %ux%u (mask %ux%u + phase-cancel "
+            "depth-aware blur; raw R24 depth; radius=%.0fcm bias=%.1f "
+            "strength=%.2f steps=%d slices=%d fade=%.0f..%.0f; HDR pre-post "
+            "multiply blend, scene alpha preserved)",
             s.width, s.height, s.aoWidth, s.aoHeight, radius, bias, strength,
             steps, slices, fadeStart, fadeEnd);
     }
@@ -786,6 +895,15 @@ void D3D10GTAOEndFrame() {
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         g_d3d10Devices[i].mainSceneDepthDirty = false;
     }
+    /* A present without an AO pass (feature toggled off, MSAA/cinematic
+       skip, startup) means the history no longer matches prevViewProj /
+       prevTrans; restart accumulation on the next AO frame instead of
+       reprojecting a stale history. */
+    D3D10GTAOState& s = g_d3d10GTAO;
+    if (!s.histRanThisFrame) {
+        s.histValid = false;
+    }
+    s.histRanThisFrame = false;
 }
 
 void STDMETHODCALLTYPE D3D10ClearDepthStencilViewDetour(
