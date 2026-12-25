@@ -7,16 +7,17 @@
 
    The same renderer also draws the depth-tested 3D/hologram UI layers (the
    locator/command ring, the Trip Shop / Level Up wheel and the menu holo
-   decorations) into the HDR scene target with the scene depth bound, using
-   the same UI blend states. Those passes are caught by their render state
-   (depth test on, depth write off, no stencil, UI alpha/additive blends) and
-   redirected into an LDR overlay so they also bypass the HDR tonemap.
-   The late gameplay UI pass also mixes in scene haze/smoke/particle draws
-   (including the engine's 96-index smoke mesh): those stay in the HDR target
-   so they keep their tonemap/bloom look. Redirecting starts on the final
-   5434+5774 holo pair, or on a SRC_ALPHA blend following a ONE/ONE additive
-   segment; a 96-index scene smoke draw in that mixed pass is skipped at draw
-   time and rendered into the engine HDR target.
+   decorations) into the HDR scene target with the scene depth bound. Those
+   draws use the same depth/blend states as the game's scene translucent
+   layers and decals (smoke, haze, particles, water/oil films, ground grime),
+   so state alone cannot tell them apart: redirecting every matching state
+   pulls those scene layers out of the engine HDR target, which breaks their
+   tonemap/blend and makes them bypass cutscene fades (F-303). The depth-tested
+   holo redirect is therefore limited per draw to the ring/wheel geometry
+   (924-index DrawIndexed draws with the UI alpha blends); the fullscreen
+   RGB-only menu/shop backdrop tint quad is still matched by its depth-off
+   overlay state. All other translucent/layer draws stay in the engine HDR
+   target and keep the engine's tonemap, bloom and fades.
 
    This layer hooks the native D3D10 device's DrawIndexed, Draw,
    OMSetRenderTargets, OMSetBlendState, OMSetDepthStencilState and
@@ -368,14 +369,6 @@ struct D3D10DeviceEntry {
     D3D10_DEPTH_STENCIL_DESC trackedDepthDesc;
     bool passBlendSet;
     bool passDepthSet;
-    bool passSawC7b4;
-    bool passSawSrcAlpha;
-    /* Alpha-over (5434) after a ONE/ONE additive segment no longer starts the
-       holo redirect on the state change itself: in mixed gameplay passes a
-       96-index scene smoke mesh can sit right there, so DrawIndexed/Draw
-       decide at draw time whether the draw is holo UI or scene smoke. */
-    bool pendingC7b4Redirect;
-    bool passRedirectFromC7b4;
     int redirectMode; /* 0 = none, 1 = canvas (no depth), 2 = holo/UI (depth) */
     bool loggedHoloRedirect;
     /* Water-reflection near-plane clip fix (F-290). The mirrored capture
@@ -604,46 +597,67 @@ bool D3D10DepthLooksLikeUiGeometry(const D3D10_DEPTH_STENCIL_DESC& desc) {
            !desc.StencilEnable;
 }
 
-/* Eligibility for redirecting the current pass into the LDR overlay:
-   - Depth-tested UI/hologram geometry uses SRC_ALPHA blends (alpha over
-     5434, or SRC_ALPHA/ONE additive 5774). A pass starts redirecting on a
-     5774 draw, or on a 5434 draw once the pass has already used ONE/ONE
-     additive (C7B4): the late UI/holo passes put scene haze/smoke/particle
-     draws under 5434 and C7B4 before the final 5434+5774 holo pair, and
-     those scene draws must stay in the HDR target. Passes that have started
-     keep ONE/ONE additive layers on the overlay as well.
-   - The RGB-only depth-off fullscreen menu overlay quad (7534-style) is
-     always redirected. */
-bool D3D10HoloPassStateEligible(const D3D10DeviceEntry* entry) {
+/* The engine uses the same depth-test-on / depth-write-off / LESS_EQUAL /
+   no-stencil state and UI alpha blend descriptors for the 3D/hologram UI and
+   for world translucent layers and decals (smoke, haze, particles, water/oil
+   films, ground grime). The state therefore only says "this could be holo
+   UI"; the draw hook decides per draw whether it really is one of the holo
+   ring/wheel draws:
+   - depth-tested holo ring/wheel geometry: 924-index DrawIndexed draws with
+     SRC_ALPHA/INV_SRC_ALPHA (5434) or SRC_ALPHA/ONE (5774);
+   - the RGB-only depth-off fullscreen menu/shop backdrop tint quad
+     (7534-style) is still matched by its state.
+   Everything else stays in the engine HDR target so the engine tonemap/bloom
+   and cutscene fades apply to it. */
+bool D3D10DepthHoloStateEligible(const D3D10DeviceEntry* entry) {
     if (!entry->passBlendSet || !entry->passDepthSet ||
         !entry->trackedBlendValid || !entry->trackedDepthValid) {
         return false;
     }
     const D3D10_BLEND_DESC& blend = entry->trackedBlendDesc;
     const D3D10_DEPTH_STENCIL_DESC& depth = entry->trackedDepthDesc;
-    if (D3D10DepthLooksLikeUiGeometry(depth)) {
-        const bool srcOver = D3D10BlendIsSrcAlphaOver(blend);
-        const bool srcOne = D3D10BlendIsSrcAlphaOne(blend);
-        const bool oneOne = D3D10BlendIsOneOne(blend);
-        if (entry->redirectMode == 2) {
-            if (srcOver || srcOne) {
-                return true;
-            }
-            return oneOne && entry->passSawSrcAlpha;
-        }
-        if (srcOne) {
-            return true;
-        }
-        if (srcOver) {
-            return entry->passSawC7b4;
-        }
+    if (!D3D10DepthLooksLikeUiGeometry(depth)) {
         return false;
     }
-    if (!depth.DepthEnable && !depth.StencilEnable &&
-        D3D10BlendLooksLikeUiFullscreenOverlay(blend)) {
+    return D3D10BlendIsSrcAlphaOver(blend) ||
+           D3D10BlendIsSrcAlphaOne(blend) ||
+           D3D10BlendIsOneOne(blend);
+}
+
+bool D3D10FullscreenOverlayStateEligible(const D3D10DeviceEntry* entry) {
+    if (!entry->passBlendSet || !entry->passDepthSet ||
+        !entry->trackedBlendValid || !entry->trackedDepthValid) {
+        return false;
+    }
+    const D3D10_BLEND_DESC& blend = entry->trackedBlendDesc;
+    const D3D10_DEPTH_STENCIL_DESC& depth = entry->trackedDepthDesc;
+    return !depth.DepthEnable && !depth.StencilEnable &&
+           D3D10BlendLooksLikeUiFullscreenOverlay(blend);
+}
+
+const UINT kD3D10HoloRingIndexCount = 924;
+
+bool D3D10HoloDrawWanted(const D3D10DeviceEntry* entry, bool indexed,
+                         UINT indexOrVertexCount) {
+    if (!entry->engineTargetValid || !entry->engineTargetIsHdrFull) {
+        return false;
+    }
+    if (D3D10FullscreenOverlayStateEligible(entry)) {
         return true;
     }
-    return false;
+    if (!entry->engineDsv || !indexed ||
+        indexOrVertexCount != kD3D10HoloRingIndexCount) {
+        return false;
+    }
+    if (!entry->passBlendSet || !entry->passDepthSet ||
+        !entry->trackedBlendValid || !entry->trackedDepthValid) {
+        return false;
+    }
+    if (!D3D10DepthLooksLikeUiGeometry(entry->trackedDepthDesc)) {
+        return false;
+    }
+    const D3D10_BLEND_DESC& blend = entry->trackedBlendDesc;
+    return D3D10BlendIsSrcAlphaOver(blend) || D3D10BlendIsSrcAlphaOne(blend);
 }
 
 void ReleaseD3D10EngineTarget(D3D10DeviceEntry* entry) {
@@ -1376,69 +1390,47 @@ void EndD3D10HoloRedirect(D3D10DeviceEntry* entry) {
         EndD3D10HudBlendRedirect(entry);
     }
     entry->redirectMode = 0;
-    entry->pendingC7b4Redirect = false;
-    entry->passRedirectFromC7b4 = false;
     entry->omSetRenderTargets(entry->device, 1, &entry->engineRtv,
                               entry->engineDsv);
 }
 
-bool D3D10StateIsAlphaAfterAdditive(const D3D10DeviceEntry* entry) {
-    return entry->passBlendSet && entry->passDepthSet &&
-           entry->trackedBlendValid && entry->trackedDepthValid &&
-           D3D10DepthLooksLikeUiGeometry(entry->trackedDepthDesc) &&
-           D3D10BlendIsSrcAlphaOver(entry->trackedBlendDesc) &&
-           entry->passSawC7b4;
-}
-
-bool D3D10StartHoloRedirectFromPending(D3D10DeviceEntry* entry) {
-    entry->pendingC7b4Redirect = false;
-    if (!entry->engineTargetValid || !entry->engineTargetIsHdrFull ||
-        !entry->engineDsv) {
-        return false;
-    }
-    if (!EnsureD3D10Overlay(entry, entry->overlay, entry->engineTargetWidth,
-                            entry->engineTargetHeight,
-                            entry->engineTargetSampleDesc)) {
-        return false;
-    }
-    PrepareD3D10OverlayForFrame(entry, entry->overlay);
-    BeginD3D10HoloRedirect(entry);
-    entry->passRedirectFromC7b4 = true;
-    return true;
-}
-
+/* State changes only end an active holo redirect once the new state can no
+   longer be a holo draw; starting a depth-tested holo redirect is decided at
+   draw time in D3D10PrepareHoloDrawRedirect (the state is shared with world
+   translucent layers and decals). */
 void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry) {
-    if (g_inD3D10InternalCall || entry->redirectMode == 1) {
+    if (g_inD3D10InternalCall || entry->redirectMode != 2) {
         return;
     }
-    const bool stateEligible = D3D10HoloPassStateEligible(entry);
     const bool eligible = entry->engineTargetValid &&
-        entry->engineTargetIsHdrFull && entry->engineDsv != NULL &&
-        stateEligible;
-    if (entry->redirectMode == 2) {
-        if (!eligible) {
-            EndD3D10HoloRedirect(entry);
+        entry->engineTargetIsHdrFull &&
+        (D3D10FullscreenOverlayStateEligible(entry) ||
+         (entry->engineDsv != NULL && D3D10DepthHoloStateEligible(entry)));
+    if (!eligible) {
+        EndD3D10HoloRedirect(entry);
+    }
+}
+
+/* Called at draw time (never for internal GTAO/post work): redirects only the
+   actual holo UI draws into the LDR overlay and returns every other draw to
+   the engine HDR target. */
+void D3D10PrepareHoloDrawRedirect(D3D10DeviceEntry* entry, bool indexed,
+                                  UINT indexOrVertexCount) {
+    const bool wanted = D3D10HoloDrawWanted(entry, indexed, indexOrVertexCount);
+    if (wanted) {
+        if (entry->redirectMode != 0) {
+            return;
+        }
+        if (EnsureD3D10Overlay(entry, entry->overlay, entry->engineTargetWidth,
+                               entry->engineTargetHeight,
+                               entry->engineTargetSampleDesc)) {
+            PrepareD3D10OverlayForFrame(entry, entry->overlay);
+            BeginD3D10HoloRedirect(entry);
         }
         return;
     }
-    if (!eligible) {
-        entry->pendingC7b4Redirect = false;
-        return;
-    }
-    /* In mixed gameplay passes a 96-index scene smoke draw can sit between
-       the ONE/ONE additive segment and the holo UI pair under the same
-       alpha-over state. Defer the redirect start to the draw hook so that
-       draw can be recognised and kept in the HDR target. */
-    if (D3D10StateIsAlphaAfterAdditive(entry)) {
-        entry->pendingC7b4Redirect = true;
-        return;
-    }
-    entry->pendingC7b4Redirect = false;
-    if (EnsureD3D10Overlay(entry, entry->overlay, entry->engineTargetWidth,
-                           entry->engineTargetHeight,
-                           entry->engineTargetSampleDesc)) {
-        PrepareD3D10OverlayForFrame(entry, entry->overlay);
-        BeginD3D10HoloRedirect(entry);
+    if (entry->redirectMode == 2) {
+        EndD3D10HoloRedirect(entry);
     }
 }
 
@@ -1552,13 +1544,6 @@ bool DrawMenuReflectionWithFrameOffset(D3D10DeviceEntry* entry, UINT indexCount,
     return true;
 }
 
-/* The engine's smoke/particle smoke mesh in the mixed gameplay UI pass is a
-   96-index DrawIndexed under the same 5434 alpha-over depth-UI state as the
-   holo UI draws. Redirecting it into the LDR overlay darkens the smoke and
-   cuts hard silhouettes into it, so it must render into the engine's HDR
-   scene target like the rest of the scene effects. */
-const UINT kD3D10SceneSmokeIndexCount = 96;
-
 void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
                                               UINT indexCount,
                                               UINT startIndex,
@@ -1572,18 +1557,8 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
     }
     D3D10BindEEParamsIfNeeded(device, entry);
     D3D10GTAOOnDraw(entry);
-    const bool sceneSmoke = indexCount == kD3D10SceneSmokeIndexCount;
-    if (entry->pendingC7b4Redirect && !sceneSmoke) {
-        D3D10StartHoloRedirectFromPending(entry);
-    }
-    if (sceneSmoke && entry->redirectMode == 2 &&
-        entry->passRedirectFromC7b4 && entry->engineRtv) {
-        ID3D10DepthStencilView* dsv = D3D10CompatibleOverlayDsv(entry);
-        entry->omSetRenderTargets(device, 1, &entry->engineRtv,
-                                  entry->engineDsv);
-        entry->drawIndexed(device, indexCount, startIndex, baseVertex);
-        entry->omSetRenderTargets(device, 1, &entry->overlay.rtv, dsv);
-        return;
+    if (!g_inD3D10InternalCall) {
+        D3D10PrepareHoloDrawRedirect(entry, true, indexCount);
     }
     if (!DrawMenuReflectionWithFrameOffset(entry, indexCount, startIndex,
                                            baseVertex)) {
@@ -1605,8 +1580,8 @@ void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
     }
     D3D10BindEEParamsIfNeeded(device, entry);
     D3D10GTAOOnDraw(entry);
-    if (entry->pendingC7b4Redirect) {
-        D3D10StartHoloRedirectFromPending(entry);
+    if (!g_inD3D10InternalCall) {
+        D3D10PrepareHoloDrawRedirect(entry, false, vertexCount);
     }
     entry->draw(device, vertexCount, startVertex);
     if (!g_inD3D10InternalCall && IsD3D10WorldShadowShader(entry->currentPixelShader)) {
@@ -1627,6 +1602,9 @@ void STDMETHODCALLTYPE D3D10DrawIndexedInstancedDetour(
     }
     D3D10BindEEParamsIfNeeded(device, entry);
     D3D10GTAOOnDraw(entry);
+    if (!g_inD3D10InternalCall) {
+        D3D10PrepareHoloDrawRedirect(entry, false, 0);
+    }
     entry->drawIndexedInstanced(device, indexCountPerInstance, instanceCount,
                                 startIndex, baseVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -1648,6 +1626,9 @@ void STDMETHODCALLTYPE D3D10DrawInstancedDetour(
     }
     D3D10BindEEParamsIfNeeded(device, entry);
     D3D10GTAOOnDraw(entry);
+    if (!g_inD3D10InternalCall) {
+        D3D10PrepareHoloDrawRedirect(entry, false, 0);
+    }
     entry->drawInstanced(device, vertexCountPerInstance, instanceCount,
                          startVertex, startInstance);
     if (!g_inD3D10InternalCall &&
@@ -1674,10 +1655,6 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
     }
     entry->passBlendSet = false;
     entry->passDepthSet = false;
-    entry->passSawC7b4 = false;
-    entry->passSawSrcAlpha = false;
-    entry->pendingC7b4Redirect = false;
-    entry->passRedirectFromC7b4 = false;
     if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
         UINT width = 0;
         UINT height = 0;
@@ -1745,13 +1722,6 @@ void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
         }
         entry->trackedBlendValid = true;
         entry->passBlendSet = true;
-        if (D3D10BlendIsOneOne(entry->trackedBlendDesc)) {
-            entry->passSawC7b4 = true;
-        }
-        if (D3D10BlendIsSrcAlphaOver(entry->trackedBlendDesc) ||
-            D3D10BlendIsSrcAlphaOne(entry->trackedBlendDesc)) {
-            entry->passSawSrcAlpha = true;
-        }
     }
     if (entry->inHudBlendRedirect && !g_inD3D10InternalCall) {
         if (entry->hudSavedBlend) {
@@ -2332,12 +2302,8 @@ void ReleaseD3D10SwapChainReferences() {
             EndD3D10HudBlendRedirect(entry);
         }
         entry->redirectMode = 0;
-        entry->pendingC7b4Redirect = false;
-        entry->passRedirectFromC7b4 = false;
         entry->passBlendSet = false;
         entry->passDepthSet = false;
-        entry->passSawC7b4 = false;
-        entry->passSawSrcAlpha = false;
         ReleaseD3D10EngineTarget(entry);
         if (entry->mainSceneDsv) {
             entry->mainSceneDsv->Release();
