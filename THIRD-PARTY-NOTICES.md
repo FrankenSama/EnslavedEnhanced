@@ -1,85 +1,96 @@
 # Third-party notices
 
 Components bundled with or linked into Enslaved Enhanced, and the terms they
-come under. Nothing here is modified; the licence text of each component is
-kept beside its source.
+come under. Except where noted below, nothing here is modified; the licence
+text of each component is kept beside its source.
+
+## Release packaging and notices (0.5.1+)
+
+Release packages ship a single plain-text `README.txt` (no separate
+`LICENSE.txt` or `THIRD-PARTY-NOTICES.txt` files). That `README.txt`
+reproduces the project MIT licence and every third-party notice required for
+the binaries in the package. The full licence texts also stay in the source
+repository: `LICENSE`, `src/third_party/imgui/LICENSE.txt`,
+`src/third_party/smaa/LICENSE.txt` and `src/third_party/cmaa2/LICENSE.txt`.
 
 ## Dear ImGui 1.93.1
 
 - **Used by:** `hudgui.asi`, the in-game settings panel.
 - **Location:** `src/third_party/imgui/` (core, `backends/imgui_impl_dx9`,
   `backends/imgui_impl_win32`).
-- **Licence:** MIT. Full text in `src/third_party/imgui/LICENSE.txt`.
+- **Licence:** MIT. Copyright (c) 2014-2026 Omar Cornut. Full text in
+  `src/third_party/imgui/LICENSE.txt`; the notice is also reproduced in the
+  release `README.txt`.
 - **Modifications:** none. The bundled files are byte-for-byte from the
-  v1.93.1 release archive.
+  v1.93.1 release archive. The embedded `imstb_rectpack.h`, `imstb_textedit.h`
+  and `imstb_truetype.h` headers are Dear ImGui's copies of Sean Barrett's
+  public-domain stb libraries and keep their upstream notices.
 - **Why this version:** `master` was a work-in-progress build at the time of
   adoption (`1.93.2 WIP`); a tagged release is the right thing to vendor.
 
 MIT requires the copyright notice and permission notice to be included in all
 copies or substantial portions of the software. `src/third_party/imgui/LICENSE.txt`
-is that notice, and it ships with this repository and with any build that links
+is that notice; it ships with this repository and with any build that links
 the panel.
-
-**Release 0.5.0 (main)** bundles Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
-`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` (including `10bit\`) and
-the precompiled SM4 overlay shaders embedded in `display.asi` for the D3D10 HUD fix (original work
-compiled offline from the patch's own HLSL sources; no third-party code). The player release
-carries this notice as `THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game
-files are bundled.
-
-**Unreleased DXVK edition (`dxvk-edition` branch)** additionally bundles the unmodified official
-**DXVK 3.2 x32** DLLs (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`; see the DXVK section below) and
-this patch's own precompiled SM4 shader blobs under `EnslavedEnhanced\shaderinject10` (uber post,
-bloom gather, shadow projection, shadow-mask denoise, motion blur, Specular AA material map) plus the embedded SM4 shaders in `hudgui.asi`
-(`hudgui_d3d10_shaders.inc`) and `display.asi` (original work compiled offline with fxc, except the
-optional post-AA pass described in the SMAA section below). The custom D3D10 ImGui renderer in `hudgui.cpp` is original work and
-does not modify Dear ImGui. ReShade is not bundled.
 
 ## SMAA 1x (bundled in the optional D3D10 post-AA pass)
 
-- **Used by:** the optional `Post-AA (SMAA)` pass in `display.asi` (`d3d10_postaa.inc` / `d3d10_smaa_data.inc`).
-- **Location:** `src/third_party/smaa/LICENSE.txt` (licence); reference shader and precomputed
-  lookup textures from https://github.com/iryoku/smaa (SMAA.hlsl, AreaTex.h, SearchTex.h).
-- **Licence:** MIT. Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia,
-  Fernando Navarro, Diego Gutierrez. The MIT notice is reproduced in
-  `src/third_party/smaa/LICENSE.txt` and in the generated shader/data headers.
-- **Modifications:** the reference `SMAA.hlsl` is used with explicit sampler register bindings
-  (`LinearSampler` s0, `PointSampler` s1) and SMAA_PRESET_HIGH + luma edge detection; small
-  entry-point wrappers (`src/shaders/postaa/ee_postaa_smaa.hlsl`, with `SMAA.hlsl` alongside) adapt it to the pass's
-  full-screen VS, compiled offline with fxc to SM4 (`EdgePS`, `WeightPS`, `NeighborhoodPS`).
-  The reference `AreaTex` (160x560 RG8) and `SearchTex` (64x16 R8) lookup textures are embedded
-  unchanged as byte arrays. The pass is off by default.
+- **Used by:** the optional `Post-AA (SMAA)` pass in `display.asi`
+  (`d3d10_postaa.inc` / `d3d10_smaa_data.inc`), and the tracked source
+  `src/shaders/postaa/SMAA.hlsl` with its wrapper `ee_postaa_smaa.hlsl`.
+- **Location:** `src/third_party/smaa/LICENSE.txt` (licence); reference shader
+  and precomputed lookup textures from https://github.com/iryoku/smaa
+  (SMAA.hlsl, AreaTex.h, SearchTex.h).
+- **Licence:** MIT. Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria,
+  Belen Masia, Fernando Navarro, Diego Gutierrez. The MIT notice is
+  reproduced in `src/third_party/smaa/LICENSE.txt`, in the generated
+  shader/data headers and in the release `README.txt`.
+- **Modifications:** the reference `SMAA.hlsl` is used with explicit sampler
+  register bindings (`LinearSampler` s0, `PointSampler` s1) and
+  SMAA_PRESET_HIGH + luma edge detection; small entry-point wrappers
+  (`src/shaders/postaa/ee_postaa_smaa.hlsl`, with `SMAA.hlsl` alongside) adapt
+  it to the pass's full-screen VS, compiled offline with fxc to SM4 (`EdgePS`,
+  `WeightPS`, `NeighborhoodPS`). The reference `AreaTex` (160x560 RG8) and
+  `SearchTex` (64x16 R8) lookup textures are embedded unchanged as byte
+  arrays. The pass is off by default.
 
 ## Intel CMAA2 (research source only - not bundled)
 
-- **Status:** the in-engine CMAA was removed. CMAA2 now runs through ReShade
-  (Tier 3), which brings its own copy and licence; nothing from this section is
-  compiled into Enslaved Enhanced or shipped in a release.
-- **Location:** the archived port remains at
+- **Status:** the in-engine CMAA was replaced by SMAA 1x on the D3D10 path and
+  by ReShade CMAA2 (Tier 3) earlier; nothing from this section is compiled
+  into a shipped Enslaved Enhanced binary. ReShade brings its own copy and
+  licence when a player installs it.
+- **Location:** tracked legacy derivative source at
+  `src/shaders/postaa/ee_postaa_d3d10.hlsl` (kept for history, not compiled
+  into the shipped pass) and the archived port at
   `research/experiments/exp-030-shader-injection/shaders/EECMAA.usf`; licence
   text in `src/third_party/cmaa2/LICENSE.txt`.
 - **Licence:** Apache-2.0. Copyright (c) 2018, Intel Corporation; CMAA2 by
   Filip Strugar / GameTechDev (https://github.com/GameTechDev/CMAA2).
 - **Modifications:** the archived port took CMAA2's edge-detection and local
-  shape-blend code into standalone `ps_3_0` passes; the long-edge linelist pass
-  and compute paths were removed. This archive is a Derivative Work and the
-  changes are stated here and in the shader header.
+  shape-blend code into standalone `ps_3_0` stages; the long-edge linelist
+  pass and compute paths were removed. `src/shaders/postaa/ee_postaa_d3d10.hlsl`
+  is a further D3D10 port of that derivative (EdgePS -> local shape blend).
+  These archive/legacy files are Derivative Works and the changes are stated
+  here and in the shader headers.
 
 Apache-2.0 requires a copy of the licence and prominent notices on modified
-files; `src/third_party/cmaa2/LICENSE.txt` remains for the archived research
-source. It is not referenced by any shipped binary.
+files; `src/third_party/cmaa2/LICENSE.txt` remains for the archived and legacy
+research sources. Neither is referenced by a shipped binary.
 
 ## DXVK 3.2 (DXVK edition only)
 
-- **Used by:** `dxgi.dll`, `d3d10core.dll` and `d3d11.dll` in the DXVK edition, the Vulkan
-  translation layer for the game's native **D3D10** renderer (the edition ran on D3D9 through
-  DXVK during early research; it now targets D3D10 -> DXVK 3.2 -> Vulkan).
+- **Used by:** `dxgi.dll`, `d3d10core.dll` and `d3d11.dll` in the DXVK edition,
+  the Vulkan translation layer for the game's native **D3D10** renderer (the
+  edition ran on D3D9 through DXVK during early research; it now targets
+  D3D10 -> DXVK 3.2 -> Vulkan).
 - **Location:** package root, next to `dinput8.dll` (x32 DLLs).
 - **Licence:** zlib/libpng. Full text below.
 - **Modifications:** none. The DLLs are the official 3.2 x32 release.
-- **Why this version:** 3.2 is the pinned release validated with the game; the D3D10 path was
-  validated with `dxgi.dll` `A5AB119D...`, `d3d10core.dll` `1EAF57A8...`, `d3d11.dll`
-  `7D2AA2EB...` (DXVK 3.2 x32).
+  `dxvk.conf` beside them is this patch's own settings file, not a DXVK file.
+- **Why this version:** 3.2 is the pinned release validated with the game; the
+  D3D10 path was validated with `dxgi.dll` `A5AB119D...`, `d3d10core.dll`
+  `1EAF57A8...`, `d3d11.dll` `7D2AA2EB...` (DXVK 3.2 x32).
 
 ```
                   Copyright (c) 2017 Philip Rebohle
@@ -108,14 +119,44 @@ freely, subject to the following restrictions:
 - This notice may not be removed or altered from any source distribution.
 ```
 
-The DXVK edition carries this notice as `THIRD-PARTY-NOTICES.txt` and as
-`DXVK-LICENSE.txt` beside the DLLs. The standard edition does not include DXVK.
+The DXVK edition reproduces this notice in the release `README.txt` (the
+package ships only `README.txt`, the unmodified DLLs and `dxvk.conf`). The
+standard edition does not include DXVK.
+
+## Game-derived shader sources and replacement blobs (not original work)
+
+The visual shader stack is built by modifying the game's own Unreal Engine 3
+shaders. These files are **not** original work by this project and are **not**
+covered by the project's MIT licence:
+
+- `shaderinject10\ps\*.bin` (2,273 precompiled SM4 blobs: 63 post / bloom /
+  shadow / motion-blur replacements and 2,210 material-map replacements) and
+  `shaderinject10\families\*.bin` (4 uber-post fallbacks) are modified versions
+  of the game's cooked shaders, keyed by the original bytecode hash. They are
+  the only game-derived binaries in the DXVK edition package and are required
+  for the patch's visual features to run.
+- `src/shaders/sm4\*.usf` are tracked copies of the game's Unreal Engine 3
+  shader sources and this project's modified variants, used only to rebuild
+  those blobs offline. They are not compiled or shipped at runtime. Most keep
+  the original Epic Games copyright header; some retain Ninja Theory
+  copyright notices and an embedded `dqconv.c` notice (University of Dublin,
+  Trinity College) from the game sources.
+- The small precompiled SM4 blobs embedded in `display.asi` (HUD overlay
+  VS/PS, shadow-mask denoise, GTAO and the SMAA wrapper) and `hudgui.asi`
+  (Dear ImGui D3D10 backend) are this project's own HLSL compiled offline,
+  except the SMAA-derived parts carrying the SMAA notice above.
+
+The game's own licence/EULA continues to govern these shader files. No other
+game files are bundled in any package.
 
 ## Not bundled
 
 - **ReShade** - not bundled; optional external Vulkan implicit layer
-  (`C:\ProgramData\ReShade\ReShade32.json`), brings its own licence.
-- **DXVK** - not included in the standard (main) release; the future DXVK edition package bundles
-  the unmodified official 3.2 x32 `dxgi.dll` / `d3d10core.dll` / `d3d11.dll` DLLs with the notice
-  above.
+  (`C:\ProgramData\ReShade\ReShade32.json` if installed), brings its own
+  licence. It is not required; the D3D10 hooks work without it. If a global
+  ReShade layer is installed for other games, Enslaved can skip it per app
+  with the environment variable `DISABLE_VK_LAYER_reshade_1=1`.
+- **DXVK** - not included in the standard (main) release; the DXVK edition
+  package bundles the unmodified official 3.2 x32 `dxgi.dll` / `d3d10core.dll`
+  / `d3d11.dll` DLLs with the notice above.
 - **dgVoodoo2** - not used. Its redistribution terms are restrictive.

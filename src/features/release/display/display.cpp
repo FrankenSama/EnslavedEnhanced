@@ -1565,6 +1565,11 @@ typedef void (__fastcall *ResizeViewportFn)(void* self, void* unused,
 FrameSetSizeFn   g_realFrameSetSize = NULL;
 ResizeViewportFn g_realResizeViewport = NULL;
 
+/* Defined in d3d10_hud_fix.inc (included below): true when the engine will
+   run its D3D10 renderer. The D3D9 fullscreen-mode validation below must not
+   run on that path: the engine's D3D9 probe object can already be gone. */
+bool WantsD3D10Renderer();
+
 bool SameSize(int width, int height) {
     return (unsigned)width == g_activeWidth && (unsigned)height == g_activeHeight;
 }
@@ -1590,7 +1595,7 @@ void __fastcall FrameSetSizeDetour(void* self, void* unused, int destroy,
     if (windowedOwned) {
         fullscreen = 0;
     }
-    if (g_settings.enabled && fullscreen != 0) {
+    if (g_settings.enabled && fullscreen != 0 && !WantsD3D10Renderer()) {
         ValidateConfiguredFullscreenMode(g_d3d9, true);
     }
     if (g_settings.enabled && g_settings.keepEngineSize && destroy == 0 &&
@@ -1623,7 +1628,7 @@ void __fastcall ResizeViewportDetour(void* self, void* unused, void* viewport,
     if (windowedOwned) {
         fullscreen = 0;
     }
-    if (g_settings.enabled && fullscreen != 0) {
+    if (g_settings.enabled && fullscreen != 0 && !WantsD3D10Renderer()) {
         ValidateConfiguredFullscreenMode(g_d3d9, true);
     }
     if (g_settings.enabled && g_settings.keepEngineSize && rewriteSize &&

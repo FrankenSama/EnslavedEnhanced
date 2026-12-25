@@ -384,6 +384,34 @@ bool WriteUserMonkeyEngineIni(const std::string& config,
     return true;
 }
 
+/* The game's shipped default config, used to seed the user config on a
+   first-ever launch (no Documents\My Games\UnrealEngine3\MonkeyGame yet).
+   The engine ignores a partial user ini and rebuilds it from this file, so
+   the seed must be the complete game default with AllowD3D10 rewritten. */
+std::string GameMonkeyEngineIniPath() {
+    const std::string exe = ModulePath(NULL);
+    const size_t pos = exe.rfind("\\Binaries\\");
+    if (pos == std::string::npos) {
+        return std::string();
+    }
+    return exe.substr(0, pos) + "\\MonkeyGame\\Config\\MonkeyEngine.ini";
+}
+
+void EnsureDirectoryTree(const std::string& path) {
+    std::string current;
+    for (size_t i = 0; i < path.size(); ++i) {
+        current += path[i];
+        if (path[i] == '\\' || path[i] == '/') {
+            if (current.size() > 3) {
+                CreateDirectoryA(current.c_str(), NULL);
+            }
+        }
+    }
+    if (!path.empty()) {
+        CreateDirectoryA(path.c_str(), NULL);
+    }
+}
+
 void ApplyD3D10Renderer() {
     std::string config;
     if (!FindUserMonkeyEngineIni(&config)) {
@@ -391,9 +419,18 @@ void ApplyD3D10Renderer() {
         return;
     }
     std::string text;
+    bool seededFromGameDefault = false;
     if (!ReadWholeFile(config, text)) {
-        EE_LOG_WARN("d3d10: could not read %s", config.c_str());
-        return;
+        const std::string gameDefault = GameMonkeyEngineIniPath();
+        if (gameDefault.empty() || !ReadWholeFile(gameDefault, text)) {
+            EE_LOG_WARN("d3d10: could not read %s", config.c_str());
+            return;
+        }
+        seededFromGameDefault = true;
+        const std::string configDir = ParentDirectory(config);
+        if (!configDir.empty()) {
+            EnsureDirectoryTree(configDir);
+        }
     }
 
     static const char kSection[] = "[SystemSettings]";
@@ -494,6 +531,19 @@ void ApplyD3D10Renderer() {
     }
 
     if (!WriteUserMonkeyEngineIni(config, text, "d3d10")) {
+        return;
+    }
+    if (seededFromGameDefault) {
+        /* Freeze the seeded file like the tuned user configs: a writable
+           first-run config can be rebuilt by the engine from its shipped
+           defaults, which would throw AllowD3D10=True away (display.asi
+           does the same when it seeds the smoothing override). */
+        const DWORD attrs = GetFileAttributesA(config.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            SetFileAttributesA(config.c_str(), attrs | FILE_ATTRIBUTE_READONLY);
+        }
+        EE_LOG_INFO("d3d10: seeded user MonkeyEngine.ini from the game "
+                    "default with AllowD3D10=True (read-only)");
         return;
     }
     EE_LOG_INFO("d3d10: AllowD3D10=True applied before the engine started "

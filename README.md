@@ -7,7 +7,8 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 - **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
 - **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider, 10-bit SDR output, higher quality water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, 15-tap high-quality motion blur, 32-tap rotated PCF shadows with PCSS soft shadows and shadow-mask denoise, SMAA 1x post-AA, GTAO ambient occlusion, Classic/Enhanced material lighting (skin wrap, foliage backlight, reshaded lighting) and specular AA, SSAA, native D3D10 MSAA, Texture LOD bias, 10-bit SDR output, higher quality water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
+- **Native D3D10 through DXVK 3.2 x32 (Vulkan)**: the DXVK edition bundles the unmodified DXVK 3.2 x32 DLLs and starts the game's native D3D10 renderer by default; a Vulkan-capable GPU and driver are required
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
@@ -37,7 +38,9 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 ## Install
 
 1. Extract the release zip into `Enslaved\Binaries\Win32` - the folder containing `Enslaved.exe`.
-2. Launch the game from Steam.
+   The DXVK edition zip root holds `dinput8.dll`, `dxgi.dll`, `d3d10core.dll`, `d3d11.dll`,
+   `dxvk.conf`, `README.txt`, `uninstall.bat` and `EnslavedEnhanced\`.
+2. Launch the game from Steam. No launch options are needed.
 
 To uninstall, run `uninstall.bat` from that folder, or delete
 `dinput8.dll` and the `EnslavedEnhanced` folder.
@@ -65,7 +68,9 @@ EnslavedEnhanced\
 │  ├─ hudgui.ini
 │  ├─ visuals.ini
 │  └─ introskip.ini
-└─ shaderinject\*.bin   (296 precompiled shader replacements)
+└─ shaderinject10\
+   ├─ ps\*.bin         (2,273 precompiled SM4 shader replacements)
+   └─ families\*.bin   (4 uber-post fallbacks)
 ```
 
 An existing `.ini` is never overwritten by an update; delete one and the next launch recreates it
@@ -77,6 +82,17 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
 
 ## Notes and known limitations
 
+- The DXVK edition needs a Vulkan-capable GPU and driver. The bundled DXVK 3.2 x32 files
+  (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) and `dxvk.conf` sit beside `Enslaved.exe`; delete
+  those four plus `dinput8.dll` and `EnslavedEnhanced\` to return to stock.
+- ReShade is not bundled or required. If a global ReShade Vulkan layer is installed for other
+  games, set Enslaved's Steam launch options to `cmd /c "set DISABLE_VK_LAYER_reshade_1=1 && %command%"`
+  to keep that layer out of this game.
+- Every optional visual feature has a live off switch (F10 > Visuals; `visuals.ini`). At 4K the
+  largest GPU costs measured in Chapter 3 were shadow-mask denoise (~7 FPS), GTAO (~6-7 FPS),
+  Post-AA SMAA (~4-6 FPS), PCSS (~1-2 FPS) and Bloom (~1-1.5 FPS); material lighting presets,
+  Specular AA, MipBias and ModelLodBias measured ~0-1 FPS. On faster GPUs the per-effect cost in
+  milliseconds is what matters, so turn off what you do not need.
 - The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
   `display.ini` instead.
 - The native Direct3D 10 renderer (`AllowD3D10=True` in your user `MonkeyEngine.ini`, or
@@ -103,8 +119,22 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
 ## Credits and licence
 
 - **FrankenSama** - project and tuning.
-- **Dear ImGui 1.93.1** - MIT; bundled with its licence; see `THIRD-PARTY-NOTICES.md`.
-- Everything else is original work, MIT licensed; see `LICENSE`.
+- **Dear ImGui 1.93.1** - MIT licence, Copyright (c) 2014-2026 Omar Cornut; bundled in `hudgui.asi`
+  with its licence (`src/third_party/imgui/LICENSE.txt`).
+- **DXVK 3.2** - zlib/libpng licence, Copyright (c) 2017 Philip Rebohle, 2019 Joshua Ashton,
+  2019 Robin Kertels, 2023 Jeffrey Ellison; bundled unmodified as `dxgi.dll`, `d3d10core.dll`
+  and `d3d11.dll` in the DXVK edition.
+- **SMAA 1x** - MIT licence, Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia,
+  Fernando Navarro, Diego Gutierrez; the optional D3D10 `Post-AA (SMAA)` pass uses the SMAA
+  reference shader and its lookup textures (`src/third_party/smaa/LICENSE.txt`).
+- **Game-derived shader files** - the precompiled replacement blobs in
+  `EnslavedEnhanced\shaderinject10\` and the shader sources under `src/shaders/sm4\` are modified
+  versions of the game's own Unreal Engine 3 shaders (Epic Games / Ninja Theory) and are not
+  original work or covered by the MIT licence.
+- Everything else is original work by FrankenSama, MIT licensed; see `LICENSE`,
+  `THIRD-PARTY-NOTICES.md` and the licence texts under `src/third_party/`. Release packages
+  carry a single `README.txt` that reproduces the project licence and all required third-party
+  notices.
 - Not affiliated with or endorsed by Bandai Namco or Ninja Theory.
 
 ## Disclaimer
