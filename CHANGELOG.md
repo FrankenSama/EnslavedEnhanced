@@ -7,6 +7,12 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the DX9-edition feature set ported to D3D10. It is not a public release; the shipped main build is 0.5.1 (D3D9/D3D10 native).
 
+### D3D10 GTAO final QA: ghosting check + off/on frame rate, AO finished (2026-12-25, F-302)
+
+- **Ghosting check (no shader change):** real 4K Chapter 3 forest gameplay with the game window re-focused after load (W key-repeat locomotion, mouse camera turn, forward runs toward the enemy path and boulder/collapsed building) at owner strength 0.75 and amplified 1.5, plus `GTAODebug=1` occlusion-map runs. No dark trails behind Monkey on open grass, no AO smears on vacated ground, and the occlusion map shows silhouette/contact AO tracking the character without a residual blob; 0 warnings/errors (890 log lines). Re-checked the F-301 cutscene timeline/stills: no cut-recovery grain and no visible moving-character ghosting, so the deferred slope-aware tolerance, wider low-count blur and reprojected dither-freeze lookup were not needed; depth sampling and camera-cut thresholds unchanged.
+- **Frame rate off/on (static forest view, 4K, RTSS overlay, 6 samples per phase after 4 s settle, off/on/off/on):** off 69-70 / 64-65 FPS (frametime medians 17.15 / 18.85 ms); on 62-63 / 57-58 FPS (frametime medians 18.9 / 19.95 ms, one 28.4 ms outlier). Paired cost is about -7 to -8 FPS and +1-2 ms per frame, consistent with F-300's 65 -> 58 FPS / 16.3-16.4 -> 18.9-19.1 ms. GTAO stays off by default and live.
+- **State:** final rebuilt `display.asi` 559,616 B `BA42DB0C308B5181` (same F-301 shader blobs; matches `build\`, staged live). Owner files restored byte/mtime-identical (`visuals.ini` 648 B `C67FF654F1EC8F55` with GTAO=1/0.750, `display.ini` 1905 B `6FCD86C2B2072847`, `MonkeyEngine.ini` 41,553 B `274DD159E9FCF032` ReadOnly, `MAINSAVE` 74,129 B `8E6DE40F4DCCC835`). Evidence: `research/artifacts/gtao-final-qa-20261225/`. AO is finished for this line.
+
 ### D3D10 GTAO shader sources tracked (2026-12-25)
 
 - **Sources now in the repo:** moved `ee_gtao_common.hlsl`, `ee_gtao_mask.hlsl`, `ee_gtao_blur.hlsl`, `ee_gtao_apply.hlsl` and `ee_gtao_temporal.hlsl` from the gitignored `tools/shadercompile/` into tracked `src/shaders/gtao/`; no shader behavior change.
