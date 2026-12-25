@@ -1,8 +1,8 @@
-/* Enslaved Enhanced D3D10 GTAO shader bytecode (F-299).
+/* Enslaved Enhanced D3D10 GTAO shader bytecode (F-299, refined F-300/F-301).
    Compiled offline with fxc (ps_4_0 /Gec /Gfa) from
-   tools/shadercompile/ee_gtao_mask.hlsl, ee_gtao_blur.hlsl,
-   ee_gtao_apply.hlsl and ee_gtao_temporal.hlsl; original work, no
-   third-party code. */
+   src/shaders/gtao/ee_gtao_mask.hlsl, ee_gtao_blur.hlsl,
+   ee_gtao_apply.hlsl and ee_gtao_temporal.hlsl; rebuild with
+   src/shaders/gtao/rebuild.ps1. Original work, no third-party code. */
 static const unsigned char kD3D10GTAOMaskPS[11432] = {
     0x44, 0x58, 0x42, 0x43, 0x16, 0xD1, 0xD2, 0xFD, 0x35, 0x72, 0x37, 0x56, 0x43, 0xB4, 0x67, 0x84,
     0xD3, 0xD4, 0x10, 0x9E, 0x01, 0x00, 0x00, 0x00, 0xA8, 0x2C, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
