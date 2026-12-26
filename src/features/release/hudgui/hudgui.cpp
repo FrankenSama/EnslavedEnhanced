@@ -1710,9 +1710,6 @@ void DrawVisualsPage() {
         Hint(Tr("Smooths remaining jagged edges in screen space after "
                 "tonemapping. Off = stock; on costs a little GPU time, "
                 "especially at 4K with supersampling. Live."));
-        Hint(Tr("Known limitation: GTAO is disabled while MSAA is 2x/4x/8x "
-                "(raw 1x depth only). Keep MSAA Off to use GTAO; use SMAA and "
-                "SSAA instead."));
     } else {
         /* D3D9 fallback only: offscreen world MSAA via visuals.ini. */
         SectionHeader(Tr("MSAA (experimental)"));
@@ -1758,9 +1755,6 @@ void DrawVisualsPage() {
                 "where objects meet, so the scene looks grounded and less "
                 "flat; off keeps the original look without the extra "
                 "darkening."));
-        Hint(Tr("Known limitation: GTAO is disabled while MSAA is 2x/4x/8x "
-                "(raw 1x depth only). Keep MSAA Off to use GTAO; use SMAA and "
-                "SSAA instead."));
         /* F-309: AO strength/radius/bias stay in visuals.ini (defaults
            restored by Reset category) but are no longer panel sliders. */
     }

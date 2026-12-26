@@ -1,8 +1,8 @@
 # Screenshot gallery - DXVK edition 4K before/after showcase (2026-12-26)
 
 Clean 4K captures taken on the local `dxvk-edition` line (F-314 binaries for most pairs, the fixed F-317
-`display.asi` for the F-318 motion-blur comparison, and the F-319 `display.asi` for GTAO
-(F-317 depth fix + XeGTAO cherry-picks)) running
+`display.asi` for the F-318 motion-blur comparison, the F-319 `display.asi` for GTAO
+(F-317 depth fix + XeGTAO cherry-picks), and the F-322 `display.asi` for GTAO with MSAA 4x) running
 the game's native **Direct3D 10** renderer through **DXVK 3.2 x32** to Vulkan at 3840x2160 borderless.
 All capture frames come from the D3D10 backbuffer read just before present, so there is no RTSS OSD
 or NVIDIA overlay baked into the images. ReShade was disabled for the runs; subtitles were disabled;
@@ -16,7 +16,7 @@ as the existing `assets/hud-compare.gif` / `assets/ultrawide-compare.gif` GIFs.
 
 Every side-by-side comparison is also available as two **individual 1920x1080 frames** (each with
 its corner label) in [`individual/`](individual/), for posting or uploading one state at a time.
-Close-up zoom comparisons for SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight,
+Close-up zoom comparisons for SMAA, MSAA, GTAO (1x and MSAA 4x), PCSS, material lighting, Skin wrap, Foliage backlight,
 Specular AA and Motion blur (vanilla vs enhanced) (cropped on the area where the effect shows, not the whole frame) are in [`zoom/`](zoom/).
 
 ## Comparison images (`assets/screenshots/`)
@@ -37,6 +37,7 @@ Specular AA and Motion blur (vanilla vs enhanced) (cropped on the area where the
 | [`15-before-after-motion-blur.jpg`](15-before-after-motion-blur.jpg) | MOTION BLUR OFF | MOTION BLUR ON | Off vs the 15-tap replacement motion blur while the camera sweeps (Chapter 3 forest; ON run logs `55D5A193` active). Separate `MotionBlur=False`/`True` launches with deterministic mouse sweeps. |
 | [`16-before-after-water-reflections.jpg`](16-before-after-water-reflections.jpg) | WATER REFLECTIONS STOCK | WATER REFLECTIONS ENHANCED | Stock 256 / cached capture vs 1024 every-frame capture (Chapter 5 overlook). Subtle in a still; clearest in motion. Applies on next launch. |
 | [`19-before-after-motion-blur-vanilla.jpg`](19-before-after-motion-blur-vanilla.jpg) | MOTION BLUR VANILLA | MOTION BLUR ENHANCED | Engine's stock 5-tap motion-blur shader (vanilla) vs the mod's 15-tap jittered, depth-guarded replacement, captured during a full-width camera spin in Chapter 3 forest (matched frames from separate launches). Left shows the stock 5-tap ghosting/stepping and smear across depth edges; right shows the smooth 15-tap blur with the character kept crisp. Vanilla run: `55D5A193` replacement blob temporarily removed so the engine's own SM4 shader runs (rest of the mod, HUD hide and capture hook stay active). |
+| [`20-before-after-gtao-msaa.jpg`](20-before-after-gtao-msaa.jpg) | GTAO OFF - MSAA 4X | GTAO ON - MSAA 4X | GTAO off vs on at the default 100% strength with native 4x MSAA active (Chapter 3 forest, frozen camera, HUD hidden, F-322 build). Shows that GTAO now works with MSAA 2x/4x/8x; the MSAA path resolves the multisampled depth to 1x for the AO passes and applies the AO shade before the engine's colour resolve, and the AO map matches the 1x pair 08. |
 | [`17-panel-material-lighting.jpg`](17-panel-material-lighting.jpg) | - | - | Clean F10 -> Visuals -> Material lighting (D3D10) panel crop (1700x1180): dropdowns and plain-language hints. |
 | [`18-panel-pcss-gtao.jpg`](18-panel-pcss-gtao.jpg) | - | - | Clean F10 -> Visuals -> Shadows (PCSS) and Ambient occlusion (GTAO) toggle-only rows (1700x1180). |
 
@@ -53,6 +54,7 @@ Specular AA and Motion blur (vanilla vs enhanced) (cropped on the area where the
 | [`smaa-off.jpg`](4k/smaa-off.jpg) / [`smaa-on.jpg`](4k/smaa-on.jpg) | SMAA 1x off vs on (Chapter 3) |
 | [`msaa-1x.jpg`](4k/msaa-1x.jpg) / [`msaa-4x.jpg`](4k/msaa-4x.jpg) | Native D3D10 MSAA Off (1x) vs 4x (SMAA off, GTAO off) |
 | [`gtao-off.jpg`](4k/gtao-off.jpg), [`gtao-on-default.jpg`](4k/gtao-on-default.jpg), [`gtao-on-200-boosted.jpg`](4k/gtao-on-200-boosted.jpg) | GTAO off, on at default 100%, and at 200% strength (boosted only to make the darkening easy to see); F-319 build (F-317 depth fix + XeGTAO cherry-picks) |
+| [`gtao-msaa-4x-off.jpg`](4k/gtao-msaa-4x-off.jpg) / [`gtao-msaa-4x-on.jpg`](4k/gtao-msaa-4x-on.jpg) | GTAO off vs on with native MSAA 4x active (Chapter 3 forest, frozen camera, HUD hidden, F-322 build) |
 | [`pcss-off.jpg`](4k/pcss-off.jpg) / [`pcss-on.jpg`](4k/pcss-on.jpg) | PCSS off (fixed PCF) vs on (Chapter 5 overlook, matched camera) |
 | [`material-classic.jpg`](4k/material-classic.jpg) / [`material-enhanced.jpg`](4k/material-enhanced.jpg) | Material lighting Classic vs all three presets Enhanced (Chapter 5 overlook) |
 | [`foliage-backlight-classic.jpg`](4k/foliage-backlight-classic.jpg) / [`foliage-backlight-enhanced.jpg`](4k/foliage-backlight-enhanced.jpg) | Foliage backlight Classic vs Enhanced (rotated Chapter 5 view) |
@@ -79,13 +81,14 @@ Each side-by-side image above is also split into its two original 1920x1080 fram
 | 14 Specular AA | [`14-specular-aa-classic.jpg`](individual/14-specular-aa-classic.jpg) - SPECULAR AA CLASSIC | [`14-specular-aa-toksvig.jpg`](individual/14-specular-aa-toksvig.jpg) - SPECULAR AA TOKSVIG |
 | 15 Motion blur | [`15-motion-blur-off.jpg`](individual/15-motion-blur-off.jpg) - MOTION BLUR OFF | [`15-motion-blur-on.jpg`](individual/15-motion-blur-on.jpg) - MOTION BLUR ON |
 | 19 Motion blur (vanilla vs enhanced) | [`19-motion-blur-vanilla.jpg`](individual/19-motion-blur-vanilla.jpg) - MOTION BLUR VANILLA | [`19-motion-blur-enhanced.jpg`](individual/19-motion-blur-enhanced.jpg) - MOTION BLUR ENHANCED |
+| 20 GTAO + MSAA 4x | [`20-gtao-msaa-4x-off.jpg`](individual/20-gtao-msaa-4x-off.jpg) - GTAO OFF - MSAA 4X | [`20-gtao-msaa-4x-on.jpg`](individual/20-gtao-msaa-4x-on.jpg) - GTAO ON - MSAA 4X |
 | 16 Water reflections | [`16-water-reflections-stock.jpg`](individual/16-water-reflections-stock.jpg) - WATER REFLECTIONS STOCK | [`16-water-reflections-enhanced.jpg`](individual/16-water-reflections-enhanced.jpg) - WATER REFLECTIONS ENHANCED |
 
 ### Zoom detail comparisons (`assets/screenshots/zoom/`)
 
 Close-up crops framed on the area where the effect actually shows (left = off/classic, right = on/enhanced,
 same corner labels; 3840x1080 JPEGs at quality 94 / 4:4:4). All are cropped from 4K captures of the same
-build line (GTAO from the F-319 build, the F-318 motion-blur comparison from Chapter 3 forest captures). Each
+build line (GTAO from the F-319 build, GTAO with MSAA 4x from the F-322 build, the F-318 motion-blur comparison from Chapter 3 forest captures). Each
 pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](zoom/individual/).
 
 | Zoom pair | Source crop (4K pixels) | What the zoom shows |
@@ -93,6 +96,7 @@ pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](z
 | [`smaa-zoom.jpg`](zoom/smaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Crane lattice, traffic light, roofline, chain-link fence and leaves: jagged geometry vs SMAA 1x smoothed edges. |
 | [`msaa-zoom.jpg`](zoom/msaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Same static geometry with SMAA/GTAO off: geometric aliasing vs native 4x MSAA. |
 | [`gtao-zoom.jpg`](zoom/gtao-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Character, grass tufts, ferns and ruins: off vs on GTAO contact occlusion (darker grass bases, foliage, creases and debris). Chapter 3 forest, HUD hidden, frozen camera, F-319 build (F-317 depth fix + XeGTAO cherry-picks). |
+| [`gtao-msaa-zoom.jpg`](zoom/gtao-msaa-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Same crop with native MSAA 4x active at default 100% GTAO: off vs on contact occlusion with MSAA-smoothed edges. Chapter 3 forest, HUD hidden, frozen camera, F-322 build. |
 | [`pcss-zoom.jpg`](zoom/pcss-zoom.jpg) | 1280x720 scaled 1.5x (x450-1730, y1440-2160) | Monkey's cast shadow on the overlook stone, boots and railing base: fixed 10-texel PCF vs contact-hardening PCSS penumbra. |
 | [`material-lighting-zoom.jpg`](zoom/material-lighting-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Torso/skin wrap, sash, bracer and the blue water-orb glow: all three material presets Classic vs Enhanced. |
 | [`skin-wrap-zoom.jpg`](zoom/skin-wrap-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y600-1320) | Back, shoulder and arm skin: Classic vs wrapped Enhanced light past the terminator. |
@@ -107,6 +111,7 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 | SMAA 1x | [`smaa-off.jpg`](zoom/individual/smaa-off.jpg) - SMAA OFF | [`smaa-on.jpg`](zoom/individual/smaa-on.jpg) - SMAA ON |
 | Native MSAA | [`msaa-off.jpg`](zoom/individual/msaa-off.jpg) - MSAA OFF | [`msaa-4x.jpg`](zoom/individual/msaa-4x.jpg) - MSAA 4X |
 | GTAO | [`gtao-off.jpg`](zoom/individual/gtao-off.jpg) - GTAO OFF | [`gtao-on.jpg`](zoom/individual/gtao-on.jpg) - GTAO ON |
+| GTAO + MSAA 4x | [`gtao-msaa-off.jpg`](zoom/individual/gtao-msaa-off.jpg) - GTAO OFF - MSAA 4X | [`gtao-msaa-on.jpg`](zoom/individual/gtao-msaa-on.jpg) - GTAO ON - MSAA 4X |
 | PCSS | [`pcss-off.jpg`](zoom/individual/pcss-off.jpg) - PCSS OFF | [`pcss-on.jpg`](zoom/individual/pcss-on.jpg) - PCSS ON |
 | Material lighting | [`material-lighting-classic.jpg`](zoom/individual/material-lighting-classic.jpg) - MATERIAL LIGHTING CLASSIC | [`material-lighting-enhanced.jpg`](zoom/individual/material-lighting-enhanced.jpg) - MATERIAL LIGHTING ENHANCED |
 | Skin wrap | [`skin-wrap-classic.jpg`](zoom/individual/skin-wrap-classic.jpg) - SKIN WRAP CLASSIC | [`skin-wrap-enhanced.jpg`](zoom/individual/skin-wrap-enhanced.jpg) - SKIN WRAP ENHANCED |
@@ -120,14 +125,16 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
   with the camera and world time frozen so the same view could be compared.
 - **GTAO**: off vs on at the default 100% strength (shipped default `GTAOStrength=1.0`; the owner's tuned
   file uses `0.75`). The 200% 4K frame is labelled and shown only so the contact darkening is easy to see;
-  200% is not a shipped default. GTAO is off by default, live-togglable, and skipped while MSAA is
-  2x/4x/8x (raw 1x depth only). All GTAO gallery frames (pair, individual frames, 4K stills and zoom)
+  200% is not a shipped default. GTAO is off by default, live-togglable, and works with MSAA Off/2x/4x/8x
+  (F-322 added the MSAA depth-resolve path; the MSAA 4x pair 20 and its zoom are from the F-322 build).
+  All 1x GTAO gallery frames (pair 08, individual frames, 4K stills and zoom)
   were captured on the F-319 build (F-317 depth fix + XeGTAO cherry-picks: edge-weighted normals,
   edge-aware 5x5 denoise and Hilbert+R2 noise) in Chapter 3 forest (`Ch3_Down34th` test save, HUD
   hidden, frozen camera). Earlier F-314 captures had GTAO skipped because the engine's depth
   resource was not sampleable under DXVK; F-317 fixed that (evidence in
   `research/artifacts/gtao-fix-20261226/`), and F-319 refined the shaders (evidence in
-  `research/artifacts/xegtao-explore-20261226/`).
+  `research/artifacts/xegtao-explore-20261226/`), and the MSAA GTAO pair on F-322 (evidence in
+  `research/artifacts/msaa-gtao-explore-20261226/`).
 - **Specular AA**: the comparison uses the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512`
   setting so the Classic vs Toksvig difference is visible; the shipped defaults are 0.5 / 64 and the
   F10 row switches Classic / Toksvig live. Frames captured at the default setting are in the raw
@@ -135,8 +142,8 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 - **PCSS**: contact-hardening penumbra changes are subtle in a still image; they are most visible on
   long shadows and in motion. Defaults were used (`scale 1600, min 6, max 18, search 18`).
 - **MSAA**: alpha-tested foliage still relies on SMAA or SSAA, so SMAA is off in the MSAA pair to
-  isolate geometric edge smoothing; GTAO is off there because it uses 1x raw depth and is skipped
-  while MSAA > 1x (documented limitation, also shown in the F10 panel). MSAA 1x/4x are separate
+  isolate geometric edge smoothing; GTAO is off in pair 07 for the same reason (pair 20 shows GTAO
+  on/off at MSAA 4x since F-322). MSAA 1x/4x are separate
   launches, so the idle pose/world time differs slightly between the two frames.
 - **Motion blur (vanilla vs enhanced, F-318)**: the engine only runs the pass while its own MotionBlur switch is on, so both
   launches used `MotionBlur=True`, the same `Ch3_Down34th` test save, the full showcase visual stack and HUD hidden. The
@@ -165,6 +172,7 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 
 Raw 4K PNG captures, capture scripts, logs and hashes are in
 `research/artifacts/showcase-screenshots-20261225/` (`summary.txt` has the full index). Owner files
-were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` (F-316 runs) and
-`oil_owner_backup_gtaofix_20261226_0622` (F-317/F-318/F-319 runs) after every run (including the owner's MAINSAVE
-`C62A0A9C7713BF8C` with subtitles disabled).
+were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` (F-316 runs),
+`oil_owner_backup_gtaofix_20261226_0622` (F-317/F-318/F-319 runs) and the current owner snapshot
+(`oil_check/msaa_gtao/owner_before`, F-322 runs) after every run (including the owner's MAINSAVE
+`C62A0A9C7713BF8C` with subtitles disabled). F-322 evidence: `research/artifacts/msaa-gtao-explore-20261226/`.
