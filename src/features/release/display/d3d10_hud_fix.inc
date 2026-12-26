@@ -3279,11 +3279,10 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
             changed = true;
         }
         /* DXVK rejects shader-resource views on depth textures that were not
-           created with D3D10_BIND_SHADER_RESOURCE; add it for single-sample
-           depth targets so GTAO can bind the raw depth (MSAA depth targets
-           never run GTAO and are left without the SRV flag). */
-        if (desc->SampleDesc.Count == 1 &&
-            (adjusted.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+           created with D3D10_BIND_SHADER_RESOURCE; add it for all depth
+           targets (single-sample raw depth SRV at 1x, Texture2DMS SRV for the
+           F-322 MSAA depth-resolve pass at 2x/4x/8x). */
+        if ((adjusted.Format == DXGI_FORMAT_R24G8_TYPELESS ||
              adjusted.Format == DXGI_FORMAT_R32_TYPELESS ||
              adjusted.Format == DXGI_FORMAT_R16_TYPELESS) &&
             (adjusted.BindFlags & D3D10_BIND_SHADER_RESOURCE) == 0) {
@@ -3296,7 +3295,7 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
             if (!loggedDepthRewrite) {
                 loggedDepthRewrite = true;
                 Log(EE_LEVEL_INFO, "display: D3D10 depth resource: fmt %d -> "
-                    "%d, bind 0x%X -> 0x%X for GTAO raw-depth sampling "
+                    "%d, bind 0x%X -> 0x%X for GTAO depth sampling "
                     "(%ux%u, %ux MSAA)", (int)desc->Format,
                     (int)adjusted.Format, desc->BindFlags, adjusted.BindFlags,
                     desc->Width, desc->Height, desc->SampleDesc.Count);

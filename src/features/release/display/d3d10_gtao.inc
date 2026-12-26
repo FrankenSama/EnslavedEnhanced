@@ -22,8 +22,14 @@
         blend into the engine HDR target before DOF/bloom/tonemap run.
    HDR alpha (the engine's 1/W depth encoding for DOF/motion blur) is kept
    untouched by the blend (RGB = DEST_COLOR * src, alpha = DEST alpha).
-   Single-sample raw depth only (MSAA scene targets skip AO). Off by default;
-   live visuals.ini keys drive it. GTAODebug=4 shows the temporal count. */
+   F-322: MSAA scene targets (2x/4x/8x) are supported. The raw multisampled
+   depth is read with Texture2DMS (sample 0) and resolved into a
+   single-sample full-res R32F device-depth texture (pass 0); the
+   mask/temporal/blur/apply passes then run unchanged on that 1x depth and
+   the apply pass multiply-blends into the engine's MSAA HDR target (the
+   engine's own resolve averages the identical AO shade per sample). Off by
+   default; live visuals.ini keys drive it. GTAODebug=4 shows the temporal
+   count. */
 
 #include "d3d10_gtao_data.inc"
 
@@ -46,6 +52,9 @@ struct D3D10GTAOState {
     ID3D10PixelShader* blurPs;
     ID3D10PixelShader* applyPs;
     ID3D10PixelShader* temporalPs;
+    ID3D10PixelShader* depthResolve2Ps;
+    ID3D10PixelShader* depthResolve4Ps;
+    ID3D10PixelShader* depthResolve8Ps;
     ID3D10RasterizerState* raster;
     ID3D10DepthStencilState* depthState;
     ID3D10BlendState* multiplyBlend;
@@ -55,14 +64,19 @@ struct D3D10GTAOState {
     bool loggedActive;
     bool loggedUnsupported;
     bool loggedMsaaSkip;
+    bool loggedMsaaActive;
     bool loggedDepthDiag;
     UINT width;
     UINT height;
     DXGI_FORMAT format;
+    UINT samples;         /* MSAA sample count of the HDR/depth scene */
     UINT aoWidth;
     UINT aoHeight;
     ID3D10Resource* hdrSrcResource;
     ID3D10RenderTargetView* hdrRtv;
+    ID3D10Texture2D* depth1xTexture;
+    ID3D10RenderTargetView* depth1xRtv;
+    ID3D10ShaderResourceView* depth1xSrv;
     ID3D10Texture2D* aoTexture;
     ID3D10RenderTargetView* aoRtv;
     ID3D10ShaderResourceView* aoSrv;
@@ -203,11 +217,15 @@ void ReleaseD3D10GTAOTargets() {
     if (s.aoTexture) { s.aoTexture->Release(); s.aoTexture = NULL; }
     if (s.hdrRtv) { s.hdrRtv->Release(); s.hdrRtv = NULL; }
     if (s.hdrSrcResource) { s.hdrSrcResource->Release(); s.hdrSrcResource = NULL; }
+    if (s.depth1xSrv) { s.depth1xSrv->Release(); s.depth1xSrv = NULL; }
+    if (s.depth1xRtv) { s.depth1xRtv->Release(); s.depth1xRtv = NULL; }
+    if (s.depth1xTexture) { s.depth1xTexture->Release(); s.depth1xTexture = NULL; }
     s.width = 0;
     s.height = 0;
     s.aoWidth = 0;
     s.aoHeight = 0;
     s.format = DXGI_FORMAT_UNKNOWN;
+    s.samples = 1;
 }
 
 void ReleaseD3D10GTAOAll() {
@@ -218,6 +236,9 @@ void ReleaseD3D10GTAOAll() {
     if (s.blurPs) { s.blurPs->Release(); s.blurPs = NULL; }
     if (s.applyPs) { s.applyPs->Release(); s.applyPs = NULL; }
     if (s.temporalPs) { s.temporalPs->Release(); s.temporalPs = NULL; }
+    if (s.depthResolve2Ps) { s.depthResolve2Ps->Release(); s.depthResolve2Ps = NULL; }
+    if (s.depthResolve4Ps) { s.depthResolve4Ps->Release(); s.depthResolve4Ps = NULL; }
+    if (s.depthResolve8Ps) { s.depthResolve8Ps->Release(); s.depthResolve8Ps = NULL; }
     if (s.raster) { s.raster->Release(); s.raster = NULL; }
     if (s.depthState) { s.depthState->Release(); s.depthState = NULL; }
     if (s.multiplyBlend) { s.multiplyBlend->Release(); s.multiplyBlend = NULL; }
@@ -228,6 +249,7 @@ void ReleaseD3D10GTAOAll() {
     s.loggedActive = false;
     s.loggedUnsupported = false;
     s.loggedMsaaSkip = false;
+    s.loggedMsaaActive = false;
     s.loggedDepthDiag = false;
     g_d3d10GTAOViewProjValid = false;
 }
@@ -292,6 +314,36 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
             s.failed = true;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: temporal shader "
                 "creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.depthResolve2Ps) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve2PS,
+                                     sizeof(kD3D10GTAODepthResolve2PS),
+                                     &s.depthResolve2Ps))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 2x depth-resolve "
+                "shader creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.depthResolve4Ps) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve4PS,
+                                     sizeof(kD3D10GTAODepthResolve4PS),
+                                     &s.depthResolve4Ps))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 4x depth-resolve "
+                "shader creation failed; AO disabled");
+            return false;
+        }
+    }
+    if (!s.depthResolve8Ps) {
+        if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve8PS,
+                                     sizeof(kD3D10GTAODepthResolve8PS),
+                                     &s.depthResolve8Ps))) {
+            s.failed = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 8x depth-resolve "
+                "shader creation failed; AO disabled");
             return false;
         }
     }
@@ -373,16 +425,19 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
 }
 
 bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
-                            DXGI_FORMAT format) {
+                            DXGI_FORMAT format, UINT samples) {
     D3D10GTAOState& s = g_d3d10GTAO;
     /* Quarter-resolution AO mask: keeps the horizon pass near ~1 ms at 4K
        on the target laptop (half-res was much heavier); the raw R24 depth is
-       sampled directly, so no intermediate depth copy pass is needed. */
+       sampled directly at 1x, or resolved into depth1x (full-res R32F) once
+       per frame for MSAA scene targets. */
     const UINT aoWidth = (width + 3) / 4;
     const UINT aoHeight = (height + 3) / 4;
     if (s.aoTexture && s.aoBlurTexture &&
+        (samples <= 1 || s.depth1xTexture) &&
         s.width == width && s.height == height && s.aoWidth == aoWidth &&
-        s.aoHeight == aoHeight && s.format == format) {
+        s.aoHeight == aoHeight && s.format == format &&
+        s.samples == samples) {
         return true;
     }
     ReleaseD3D10GTAOTargets();
@@ -435,12 +490,38 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
             return false;
         }
     }
+    if (samples > 1) {
+        D3D10_TEXTURE2D_DESC dd;
+        ZeroMemory(&dd, sizeof(dd));
+        dd.Width = width;
+        dd.Height = height;
+        dd.MipLevels = 1;
+        dd.ArraySize = 1;
+        dd.Format = DXGI_FORMAT_R32_FLOAT;
+        dd.SampleDesc.Count = 1;
+        dd.Usage = D3D10_USAGE_DEFAULT;
+        dd.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&dd, NULL, &s.depth1xTexture)) ||
+            !s.depth1xTexture ||
+            FAILED(device->CreateRenderTargetView(s.depth1xTexture, NULL,
+                                                  &s.depth1xRtv)) ||
+            !s.depth1xRtv ||
+            FAILED(device->CreateShaderResourceView(s.depth1xTexture, NULL,
+                                                    &s.depth1xSrv)) ||
+            !s.depth1xSrv) {
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA depth resolve target "
+                "creation failed (%ux%u)", width, height);
+            ReleaseD3D10GTAOTargets();
+            return false;
+        }
+    }
     s.histValid = false;
     s.width = width;
     s.height = height;
     s.aoWidth = aoWidth;
     s.aoHeight = aoHeight;
     s.format = format;
+    s.samples = samples;
     return true;
 }
 
@@ -492,17 +573,6 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
     ZeroMemory(&desc, sizeof(desc));
     tex->GetDesc(&desc);
     tex->Release();
-    if (desc.SampleDesc.Count != 1) {
-        if (!s.loggedDepthDiag) {
-            s.loggedDepthDiag = true;
-            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: depth resource %ux%u "
-                "fmt=%d sample=%ux%u is multisampled; AO skipped",
-                desc.Width, desc.Height, (int)desc.Format,
-                desc.SampleDesc.Count, desc.SampleDesc.Quality);
-        }
-        res->Release();
-        return NULL;
-    }
     DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
     if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
         desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
@@ -532,9 +602,14 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
     D3D10_SHADER_RESOURCE_VIEW_DESC sd;
     ZeroMemory(&sd, sizeof(sd));
     sd.Format = srvFmt;
-    sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MostDetailedMip = 0;
-    sd.Texture2D.MipLevels = 1;
+    if (desc.SampleDesc.Count > 1) {
+        /* MSAA scene depth: Texture2DMS<T, N>.Load in the depth-resolve pass. */
+        sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2DMS;
+    } else {
+        sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+    }
     ID3D10ShaderResourceView* srv = NULL;
     const HRESULT hrSrv =
         entry->device->CreateShaderResourceView(res, &sd, &srv);
@@ -594,6 +669,16 @@ void SetD3D10GTAOViewport(ID3D10Device* device, UINT width, UINT height) {
     device->RSSetViewports(1, &vp);
 }
 
+ID3D10PixelShader* D3D10GTAODepthResolveShader(const D3D10GTAOState& s,
+                                               UINT samples) {
+    switch (samples) {
+    case 2: return s.depthResolve2Ps;
+    case 4: return s.depthResolve4Ps;
+    case 8: return s.depthResolve8Ps;
+    default: return NULL;
+    }
+}
+
 void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     D3D10GTAOState& s = g_d3d10GTAO;
     if (!entry || !entry->device || !dsv || g_inD3D10InternalCall) {
@@ -612,12 +697,14 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         }
         return;
     }
-    if (entry->mainHdrSampleDesc.Count != 1) {
+    const UINT hdrSamples = entry->mainHdrSampleDesc.Count;
+    if (hdrSamples != 1 && hdrSamples != 2 && hdrSamples != 4 &&
+        hdrSamples != 8) {
         if (!s.loggedMsaaSkip) {
             s.loggedMsaaSkip = true;
             Log(EE_LEVEL_INFO, "display: D3D10 GTAO: skipped on %ux MSAA "
-                "scene target (raw 1x depth path only)",
-                entry->mainHdrSampleDesc.Count);
+                "scene target (only 1x/2x/4x/8x supported)",
+                hdrSamples);
         }
         return;
     }
@@ -626,14 +713,14 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     hdr->GetDesc(&hdesc);
     if (hdesc.Width < 640 || hdesc.Height < 360 ||
         hdesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
-        hdesc.SampleDesc.Count != 1) {
+        hdesc.SampleDesc.Count != hdrSamples) {
         return;
     }
     UINT depthW = 0, depthH = 0;
     DXGI_SAMPLE_DESC depthSamples = { 1, 0 };
     if (!DescribeD3D10DSV(dsv, &depthW, &depthH, &depthSamples) ||
         depthW != hdesc.Width || depthH != hdesc.Height ||
-        depthSamples.Count != 1) {
+        depthSamples.Count != hdesc.SampleDesc.Count) {
         return;
     }
 
@@ -689,7 +776,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     }
     if (!CreateD3D10GTAOStates(entry) ||
         !EnsureD3D10GTAOTargets(entry, hdesc.Width, hdesc.Height,
-                                hdesc.Format) ||
+                                hdesc.Format, hdrSamples) ||
         !EnsureD3D10GTAOHdrRtv(entry, hdr)) {
         return;
     }
@@ -830,15 +917,44 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
        DXVK (F-297). */
     device->OMSetRenderTargets(1, &s.aoRtv, NULL);
     ID3D10ShaderResourceView* depthSrc = PrepareD3D10GTAODepthSRV(entry, dsv);
-    if (depthSrc) {
-        /* Pass 1: quarter-res horizon AO mask from raw R24 depth. The
-           previous history is bound on t1 so pixels with an empty/short
-           history can freeze the dither pattern instead of rotating it. */
+    ID3D10ShaderResourceView* depthForPasses = depthSrc;
+    if (depthSrc && hdrSamples > 1) {
+        ID3D10PixelShader* resolvePs =
+            D3D10GTAODepthResolveShader(s, hdrSamples);
+        if (resolvePs && s.depth1xRtv && s.depth1xSrv) {
+            /* Pass 0 (MSAA only): resolve the raw multisampled depth into the
+               single-sample full-res R32F depth texture the other passes read.
+               Unbind PS SRVs first so no view overlaps the new RTV. */
+            ID3D10ShaderResourceView* nullSrvs[2] = { NULL, NULL };
+            device->PSSetShaderResources(0, 2, nullSrvs);
+            device->OMSetRenderTargets(1, &s.depth1xRtv, NULL);
+            SetD3D10GTAOViewport(device, s.width, s.height);
+            device->PSSetShader(resolvePs);
+            device->PSSetShaderResources(0, 1, &depthSrc);
+            device->Draw(3, 0);
+            depthForPasses = s.depth1xSrv;
+            if (!s.loggedMsaaActive) {
+                s.loggedMsaaActive = true;
+                Log(EE_LEVEL_INFO, "display: D3D10 GTAO: MSAA %ux depth "
+                    "resolve active (sample 0 -> 1x R32F %ux%u; mask/blur/"
+                    "apply run on the resolved depth)", hdrSamples, s.width,
+                    s.height);
+            }
+        } else {
+            depthForPasses = NULL;
+        }
+    }
+    if (depthForPasses) {
+        /* Pass 1: quarter-res horizon AO mask from raw R24 depth (1x) or the
+           resolved 1x depth (MSAA). The previous history is bound on t1 so
+           pixels with an empty/short history can freeze the dither pattern
+           instead of rotating it. */
+        device->OMSetRenderTargets(1, &s.aoRtv, NULL);
         SetD3D10GTAOViewport(device, s.aoWidth, s.aoHeight);
         device->PSSetShader(s.maskPs);
         const int histPrev = 1 - s.histCur;
         const int histNew = s.histCur;
-        ID3D10ShaderResourceView* maskSrvs[2] = { depthSrc,
+        ID3D10ShaderResourceView* maskSrvs[2] = { depthForPasses,
                                                   s.histSrv[histPrev] };
         device->PSSetShaderResources(0, 2, maskSrvs);
         device->Draw(3, 0);
@@ -862,7 +978,8 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         device->OMSetRenderTargets(1, &s.hdrRtv, NULL);
         SetD3D10GTAOViewport(device, s.width, s.height);
         device->PSSetShader(s.applyPs);
-        ID3D10ShaderResourceView* applySrvs[2] = { s.aoBlurSrv, depthSrc };
+        ID3D10ShaderResourceView* applySrvs[2] = { s.aoBlurSrv,
+                                                   depthForPasses };
         device->PSSetShaderResources(0, 2, applySrvs);
         device->OMSetBlendState(debugMode != 0 ? s.replaceRgbBlend
                                                : s.multiplyBlend,
@@ -871,7 +988,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     } else if (!s.loggedUnsupported) {
         s.loggedUnsupported = true;
         Log(EE_LEVEL_INFO, "display: D3D10 GTAO: raw depth resource is not "
-            "supported/single-sample; AO skipped");
+            "usable; AO skipped");
     }
 
     if (savedRTVCount > 0) {
@@ -910,7 +1027,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     }
     if (savedCB) savedCB->Release();
 
-    if (!depthSrc) {
+    if (!depthForPasses) {
         return;
     }
     s.histCur = 1 - s.histCur;
@@ -923,12 +1040,14 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         s.loggedActive = true;
         Log(EE_LEVEL_INFO, "display: D3D10 GTAO active: quarter-res horizon "
             "AO + temporal resolve at %ux%u (mask %ux%u + edge-aware 5x5 "
-            "denoise, Hilbert64+R2 noise, edge-weighted normals; raw R24 "
-            "depth; radius=%.0fcm bias=%.1f strength=%.2f steps=%d slices=%d "
+            "denoise, Hilbert64+R2 noise, edge-weighted normals; %s; "
+            "radius=%.0fcm bias=%.1f strength=%.2f steps=%d slices=%d "
             "fade=%.0f..%.0f; HDR pre-post multiply blend, scene alpha "
             "preserved)",
-            s.width, s.height, s.aoWidth, s.aoHeight, radius, bias, strength,
-            steps, slices, fadeStart, fadeEnd);
+            s.width, s.height, s.aoWidth, s.aoHeight,
+            hdrSamples > 1 ? "MSAA depth resolved to 1x R32F"
+                           : "raw R24 depth",
+            radius, bias, strength, steps, slices, fadeStart, fadeEnd);
     }
 }
 

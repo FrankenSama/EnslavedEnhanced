@@ -22,10 +22,13 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $shaders = @(
-    @{ Source = 'ee_gtao_mask.hlsl';     Entry = 'MaskMain';     Array = 'kD3D10GTAOMaskPS' },
-    @{ Source = 'ee_gtao_blur.hlsl';     Entry = 'BlurMain';     Array = 'kD3D10GTAOBlurPS' },
-    @{ Source = 'ee_gtao_apply.hlsl';    Entry = 'ApplyMain';    Array = 'kD3D10GTAOApplyPS' },
-    @{ Source = 'ee_gtao_temporal.hlsl'; Entry = 'TemporalMain'; Array = 'kD3D10GTAOTemporalPS' }
+    @{ Source = 'ee_gtao_mask.hlsl';          Entry = 'MaskMain';    Array = 'kD3D10GTAOMaskPS' },
+    @{ Source = 'ee_gtao_blur.hlsl';          Entry = 'BlurMain';    Array = 'kD3D10GTAOBlurPS' },
+    @{ Source = 'ee_gtao_apply.hlsl';         Entry = 'ApplyMain';   Array = 'kD3D10GTAOApplyPS' },
+    @{ Source = 'ee_gtao_temporal.hlsl';      Entry = 'TemporalMain'; Array = 'kD3D10GTAOTemporalPS' },
+    @{ Source = 'ee_gtao_depth_resolve.hlsl'; Entry = 'ResolveMain'; Array = 'kD3D10GTAODepthResolve2PS'; Defs = @('/DSAMPLE_COUNT=2') },
+    @{ Source = 'ee_gtao_depth_resolve.hlsl'; Entry = 'ResolveMain'; Array = 'kD3D10GTAODepthResolve4PS'; Defs = @('/DSAMPLE_COUNT=4') },
+    @{ Source = 'ee_gtao_depth_resolve.hlsl'; Entry = 'ResolveMain'; Array = 'kD3D10GTAODepthResolve8PS'; Defs = @('/DSAMPLE_COUNT=8') }
 )
 
 function Find-Fxc {
@@ -106,8 +109,10 @@ try {
         $dest = Join-Path $tempDir ($s.Array + '.bin')
         $fxcArgs = @(
             '/nologo', '/T', 'ps_4_0', '/E', $s.Entry, '/Gec', '/Gfa',
-            '/I', $PSScriptRoot, '/Fo', $dest, (Join-Path $PSScriptRoot $s.Source)
+            '/I', $PSScriptRoot, '/Fo', $dest
         )
+        if ($s.ContainsKey('Defs')) { $fxcArgs += $s.Defs }
+        $fxcArgs += (Join-Path $PSScriptRoot $s.Source)
         $previousErrorAction = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         $fxcOutput = & $Fxc @fxcArgs 2>&1
