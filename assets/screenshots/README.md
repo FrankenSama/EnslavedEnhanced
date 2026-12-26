@@ -1,6 +1,7 @@
 # Screenshot gallery - DXVK edition 4K before/after showcase (2026-12-26)
 
-Clean 4K captures taken on the local `dxvk-edition` line (commit `d46c144`, F-314 binaries) running
+Clean 4K captures taken on the local `dxvk-edition` line (F-314 binaries for most pairs, the fixed F-317
+`display.asi` for GTAO and the F-318 motion-blur comparison) running
 the game's native **Direct3D 10** renderer through **DXVK 3.2 x32** to Vulkan at 3840x2160 borderless.
 All capture frames come from the D3D10 backbuffer read just before present, so there is no RTSS OSD
 or NVIDIA overlay baked into the images. ReShade was disabled for the runs; subtitles were disabled;
@@ -14,8 +15,8 @@ as the existing `assets/hud-compare.gif` / `assets/ultrawide-compare.gif` GIFs.
 
 Every side-by-side comparison is also available as two **individual 1920x1080 frames** (each with
 its corner label) in [`individual/`](individual/), for posting or uploading one state at a time.
-Close-up zoom comparisons for SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight and
-Specular AA (cropped on the area where the effect shows, not the whole frame) are in [`zoom/`](zoom/).
+Close-up zoom comparisons for SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight,
+Specular AA and Motion blur (vanilla vs enhanced) (cropped on the area where the effect shows, not the whole frame) are in [`zoom/`](zoom/).
 
 ## Comparison images (`assets/screenshots/`)
 
@@ -34,6 +35,7 @@ Specular AA (cropped on the area where the effect shows, not the whole frame) ar
 | [`14-before-after-specular-aa.jpg`](14-before-after-specular-aa.jpg) | SPECULAR AA CLASSIC | SPECULAR AA TOKSVIG | Classic width heuristic vs Toksvig-style normal-variance Specular AA. Shown with the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512` setting so the difference is visible; shipped defaults are 0.5 / 64. |
 | [`15-before-after-motion-blur.jpg`](15-before-after-motion-blur.jpg) | MOTION BLUR OFF | MOTION BLUR ON | Off vs the 15-tap replacement motion blur while the camera sweeps (Chapter 3 forest; ON run logs `55D5A193` active). Separate `MotionBlur=False`/`True` launches with deterministic mouse sweeps. |
 | [`16-before-after-water-reflections.jpg`](16-before-after-water-reflections.jpg) | WATER REFLECTIONS STOCK | WATER REFLECTIONS ENHANCED | Stock 256 / cached capture vs 1024 every-frame capture (Chapter 5 overlook). Subtle in a still; clearest in motion. Applies on next launch. |
+| [`19-before-after-motion-blur-vanilla.jpg`](19-before-after-motion-blur-vanilla.jpg) | MOTION BLUR VANILLA | MOTION BLUR ENHANCED | Engine's stock 5-tap motion-blur shader (vanilla) vs the mod's 15-tap jittered, depth-guarded replacement, captured during a full-width camera spin in Chapter 3 forest (matched frames from separate launches). Left shows the stock 5-tap ghosting/stepping and smear across depth edges; right shows the smooth 15-tap blur with the character kept crisp. Vanilla run: `55D5A193` replacement blob temporarily removed so the engine's own SM4 shader runs (rest of the mod, HUD hide and capture hook stay active). |
 | [`17-panel-material-lighting.jpg`](17-panel-material-lighting.jpg) | - | - | Clean F10 -> Visuals -> Material lighting (D3D10) panel crop (1700x1180): dropdowns and plain-language hints. |
 | [`18-panel-pcss-gtao.jpg`](18-panel-pcss-gtao.jpg) | - | - | Clean F10 -> Visuals -> Shadows (PCSS) and Ambient occlusion (GTAO) toggle-only rows (1700x1180). |
 
@@ -54,6 +56,7 @@ Specular AA (cropped on the area where the effect shows, not the whole frame) ar
 | [`material-classic.jpg`](4k/material-classic.jpg) / [`material-enhanced.jpg`](4k/material-enhanced.jpg) | Material lighting Classic vs all three presets Enhanced (Chapter 5 overlook) |
 | [`foliage-backlight-classic.jpg`](4k/foliage-backlight-classic.jpg) / [`foliage-backlight-enhanced.jpg`](4k/foliage-backlight-enhanced.jpg) | Foliage backlight Classic vs Enhanced (rotated Chapter 5 view) |
 | [`motion-blur-off.jpg`](4k/motion-blur-off.jpg) / [`motion-blur-on.jpg`](4k/motion-blur-on.jpg) | Motion blur off vs 15-tap replacement on while the camera sweeps (Chapter 3) |
+| [`motion-blur-vanilla.jpg`](4k/motion-blur-vanilla.jpg) / [`motion-blur-enhanced.jpg`](4k/motion-blur-enhanced.jpg) | Motion blur during the Chapter 3 camera spin: engine's stock 5-tap shader (vanilla) vs the mod's 15-tap replacement (matched frames, F-318) |
 | [`water-reflections-stock.jpg`](4k/water-reflections-stock.jpg) / [`water-reflections-enhanced.jpg`](4k/water-reflections-enhanced.jpg) | Water reflections stock 256/cached vs 1024 every frame (Chapter 5 overlook) |
 
 ### Individual comparison frames (`assets/screenshots/individual/`)
@@ -74,13 +77,14 @@ Each side-by-side image above is also split into its two original 1920x1080 fram
 | 13 Reshaded lighting | [`13-reshaded-lighting-classic.jpg`](individual/13-reshaded-lighting-classic.jpg) - RESHADED LIGHTING CLASSIC | [`13-reshaded-lighting-enhanced.jpg`](individual/13-reshaded-lighting-enhanced.jpg) - RESHADED LIGHTING ENHANCED |
 | 14 Specular AA | [`14-specular-aa-classic.jpg`](individual/14-specular-aa-classic.jpg) - SPECULAR AA CLASSIC | [`14-specular-aa-toksvig.jpg`](individual/14-specular-aa-toksvig.jpg) - SPECULAR AA TOKSVIG |
 | 15 Motion blur | [`15-motion-blur-off.jpg`](individual/15-motion-blur-off.jpg) - MOTION BLUR OFF | [`15-motion-blur-on.jpg`](individual/15-motion-blur-on.jpg) - MOTION BLUR ON |
+| 19 Motion blur (vanilla vs enhanced) | [`19-motion-blur-vanilla.jpg`](individual/19-motion-blur-vanilla.jpg) - MOTION BLUR VANILLA | [`19-motion-blur-enhanced.jpg`](individual/19-motion-blur-enhanced.jpg) - MOTION BLUR ENHANCED |
 | 16 Water reflections | [`16-water-reflections-stock.jpg`](individual/16-water-reflections-stock.jpg) - WATER REFLECTIONS STOCK | [`16-water-reflections-enhanced.jpg`](individual/16-water-reflections-enhanced.jpg) - WATER REFLECTIONS ENHANCED |
 
 ### Zoom detail comparisons (`assets/screenshots/zoom/`)
 
 Close-up crops framed on the area where the effect actually shows (left = off/classic, right = on/enhanced,
 same corner labels; 3840x1080 JPEGs at quality 94 / 4:4:4). All are cropped from 4K captures of the same
-fixed F-317 build (GTAO from the Chapter 3 forest capture of the fixed build). Each
+fixed F-317 build (GTAO and the F-318 motion-blur comparison from Chapter 3 forest captures). Each
 pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](zoom/individual/).
 
 | Zoom pair | Source crop (4K pixels) | What the zoom shows |
@@ -93,6 +97,7 @@ pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](z
 | [`skin-wrap-zoom.jpg`](zoom/skin-wrap-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y600-1320) | Back, shoulder and arm skin: Classic vs wrapped Enhanced light past the terminator. |
 | [`foliage-backlight-zoom.jpg`](zoom/foliage-backlight-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y1000-2080) | Plant bed by the railing: transmitted leaf/grass backlight brightens the yellow-green leaves in Enhanced. |
 | [`specular-aa-zoom.jpg`](zoom/specular-aa-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y980-1700) | Bracer, red armour and gold studs: Classic width heuristic vs Toksvig normal-variance highlights (hidden 1.0 / 512 shown; defaults 0.5 / 64). |
+| [`motion-blur-zoom.jpg`](zoom/motion-blur-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y560-1640) | Monkey, boulder, plants and ruins during the spin: stock 5-tap ghosting/stepping and cross-depth smear vs smooth 15-tap jittered depth-guarded blur. |
 
 Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label):
 
@@ -106,6 +111,7 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 | Skin wrap | [`skin-wrap-classic.jpg`](zoom/individual/skin-wrap-classic.jpg) - SKIN WRAP CLASSIC | [`skin-wrap-enhanced.jpg`](zoom/individual/skin-wrap-enhanced.jpg) - SKIN WRAP ENHANCED |
 | Foliage backlight | [`foliage-backlight-classic.jpg`](zoom/individual/foliage-backlight-classic.jpg) - FOLIAGE BACKLIGHT CLASSIC | [`foliage-backlight-enhanced.jpg`](zoom/individual/foliage-backlight-enhanced.jpg) - FOLIAGE BACKLIGHT ENHANCED |
 | Specular AA | [`specular-aa-classic.jpg`](zoom/individual/specular-aa-classic.jpg) - SPECULAR AA CLASSIC | [`specular-aa-toksvig.jpg`](zoom/individual/specular-aa-toksvig.jpg) - SPECULAR AA TOKSVIG |
+| Motion blur (vanilla vs enhanced) | [`motion-blur-vanilla.jpg`](zoom/individual/motion-blur-vanilla.jpg) - MOTION BLUR VANILLA | [`motion-blur-enhanced.jpg`](zoom/individual/motion-blur-enhanced.jpg) - MOTION BLUR ENHANCED |
 
 ## Capture notes and honest caveats
 
@@ -128,6 +134,17 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
   isolate geometric edge smoothing; GTAO is off there because it uses 1x raw depth and is skipped
   while MSAA > 1x (documented limitation, also shown in the F10 panel). MSAA 1x/4x are separate
   launches, so the idle pose/world time differs slightly between the two frames.
+- **Motion blur (vanilla vs enhanced, F-318)**: the engine only runs the pass while its own MotionBlur switch is on, so both
+  launches used `MotionBlur=True`, the same `Ch3_Down34th` test save, the full showcase visual stack and HUD hidden. The
+  vanilla run temporarily removed only `EnslavedEnhanced\shaderinject10\ps\55D5A193.bin`, so `display.asi` left the engine's
+  stock SM4 motion-blur shader in place (log: `D3D10 unreplaced motion-blur variant 55D5A193 (engine's stock blur is used)`;
+  the single expected warning of that run). The enhanced run restored the blob (`55D5A193 ... (replaced)`, 0 warnings).
+  Each run rotated the camera with two full-width horizontal mouse sweeps (left->right then right->left, 320 px per
+  capture, 10 captures per sweep). The pair uses the best pose-matched mid-spin frames (vanilla `b1` vs enhanced `b2`,
+  smallest thumbnail difference among candidates), so yaw and idle pose differ only slightly. The stock 5-tap shader
+  shows discrete ghost copies / stair-stepping and smears across depth edges onto the character; the 15-tap replacement
+  adds per-pixel tap jitter, a depth guard (`MotionBlurDepth=60`), 180-degree shutter and a 0.02 UV max-blur clamp,
+  giving smooth trails and a clean character silhouette. Other spin frames are in the evidence folder.
 - **Launch-time settings**: HUD fix, MSAA and water reflections are read at launch (`display.ini`);
   those pairs come from separate launches of the same save, while the other pairs are live toggles.
 - **Water reflections**: the every-frame 1024 target vs stock 256/cached difference is subtle in a
@@ -144,5 +161,6 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 
 Raw 4K PNG captures, capture scripts, logs and hashes are in
 `research/artifacts/showcase-screenshots-20261225/` (`summary.txt` has the full index). Owner files
-were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` after every run (including
-the owner's MAINSAVE `C62A0A9C7713BF8C` with subtitles disabled).
+were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` (F-316 runs) and
+`oil_owner_backup_gtaofix_20261226_0622` (F-317/F-318 runs) after every run (including the owner's MAINSAVE
+`C62A0A9C7713BF8C` with subtitles disabled).
