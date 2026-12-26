@@ -7,7 +7,10 @@
    we search the two horizon cosines along the screen-space direction, project
    the surface normal into the slice plane and integrate the cosine-weighted
    visibility analytically. Per-pixel rotation randomizes the slice angles;
-   the depth-aware blur pass removes the residual noise.
+   the edge-aware 5x5 denoise pass removes the residual noise. Normals use
+   XeGTAO-style 4-neighbour edge weighting; slice rotation and step jitter use
+   a 64x64 Hilbert + R2 noise tile; small radii fade out and visibility is
+   clamped to >= 0.03 (all adapted from XeGTAO, MIT, see common.hlsl).
 
    Output is packed RGBA16F: R = AO visibility (1 unoccluded, 0 occluded),
    G = linear view depth W / 10000 (used by the blur/upsample depth checks),
@@ -62,7 +65,6 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         histCount = HistTex.Load(int3(clamp(mp, int2(0, 0), asize - 1), 0)).z;
     }
-    float phaseShift = (histCount >= 3.5) ? EE_GTAO4.w : 0.0;
     int2 dp = int2((float(mp.x) + 0.5) * float(dsize.x) / max(float(asize.x), 1.0),
                    (float(mp.y) + 0.5) * float(dsize.y) / max(float(asize.y), 1.0));
     dp = clamp(dp, int2(0, 0), dsize - 1);
@@ -87,12 +89,12 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float radiusPx = radiusCm * pixelScale / max(wC, 1.0);
     float maxRadiusPx = max(EE_GTAO1.y, 0.05) * float(dsize.y);
     radiusPx = min(radiusPx, maxRadiusPx);
-    if (radiusPx < 2.0)
-        return MaskUnoccluded(wC);
 
-    /* View-space normal from +/-2 full-res texels, closer side per axis,
-       depth-jump edge rejection. */
-    const int kStep = 2;
+    /* XeGTAO-style 4-neighbour edge-weighted normal from +/-1 full-res
+       texels: four adjacent triangles around the centre, each weighted by
+       the product of its edge weights, instead of picking one side per axis
+       and rejecting when either axis fails. */
+    const int kStep = 1;
     int2 dpL = max(dp - int2(kStep, 0), int2(0, 0));
     int2 dpR = min(dp + int2(kStep, 0), dsize - 1);
     int2 dpU = max(dp - int2(0, kStep), int2(0, 0));
@@ -107,49 +109,16 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float wR = farR ? 1e9 : GTAOLinearize(dR);
     float wU = farU ? 1e9 : GTAOLinearize(dU);
     float wD = farD ? 1e9 : GTAOLinearize(dD);
-    float edgeTol = max(4.0, wC * 0.12);
-    float3 dX = float3(0.0, 0.0, 0.0);
-    bool okX = false;
-    if (!farR && (!farL || abs(wR - wC) <= abs(wL - wC)))
-    {
-        if (abs(wR - wC) <= edgeTol)
-        {
-            dX = GTAOViewPos(dpR, dR) - P;
-            okX = true;
-        }
-    }
-    else if (!farL)
-    {
-        if (abs(wL - wC) <= edgeTol)
-        {
-            dX = P - GTAOViewPos(dpL, dL);
-            okX = true;
-        }
-    }
-    float3 dY = float3(0.0, 0.0, 0.0);
-    bool okY = false;
-    if (!farU && (!farD || abs(wU - wC) <= abs(wD - wC)))
-    {
-        if (abs(wU - wC) <= edgeTol)
-        {
-            dY = GTAOViewPos(dpU, dU) - P;
-            okY = true;
-        }
-    }
-    else if (!farD)
-    {
-        if (abs(wD - wC) <= edgeTol)
-        {
-            dY = P - GTAOViewPos(dpD, dD);
-            okY = true;
-        }
-    }
-    if (!okX || !okY)
+    float4 edges = GTAOEdgeWeights(wC, wL, wR, wU, wD, 1.0, 1.0);
+    float3 pL = farL ? P : GTAOViewPos(dpL, dL);
+    float3 pR = farR ? P : GTAOViewPos(dpR, dR);
+    float3 pT = farU ? P : GTAOViewPos(dpU, dU);
+    float3 pB = farD ? P : GTAOViewPos(dpD, dD);
+    bool normalOk = false;
+    float3 N = GTAOEdgeWeightedNormal(P, pL, pR, pT, pB, edges,
+                                      normalOk);
+    if (!normalOk)
         return MaskUnoccluded(wC);
-    float3 nraw = cross(dY, dX);
-    if (dot(nraw, nraw) < 1e-12)
-        return MaskUnoccluded(wC);
-    float3 N = normalize(nraw);
     if (dot(N, -P) < 0.0)
         N = -N;
 
@@ -158,19 +127,21 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float bias = max(EE_GTAO0.y, 0.0);
 
     float3 viewV = normalize(-P);
-    /* Ordered 4x4 dither instead of a white hash: the 5x5 blur uses
-       [1,2,2,2,1] weights per axis, which give every one of the 16 phases
-       the same total weight (1/16) and so cancel this pattern on smooth
-       surfaces (the earlier 1-4-6-4-1 kernel did not). The step jitter uses
-       a different permutation of the same 16 phases. Frame-index shifts
-       decorrelate successive frames for the temporal resolve. */
-    const int kBayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
-    int phase = kBayer[(mp.x & 3) + ((mp.y & 3) << 2)];
-    /* The frame index shifts both values by golden-ratio steps, so the
-       temporal resolve sees a different sample set every frame. */
-    float rnd = frac((float(phase) + 0.5) / 16.0 + phaseShift * 0.6180339887);
-    float stepJitter = frac((float((phase * 7 + 3) & 15) + 0.5) / 16.0 +
-                            phaseShift * 0.7548776662);
+    /* Hilbert + R2 spatial noise tile (XeGTAO): a 64x64 Hilbert-curve index
+       into the R2 low-discrepancy sequence drives both the slice rotation and
+       the per-step jitter. Once the temporal history has a few frames, the
+       frame index advances the sequence by 288 steps (XeGTAO's tuning for the
+       64x64 tile) so the temporal resolve keeps seeing fresh sample sets;
+       short/reset history keeps the spatial pattern frozen. */
+    uint spatialIndex = GTAOHilbertIndex((uint)(mp.x & 63),
+                                         (uint)(mp.y & 63));
+    if (histCount >= 3.5)
+        spatialIndex += 288u * ((uint)EE_GTAO4.w & 63u);
+    float2 noise = frac(0.5 + float(spatialIndex) *
+                        float2(0.75487766624669276005,
+                               0.5698402909980532659114));
+    float rnd = noise.x;
+    float sampleNoise = noise.y;
     /* Distance falloff (as in XeGTAO): a sample counts fully inside
        radius * (1 - 0.615), fades to nothing at the radius, and a faded sample
        pulls the horizon back toward the unoccluded one instead of being dropped
@@ -180,14 +151,18 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float falloffRange = radiusCm * 0.615;
     float falloffMul = -1.0 / falloffRange;
     float falloffAdd = (radiusCm - falloffRange) / falloffRange + 1.0;
-    float angleOffset = rnd * 3.14159265;
     const float kPi = 3.14159265;
     float sliceStep = kPi / float(slices);
+    float angleOffset = rnd * sliceStep;
     float cosStep = cos(sliceStep);
     float sinStep = sin(sliceStep);
     float cosPhi = cos(angleOffset);
     float sinPhi = sin(angleOffset);
     float visibility = 0.0;
+    /* XeGTAO small-screen-radius fade: tiny AO radii fade out smoothly
+       instead of popping off at a hard cutoff (the gap is divided by the
+       slice count below, as in XeGTAO). */
+    visibility += saturate((10.0 - radiusPx) / 100.0) * 0.5;
 
     [loop]
     for (int s = 0; s < slices; ++s)
@@ -218,9 +193,12 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 for (int i = 0; i < steps; ++i)
                 {
                     /* Quadratic spacing keeps most samples near the pixel,
-                       where contact occlusion lives, and a per-pixel jitter
-                       spreads the discrete steps. */
-                    float u = (float(i) + stepJitter) / float(steps);
+                       where contact occlusion lives; the R1 sequence adds a
+                       distinct per-(slice, step) jitter as in XeGTAO. */
+                    float stepBaseNoise = (float(s) + float(i * steps)) *
+                                          0.6180339887498948482;
+                    float stepNoise = frac(sampleNoise + stepBaseNoise);
+                    float u = (float(i) + stepNoise) / float(steps);
                     float t = u * u;
                     float2 spf = float2(dp) +
                                  signSide * dir2 * (radiusPx * t + 1.5);
@@ -254,7 +232,9 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         cosPhi = newCos;
         sinPhi = newSin;
     }
-    float ao = saturate(visibility / float(slices));
+    /* XeGTAO clamps final visibility to >= 0.03: a visible pixel is never
+       fully occluded, which avoids crushing already-dark contacts. */
+    float ao = max(0.03, saturate(visibility / float(slices)));
     ao = lerp(1.0, ao, distanceFade);
     return float4(ao, saturate(wC / 10000.0), 0.0, 1.0);
 }

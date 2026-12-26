@@ -119,10 +119,10 @@ float4 ApplyMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         return float4(0.0, 0.0, 0.0, 1.0);
     float wC = GTAOApplyLinearize(dC);
     float3 P = GTAOApplyViewPos(dip, dC);
-    int2 dpL = max(dip - int2(2, 0), int2(0, 0));
-    int2 dpR = min(dip + int2(2, 0), dsize - 1);
-    int2 dpU = max(dip - int2(0, 2), int2(0, 0));
-    int2 dpD = min(dip + int2(0, 2), dsize - 1);
+    int2 dpL = max(dip - int2(1, 0), int2(0, 0));
+    int2 dpR = min(dip + int2(1, 0), dsize - 1);
+    int2 dpU = max(dip - int2(0, 1), int2(0, 0));
+    int2 dpD = min(dip + int2(0, 1), dsize - 1);
     float dL = SceneDepthTex.Load(int3(dpL, 0));
     float dR = SceneDepthTex.Load(int3(dpR, 0));
     float dU = SceneDepthTex.Load(int3(dpU, 0));
@@ -133,31 +133,15 @@ float4 ApplyMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float wR = farR ? 1e9 : GTAOApplyLinearize(dR);
     float wU = farU ? 1e9 : GTAOApplyLinearize(dU);
     float wD = farD ? 1e9 : GTAOApplyLinearize(dD);
-    float edgeTol = max(4.0, wC * 0.12);
-    float3 dX = float3(0.0, 0.0, 0.0);
-    bool okX = false;
-    if (!farR && (!farL || abs(wR - wC) <= abs(wL - wC)))
-    {
-        if (abs(wR - wC) <= edgeTol) { dX = GTAOApplyViewPos(dpR, dR) - P; okX = true; }
-    }
-    else if (!farL)
-    {
-        if (abs(wL - wC) <= edgeTol) { dX = P - GTAOApplyViewPos(dpL, dL); okX = true; }
-    }
-    float3 dY = float3(0.0, 0.0, 0.0);
-    bool okY = false;
-    if (!farU && (!farD || abs(wU - wC) <= abs(wD - wC)))
-    {
-        if (abs(wU - wC) <= edgeTol) { dY = GTAOApplyViewPos(dpU, dU) - P; okY = true; }
-    }
-    else if (!farD)
-    {
-        if (abs(wD - wC) <= edgeTol) { dY = P - GTAOApplyViewPos(dpD, dD); okY = true; }
-    }
-    if (!okX || !okY) return float4(0.0, 0.0, 0.0, 1.0);
-    float3 nraw = cross(dY, dX);
-    if (dot(nraw, nraw) < 1e-12) return float4(0.0, 0.0, 0.0, 1.0);
-    float3 N = normalize(nraw);
+    float4 edges = GTAOEdgeWeights(wC, wL, wR, wU, wD, 1.0, 1.0);
+    float3 pL = farL ? P : GTAOApplyViewPos(dpL, dL);
+    float3 pR = farR ? P : GTAOApplyViewPos(dpR, dR);
+    float3 pT = farU ? P : GTAOApplyViewPos(dpU, dU);
+    float3 pB = farD ? P : GTAOApplyViewPos(dpD, dD);
+    bool normalOk = false;
+    float3 N = GTAOEdgeWeightedNormal(P, pL, pR, pT, pB, edges,
+                                      normalOk);
+    if (!normalOk) return float4(0.0, 0.0, 0.0, 1.0);
     if (dot(N, -P) < 0.0) N = -N;
     return float4(N * 0.5 + 0.5, 1.0);
 }

@@ -5,7 +5,9 @@
    scene DSV (binding order verified in F-297 under DXVK 3.2). Passes:
      1. quarter-resolution GTAO mask: Algorithm 1 of Jimenez et al. 2016
         (slices around the view vector, horizon search, analytic cosine-
-        weighted inner integral), packed RGBA16F R = AO, G = view depth W;
+        weighted inner integral) with XeGTAO-style 4-neighbour edge-weighted
+        normals, small-screen-radius fade / 0.03 minimum-visibility clamp and
+        a 64x64 Hilbert+R2 noise tile; packed RGBA16F R = AO, G = view W;
      2. quarter-res temporal resolve against the reprojected previous frame
         (camera motion from the captured view matrices + PreViewTranslation
         delta, no motion vectors; camera cuts/teleports reset history),
@@ -13,8 +15,9 @@
         bilinear tap with a quarter-res-aware relative tolerance, the count
         is kept whenever the footprint is usable, and the mask pass freezes
         its dither pattern on pixels whose history is short/reset;
-     3. 5x5 quarter-res depth-aware bilateral blur with [1,2,2,2,1] weights
-        (cancels the 4x4 ordered dither phases; keeps count in B);
+     3. quarter-res edge-aware 5x5 denoise (XeGTAO-style LRTB edge weights
+        derived from the 5x5 packed depth grid, neighbour symmetrisation,
+        leak term and sharp 1.2 centre weight; keeps count in B);
      4. full-res depth-aware bilinear upsample + alpha-preserving multiply
         blend into the engine HDR target before DOF/bloom/tonemap run.
    HDR alpha (the engine's 1/W depth encoding for DOF/motion blur) is kept
@@ -919,10 +922,11 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     if (!s.loggedActive) {
         s.loggedActive = true;
         Log(EE_LEVEL_INFO, "display: D3D10 GTAO active: quarter-res horizon "
-            "AO + temporal resolve at %ux%u (mask %ux%u + phase-cancel "
-            "depth-aware blur; raw R24 depth; radius=%.0fcm bias=%.1f "
-            "strength=%.2f steps=%d slices=%d fade=%.0f..%.0f; HDR pre-post "
-            "multiply blend, scene alpha preserved)",
+            "AO + temporal resolve at %ux%u (mask %ux%u + edge-aware 5x5 "
+            "denoise, Hilbert64+R2 noise, edge-weighted normals; raw R24 "
+            "depth; radius=%.0fcm bias=%.1f strength=%.2f steps=%d slices=%d "
+            "fade=%.0f..%.0f; HDR pre-post multiply blend, scene alpha "
+            "preserved)",
             s.width, s.height, s.aoWidth, s.aoHeight, radius, bias, strength,
             steps, slices, fadeStart, fadeEnd);
     }

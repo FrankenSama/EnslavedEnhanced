@@ -1,9 +1,18 @@
-/* Enslaved Enhanced - D3D10 GTAO quarter-res depth-aware bilateral blur
-   (F-299). Smooths the per-pixel rotation/jitter noise in the AO mask with
-   a 5x5 Gaussian while preserving depth discontinuities. The input is the
-   packed RGBA16F mask (R = AO visibility, G = linear view depth / 10000), so
-   one texture load per tap supplies both AO and depth; the output keeps the
-   same packed layout for the depth-aware upsample in the apply pass. */
+/* Enslaved Enhanced - D3D10 GTAO quarter-res edge-aware 5x5 denoise (F-299, F-319).
+   Replaces the depth-only [1,2,2,2,1] bilateral blur with XeGTAO's 5x5
+   edge-aware denoise (packed-edge equivalent) adapted to ps_4_0: per-pixel
+   LRTB edge weights are derived on the fly from the 5x5 packed depth grid
+   (one RGBA16F load supplies AO, depth W/10000 and temporal count), then
+   symmetrised against the neighbours' edge weights, softened by the
+   leak term, and combined with 0.85-weighted corner terms and the XeGTAO
+   DenoiseBlurBeta sharp centre weight 1.2. The edge denominator uses the
+   quarter-res grid spacing (~4 full-res pixels) so a slope has the same edge
+   weight it would have at full resolution. Output keeps the packed
+   RGBA16F layout for the depth-aware upsample in the apply pass.
+
+   Edge weighting/denoise formula adapted from XeGTAO
+   (https://github.com/GameTechDev/XeGTAO), Copyright (C) 2016-2021 Intel
+   Corporation, MIT License (full notice in ee_gtao_common.hlsl). */
 
 #include "ee_gtao_common.hlsl"
 
@@ -13,41 +22,83 @@ float4 BlurMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     int2 mp = int2(pos.xy);
     int2 asize = max(int2(EE_GTAO2.zw), int2(1, 1));
-    float4 center = AOMaskTex.Load(int3(clamp(mp, int2(0, 0), asize - 1), 0));
-    float wC = center.y * 10000.0;
-    float depthTol = max(6.0, wC * 0.03);
-    /* [1,2,2,2,1] instead of a Gaussian [1,4,6,4,1]: folded over the 4x4
-       Bayer dither period every phase of the mask gets exactly weight 1/16
-       per axis pair (offsets -2/+2 land on the same phase, so they together
-       equal the weight of offsets -1, 0 and +1). A 1-4-6-4-1 kernel gives
-       phases weights 2/16..6/16 and leaves a visible 16-pixel repeating
-       grid; this kernel cancels any 4-periodic dither pattern on smooth
-       surfaces. The temporal resolve cleans the remaining edge residual. */
-    const float kWeight[5] = { 1.0, 2.0, 2.0, 2.0, 1.0 };
-    float sum = 0.0;
-    float weightSum = 0.0;
+    int2 dsize = max(int2(EE_GTAO2.xy), int2(1, 1));
+    float spacingX = float(dsize.x) / max(float(asize.x), 1.0);
+    float spacingY = float(dsize.y) / max(float(asize.y), 1.0);
+
+    float aoGrid[5][5];
+    float zGrid[5][5];
+    float countC = 0.0;
+    float depthC = 0.0;
     [unroll]
-    for (int oy = -2; oy <= 2; ++oy)
+    for (int gy = 0; gy < 5; ++gy)
     {
         [unroll]
-        for (int ox = -2; ox <= 2; ++ox)
+        for (int gx = 0; gx < 5; ++gx)
         {
-            int2 q = clamp(mp + int2(ox, oy), int2(0, 0), asize - 1);
+            int2 q = clamp(mp + int2(gx - 2, gy - 2),
+                           int2(0, 0), asize - 1);
             float4 tap = AOMaskTex.Load(int3(q, 0));
-            float wq = tap.y * 10000.0;
-            float diff = abs(wq - wC);
-            if (diff > depthTol * 3.0)
-                continue;
-            float r = diff / depthTol;
-            float spatial = kWeight[ox + 2] * kWeight[oy + 2];
-            float wgt = spatial / (1.0 + r * r);
-            sum += tap.x * wgt;
-            weightSum += wgt;
+            aoGrid[gy][gx] = tap.x;
+            zGrid[gy][gx] = tap.y * 10000.0;
+            if (gx == 2 && gy == 2)
+            {
+                depthC = tap.y;
+                countC = tap.z;
+            }
         }
     }
-    float ao = (weightSum > 1e-5) ? saturate(sum / weightSum) : 1.0;
-    /* Keep the temporal accumulation count in B (unused by the apply
-       pass except for GTAODebug=4) so the history count can be inspected
-       on screen without another target. */
-    return float4(ao, center.y, center.z, 1.0);
+
+    /* LRTB edge weights for the centre and its four cardinal neighbours
+       (all their depth taps lie inside the 5x5 grid). */
+    float4 eC = GTAOEdgeWeights(zGrid[2][2], zGrid[2][1], zGrid[2][3],
+                                zGrid[1][2], zGrid[3][2],
+                                spacingX, spacingY);
+    float4 eL = GTAOEdgeWeights(zGrid[2][1], zGrid[2][0], zGrid[2][2],
+                                zGrid[1][1], zGrid[3][1],
+                                spacingX, spacingY);
+    float4 eR = GTAOEdgeWeights(zGrid[2][3], zGrid[2][2], zGrid[2][4],
+                                zGrid[1][3], zGrid[3][3],
+                                spacingX, spacingY);
+    float4 eT = GTAOEdgeWeights(zGrid[1][2], zGrid[1][1], zGrid[1][3],
+                                zGrid[0][2], zGrid[2][2],
+                                spacingX, spacingY);
+    float4 eB = GTAOEdgeWeights(zGrid[3][2], zGrid[3][1], zGrid[3][3],
+                                zGrid[2][2], zGrid[4][2],
+                                spacingX, spacingY);
+
+    /* Edge symmetrisation: a left edge on the right pixel must agree with
+       the right edge on the left pixel, etc. */
+    eC *= float4(eL.y, eR.x, eT.w, eB.z);
+
+    /* Leak term: when three or four edges are present the pixel is nearly
+       isolated, so allow a little AO to leak from neighbours (reduces
+       spatial/temporal aliasing). */
+    float edginess = (saturate(4.0 - 2.5 - dot(eC, float4(1, 1, 1, 1))) /
+                     (4.0 - 2.5)) * 0.5;
+    eC = saturate(eC + edginess);
+
+    const float diagWeight = 0.85 * 0.5;
+    float wTL = diagWeight * (eC.x * eL.z + eC.z * eT.x);
+    float wTR = diagWeight * (eC.z * eT.y + eC.y * eR.z);
+    float wBL = diagWeight * (eC.w * eB.x + eC.x * eL.w);
+    float wBR = diagWeight * (eC.y * eR.w + eC.w * eB.y);
+
+    /* XeGTAO DenoiseBlurBeta (sharp / 1 pass): 1.2 centre weight. */
+    const float blurAmount = 1.2;
+    float sumWeight = blurAmount;
+    float sum = aoGrid[2][2] * sumWeight;
+    sum += aoGrid[2][1] * eC.x; sumWeight += eC.x;
+    sum += aoGrid[2][3] * eC.y; sumWeight += eC.y;
+    sum += aoGrid[1][2] * eC.z; sumWeight += eC.z;
+    sum += aoGrid[3][2] * eC.w; sumWeight += eC.w;
+    sum += aoGrid[1][1] * wTL; sumWeight += wTL;
+    sum += aoGrid[1][3] * wTR; sumWeight += wTR;
+    sum += aoGrid[3][1] * wBL; sumWeight += wBL;
+    sum += aoGrid[3][3] * wBR; sumWeight += wBR;
+
+    float ao = (sumWeight > 1e-5) ? saturate(sum / sumWeight) : 1.0;
+    /* Keep the temporal accumulation count in B (GTAODebug=4) and the packed
+       depth in G; A is unused. */
+    return float4(ao, depthC, countC, 1.0);
 }
