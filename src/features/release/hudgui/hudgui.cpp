@@ -1786,7 +1786,7 @@ void DrawVisualsPage() {
     SectionHeader(Tr("Texture"));
     RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
-    Hint(Tr("Negative values sample higher-resolution mips for sharper textures; 0 = the game's default."));
+    Hint(Tr("Negative values sample higher-resolution mips for sharper textures, but can shimmer at a distance in motion; 0 = the game's default. SSAA reduces shimmer."));
 
     SectionHeader(Tr("Models"));
     RowSliderInt(Tr("Model LOD bias"), &g_visualValues.modelLodBias, -3, 3, "%d",
