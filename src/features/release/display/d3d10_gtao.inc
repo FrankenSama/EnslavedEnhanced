@@ -52,6 +52,7 @@ struct D3D10GTAOState {
     bool loggedActive;
     bool loggedUnsupported;
     bool loggedMsaaSkip;
+    bool loggedDepthDiag;
     UINT width;
     UINT height;
     DXGI_FORMAT format;
@@ -224,6 +225,7 @@ void ReleaseD3D10GTAOAll() {
     s.loggedActive = false;
     s.loggedUnsupported = false;
     s.loggedMsaaSkip = false;
+    s.loggedDepthDiag = false;
     g_d3d10GTAOViewProjValid = false;
 }
 
@@ -472,8 +474,14 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
         return s.depthSrcSrv;
     }
     ID3D10Texture2D* tex = NULL;
-    if (FAILED(res->QueryInterface(__uuidof(ID3D10Texture2D), (void**)&tex)) ||
-        !tex) {
+    const HRESULT hrQi =
+        res->QueryInterface(__uuidof(ID3D10Texture2D), (void**)&tex);
+    if (FAILED(hrQi) || !tex) {
+        if (!s.loggedDepthDiag) {
+            s.loggedDepthDiag = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: depth resource QI "
+                "ID3D10Texture2D failed hr=0x%08X", (unsigned)hrQi);
+        }
         res->Release();
         return NULL;
     }
@@ -482,21 +490,39 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
     tex->GetDesc(&desc);
     tex->Release();
     if (desc.SampleDesc.Count != 1) {
+        if (!s.loggedDepthDiag) {
+            s.loggedDepthDiag = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: depth resource %ux%u "
+                "fmt=%d sample=%ux%u is multisampled; AO skipped",
+                desc.Width, desc.Height, (int)desc.Format,
+                desc.SampleDesc.Count, desc.SampleDesc.Quality);
+        }
         res->Release();
         return NULL;
     }
     DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
     if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
-        desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+        desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+        desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT) {
         srvFmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     } else if (desc.Format == DXGI_FORMAT_R32_TYPELESS ||
-               desc.Format == DXGI_FORMAT_R32_FLOAT) {
+               desc.Format == DXGI_FORMAT_R32_FLOAT ||
+               desc.Format == DXGI_FORMAT_D32_FLOAT) {
         srvFmt = DXGI_FORMAT_R32_FLOAT;
     } else if (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
-               desc.Format == DXGI_FORMAT_R16_UNORM) {
+               desc.Format == DXGI_FORMAT_R16_UNORM ||
+               desc.Format == DXGI_FORMAT_D16_UNORM) {
         srvFmt = DXGI_FORMAT_R16_UNORM;
     }
     if (srvFmt == DXGI_FORMAT_UNKNOWN) {
+        if (!s.loggedDepthDiag) {
+            s.loggedDepthDiag = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: unsupported depth "
+                "resource %ux%u fmt=%d sample=%ux%u bind=0x%X; AO skipped",
+                desc.Width, desc.Height, (int)desc.Format,
+                desc.SampleDesc.Count, desc.SampleDesc.Quality,
+                desc.BindFlags);
+        }
         res->Release();
         return NULL;
     }
@@ -507,8 +533,17 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
     sd.Texture2D.MostDetailedMip = 0;
     sd.Texture2D.MipLevels = 1;
     ID3D10ShaderResourceView* srv = NULL;
-    if (FAILED(entry->device->CreateShaderResourceView(res, &sd, &srv)) ||
-        !srv) {
+    const HRESULT hrSrv =
+        entry->device->CreateShaderResourceView(res, &sd, &srv);
+    if (FAILED(hrSrv) || !srv) {
+        if (!s.loggedDepthDiag) {
+            s.loggedDepthDiag = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 GTAO: depth SRV creation "
+                "failed hr=0x%08X (%ux%u resource fmt=%d bind=0x%X -> srv "
+                "fmt=%d sample=%ux%u); AO skipped", (unsigned)hrSrv,
+                desc.Width, desc.Height, (int)desc.Format, desc.BindFlags,
+                (int)srvFmt, desc.SampleDesc.Count, desc.SampleDesc.Quality);
+        }
         res->Release();
         return NULL;
     }

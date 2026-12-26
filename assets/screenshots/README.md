@@ -25,7 +25,7 @@ Specular AA (cropped on the area where the effect shows, not the whole frame) ar
 | [`05-before-after-hud-fix.jpg`](05-before-after-hud-fix.jpg) | HUD FIXES OFF | HUD FIXES ON | Stock D3D10 HUD path (`D3D10HudFix=0`, bars blown out, icons washed away) vs the fixed LDR HUD overlay (default). Still version of `assets/hud-compare.gif`. |
 | [`06-before-after-smaa.jpg`](06-before-after-smaa.jpg) | SMAA OFF | SMAA ON | SMAA 1x post-AA off vs on (Chapter 3 forest, HUD hidden). Live toggle. |
 | [`07-before-after-msaa.jpg`](07-before-after-msaa.jpg) | MSAA OFF | MSAA 4X | Native D3D10 MSAA Off (1x) vs 4x (Chapter 3 forest; SMAA and GTAO off so only geometric edges differ). Applies on launch. |
-| [`08-before-after-gtao.jpg`](08-before-after-gtao.jpg) | GTAO OFF | GTAO ON | GTAO off vs on at the default 100% strength (Chapter 3 forest, frozen camera, HUD hidden). Deliberately subtle; a 200% boosted reference frame is in `4k/gtao-on-200-boosted.jpg`. |
+| [`08-before-after-gtao.jpg`](08-before-after-gtao.jpg) | GTAO OFF | GTAO ON | GTAO off vs on at the default 100% strength (Chapter 3 forest, frozen camera, HUD hidden, fixed F-317 build). Contact occlusion darkens grass bases, ferns, debris and the character; a 200% boosted reference frame is in `4k/gtao-on-200-boosted.jpg`. |
 | [`09-before-after-pcss.jpg`](09-before-after-pcss.jpg) | PCSS OFF | PCSS ON | Fixed 10-texel PCF vs contact-hardening PCSS (Chapter 5 overlook, matched camera). Subtle in a still; clearest on long shadows and in motion. |
 | [`10-before-after-material-lighting.jpg`](10-before-after-material-lighting.jpg) | MATERIAL LIGHTING CLASSIC | MATERIAL LIGHTING ENHANCED | All three material lighting presets Classic vs Enhanced (Chapter 5 overlook, matched camera). |
 | [`11-before-after-skin-wrap.jpg`](11-before-after-skin-wrap.jpg) | SKIN WRAP CLASSIC | SKIN WRAP ENHANCED | Skin wrap preset alone (Enhanced 0.65): wrapped light past the terminator on PHONG materials. |
@@ -49,7 +49,7 @@ Specular AA (cropped on the area where the effect shows, not the whole frame) ar
 | [`hud-fix-off.jpg`](4k/hud-fix-off.jpg) / [`hud-fix-on.jpg`](4k/hud-fix-on.jpg) | Stock overbright HUD (`D3D10HudFix=0`) vs fixed HUD (default) |
 | [`smaa-off.jpg`](4k/smaa-off.jpg) / [`smaa-on.jpg`](4k/smaa-on.jpg) | SMAA 1x off vs on (Chapter 3) |
 | [`msaa-1x.jpg`](4k/msaa-1x.jpg) / [`msaa-4x.jpg`](4k/msaa-4x.jpg) | Native D3D10 MSAA Off (1x) vs 4x (SMAA off, GTAO off) |
-| [`gtao-off.jpg`](4k/gtao-off.jpg), [`gtao-on-default.jpg`](4k/gtao-on-default.jpg), [`gtao-on-200-boosted.jpg`](4k/gtao-on-200-boosted.jpg) | GTAO off, on at default 100%, and at 200% strength (boosted only to make the darkening easy to see) |
+| [`gtao-off.jpg`](4k/gtao-off.jpg), [`gtao-on-default.jpg`](4k/gtao-on-default.jpg), [`gtao-on-200-boosted.jpg`](4k/gtao-on-200-boosted.jpg) | GTAO off, on at default 100%, and at 200% strength (boosted only to make the darkening easy to see); fixed F-317 build |
 | [`pcss-off.jpg`](4k/pcss-off.jpg) / [`pcss-on.jpg`](4k/pcss-on.jpg) | PCSS off (fixed PCF) vs on (Chapter 5 overlook, matched camera) |
 | [`material-classic.jpg`](4k/material-classic.jpg) / [`material-enhanced.jpg`](4k/material-enhanced.jpg) | Material lighting Classic vs all three presets Enhanced (Chapter 5 overlook) |
 | [`foliage-backlight-classic.jpg`](4k/foliage-backlight-classic.jpg) / [`foliage-backlight-enhanced.jpg`](4k/foliage-backlight-enhanced.jpg) | Foliage backlight Classic vs Enhanced (rotated Chapter 5 view) |
@@ -79,15 +79,15 @@ Each side-by-side image above is also split into its two original 1920x1080 fram
 ### Zoom detail comparisons (`assets/screenshots/zoom/`)
 
 Close-up crops framed on the area where the effect actually shows (left = off/classic, right = on/enhanced,
-same corner labels; 3840x1080 JPEGs at quality 94 / 4:4:4). All are cropped from the same 4K captures
-listed above except GTAO, which uses owner-supplied older-build reference captures (see caveats). Each
+same corner labels; 3840x1080 JPEGs at quality 94 / 4:4:4). All are cropped from 4K captures of the same
+fixed F-317 build (GTAO from the Chapter 3 forest capture of the fixed build). Each
 pair is also split into two individual 1920x1080 crops in [`zoom/individual/`](zoom/individual/).
 
 | Zoom pair | Source crop (4K pixels) | What the zoom shows |
 |---|---|---|
 | [`smaa-zoom.jpg`](zoom/smaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Crane lattice, traffic light, roofline, chain-link fence and leaves: jagged geometry vs SMAA 1x smoothed edges. |
 | [`msaa-zoom.jpg`](zoom/msaa-zoom.jpg) | 1920x1080 at 1:1 (x1920-3840, y100-1180) | Same static geometry with SMAA/GTAO off: geometric aliasing vs native 4x MSAA. |
-| [`gtao-zoom.jpg`](zoom/gtao-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Character, grass tufts, ferns and ruins: off vs on GTAO contact occlusion (darker grass bases, foliage, creases and debris). **Older-build reference captures** (owner-supplied `off.png` / `on_final.png`), see caveats. |
+| [`gtao-zoom.jpg`](zoom/gtao-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Character, grass tufts, ferns and ruins: off vs on GTAO contact occlusion (darker grass bases, foliage, creases and debris). Chapter 3 forest, HUD hidden, frozen camera, fixed F-317 build. |
 | [`pcss-zoom.jpg`](zoom/pcss-zoom.jpg) | 1280x720 scaled 1.5x (x450-1730, y1440-2160) | Monkey's cast shadow on the overlook stone, boots and railing base: fixed 10-texel PCF vs contact-hardening PCSS penumbra. |
 | [`material-lighting-zoom.jpg`](zoom/material-lighting-zoom.jpg) | 1920x1080 at 1:1 (x900-2820, y600-1680) | Torso/skin wrap, sash, bracer and the blue water-orb glow: all three material presets Classic vs Enhanced. |
 | [`skin-wrap-zoom.jpg`](zoom/skin-wrap-zoom.jpg) | 1280x720 scaled 1.5x (x1240-2520, y600-1320) | Back, shoulder and arm skin: Classic vs wrapped Enhanced light past the terminator. |
@@ -100,7 +100,7 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 |---|---|---|
 | SMAA 1x | [`smaa-off.jpg`](zoom/individual/smaa-off.jpg) - SMAA OFF | [`smaa-on.jpg`](zoom/individual/smaa-on.jpg) - SMAA ON |
 | Native MSAA | [`msaa-off.jpg`](zoom/individual/msaa-off.jpg) - MSAA OFF | [`msaa-4x.jpg`](zoom/individual/msaa-4x.jpg) - MSAA 4X |
-| GTAO (older-build reference) | [`gtao-off.jpg`](zoom/individual/gtao-off.jpg) - GTAO OFF | [`gtao-on.jpg`](zoom/individual/gtao-on.jpg) - GTAO ON |
+| GTAO | [`gtao-off.jpg`](zoom/individual/gtao-off.jpg) - GTAO OFF | [`gtao-on.jpg`](zoom/individual/gtao-on.jpg) - GTAO ON |
 | PCSS | [`pcss-off.jpg`](zoom/individual/pcss-off.jpg) - PCSS OFF | [`pcss-on.jpg`](zoom/individual/pcss-on.jpg) - PCSS ON |
 | Material lighting | [`material-lighting-classic.jpg`](zoom/individual/material-lighting-classic.jpg) - MATERIAL LIGHTING CLASSIC | [`material-lighting-enhanced.jpg`](zoom/individual/material-lighting-enhanced.jpg) - MATERIAL LIGHTING ENHANCED |
 | Skin wrap | [`skin-wrap-classic.jpg`](zoom/individual/skin-wrap-classic.jpg) - SKIN WRAP CLASSIC | [`skin-wrap-enhanced.jpg`](zoom/individual/skin-wrap-enhanced.jpg) - SKIN WRAP ENHANCED |
@@ -110,19 +110,14 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 ## Capture notes and honest caveats
 
 - **Camera/world**: live-toggle pairs (SMAA, GTAO, PCSS, material presets, Specular AA) were captured
-  with the camera and world time frozen so the same view could be compared. The shipped GTAO default
-  is `GTAOStrength=1.0` (the owner's tuned file uses `0.75`).
-- **GTAO status / reference zoom**: the current-build GTAO captures in this gallery (`08-before-after-gtao.jpg`,
-  `individual/08-gtao-*.jpg`, `4k/gtao-*.jpg`) were taken while the F-314 D3D10 build was logging
-  `display: D3D10 GTAO: raw depth resource is not supported/single-sample; AO skipped` - i.e. GTAO did
-  not run in those runs, so they currently show no real AO difference (the 200% 4K frame was a boosted
-  capture from the same skipped state and should not be used as a GTAO showcase). The zoom pair
-  `zoom/gtao-zoom.jpg` and its `zoom/individual/gtao-off.jpg` / `gtao-on.jpg` crops therefore use the
-  owner-supplied 4K reference captures of an **older build where GTAO ran** (`off.png`
-  `C4AD2B91D0DFDBF8` / `on_final.png` `B34FBF2F54488756`, copied to
-  `research/artifacts/showcase-screenshots-20261225/gtao/ref/`). They show the intended GTAO look:
-  clear contact darkening on grass tufts, ferns, character creases and debris (along with the older
-  build's tonemapping). Fixing GTAO on the current D3D10 build is a separate follow-up.
+  with the camera and world time frozen so the same view could be compared.
+- **GTAO**: off vs on at the default 100% strength (shipped default `GTAOStrength=1.0`; the owner's tuned
+  file uses `0.75`). The 200% 4K frame is labelled and shown only so the contact darkening is easy to see;
+  200% is not a shipped default. GTAO is off by default, live-togglable, and skipped while MSAA is
+  2x/4x/8x (raw 1x depth only). All GTAO gallery frames (pair, individual frames, 4K stills and zoom)
+  were captured on the fixed F-317 build (Chapter 3 forest, `Ch3_Down34th` test save, HUD hidden, frozen
+  camera). Earlier F-314 captures had GTAO skipped because the engine's depth resource was not
+  sampleable under DXVK; F-317 fixed that (evidence in `research/artifacts/gtao-fix-20261226/`).
 - **Specular AA**: the comparison uses the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512`
   setting so the Classic vs Toksvig difference is visible; the shipped defaults are 0.5 / 64 and the
   F10 row switches Classic / Toksvig live. Frames captured at the default setting are in the raw
@@ -137,8 +132,7 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
   those pairs come from separate launches of the same save, while the other pairs are live toggles.
 - **Water reflections**: the every-frame 1024 target vs stock 256/cached difference is subtle in a
   still; it is clearest in motion. Both frames also benefit from the near-plane clipping fix.
-- **Zoom crops**: the `zoom/` images are crops from the same 4K captures listed above (GTAO excepted -
-  older-build reference captures), not new runs. Native
+- **Zoom crops**: the `zoom/` images are crops from 4K captures of the same build, not new runs. Native
   1920x1080 crops are 1:1 pixels from the 4K source; the 1280x720 crops are scaled 1.5x with Lanczos to
   1920x1080 (still 3x zoom relative to a 1080p full frame). Corner labels are the same 38 px boxes as the
   comparison frames. Crop regions are listed in the table.

@@ -195,6 +195,12 @@ typedef HRESULT (STDMETHODCALLTYPE *CreateSamplerState10Fn)(
 typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetView10Fn)(
     ID3D10Device*, ID3D10Resource*, const D3D10_RENDER_TARGET_VIEW_DESC*,
     ID3D10RenderTargetView**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateTexture2D10Fn)(
+    ID3D10Device*, const D3D10_TEXTURE2D_DESC*, const D3D10_SUBRESOURCE_DATA*,
+    ID3D10Texture2D**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateDepthStencilView10Fn)(
+    ID3D10Device*, ID3D10Resource*, const D3D10_DEPTH_STENCIL_VIEW_DESC*,
+    ID3D10DepthStencilView**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateVertexShader10Fn)(
     ID3D10Device*, const void*, SIZE_T, ID3D10VertexShader**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateGeometryShader10Fn)(
@@ -231,7 +237,9 @@ const int kVtable10ClearDepthStencilView     = 36;
 const int kVtable10CheckMultisampleQualityLevels = 91;
 const int kVtable10CreateRasterizerState     = 85;
 const int kVtable10CreateSamplerState        = 86;
+const int kVtable10CreateTexture2D           = 73;
 const int kVtable10CreateRenderTargetView    = 76;
+const int kVtable10CreateDepthStencilView    = 77;
 const int kVtable10CreateVertexShader        = 79;
 const int kVtable10CreateGeometryShader      = 80;
 const int kVtable10CreatePixelShader         = 82;
@@ -259,6 +267,8 @@ DrawInstanced10Fn g_realD3D10DrawInstanced = NULL;
 CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 CreateSamplerState10Fn g_realD3D10CreateSamplerState = NULL;
 CreateRenderTargetView10Fn g_realD3D10CreateRenderTargetView = NULL;
+CreateTexture2D10Fn g_realD3D10CreateTexture2D = NULL;
+CreateDepthStencilView10Fn g_realD3D10CreateDepthStencilView = NULL;
 CreateVertexShader10Fn g_realD3D10CreateVertexShader = NULL;
 CreateGeometryShader10Fn g_realD3D10CreateGeometryShader = NULL;
 CreatePixelShader10Fn g_realD3D10CreatePixelShader = NULL;
@@ -324,6 +334,8 @@ struct D3D10DeviceEntry {
     CheckMultisampleQualityLevels10Fn checkMsaa;
     CreateSamplerState10Fn createSamplerState;
     CreateRenderTargetView10Fn createRenderTargetView;
+    CreateTexture2D10Fn createTexture2D;
+    CreateDepthStencilView10Fn createDepthStencilView;
     CreateVertexShader10Fn createVertexShader;
     CreateGeometryShader10Fn createGeometryShader;
     CreatePixelShader10Fn createPixelShader;
@@ -3205,6 +3217,136 @@ HRESULT STDMETHODCALLTYPE D3D10CreateRenderTargetViewDetour(
     return real(device, resource, use, view);
 }
 
+/* ---- D3D10 depth-resource interop for GTAO (F-317) ------------------------
+   The engine's D3D10 renderer creates its depth-stencil textures with typed
+   formats and without D3D10_BIND_SHADER_RESOURCE (the main scene depth is
+   DXGI_FORMAT_D24_UNORM_S8_UINT, bind 0x40 only). DXVK rejects every
+   shader-resource view on such a resource with E_INVALIDARG, so the GTAO
+   raw-depth SRV failed and AO was skipped on the normal ReShade-disabled
+   launch path. Create depth-stencil textures with the matching TYPELESS
+   format plus D3D10_BIND_SHADER_RESOURCE (single-sample only) and translate
+   default/typeless DSV descriptors back to the typed format: depth rendering
+   is unchanged and GTAO can sample the depth as R24_UNORM_X8_TYPELESS. */
+bool D3D10DepthTypedToTypeless(DXGI_FORMAT format, DXGI_FORMAT* typeless) {
+    switch (format) {
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        *typeless = DXGI_FORMAT_R24G8_TYPELESS;
+        return true;
+    case DXGI_FORMAT_D32_FLOAT:
+        *typeless = DXGI_FORMAT_R32_TYPELESS;
+        return true;
+    case DXGI_FORMAT_D16_UNORM:
+        *typeless = DXGI_FORMAT_R16_TYPELESS;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool D3D10DepthTypelessToTyped(DXGI_FORMAT format, DXGI_FORMAT* typed) {
+    switch (format) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+        *typed = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        return true;
+    case DXGI_FORMAT_R32_TYPELESS:
+        *typed = DXGI_FORMAT_D32_FLOAT;
+        return true;
+    case DXGI_FORMAT_R16_TYPELESS:
+        *typed = DXGI_FORMAT_D16_UNORM;
+        return true;
+    default:
+        return false;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
+    ID3D10Device* device, const D3D10_TEXTURE2D_DESC* desc,
+    const D3D10_SUBRESOURCE_DATA* data, ID3D10Texture2D** texture) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    CreateTexture2D10Fn real = (entry && entry->createTexture2D)
+        ? entry->createTexture2D : g_realD3D10CreateTexture2D;
+    if (!real) {
+        return E_FAIL;
+    }
+    D3D10_TEXTURE2D_DESC adjusted;
+    const D3D10_TEXTURE2D_DESC* use = desc;
+    if (desc && (desc->BindFlags & D3D10_BIND_DEPTH_STENCIL) != 0) {
+        DXGI_FORMAT typeless = DXGI_FORMAT_UNKNOWN;
+        bool changed = false;
+        adjusted = *desc;
+        if (D3D10DepthTypedToTypeless(desc->Format, &typeless)) {
+            adjusted.Format = typeless;
+            changed = true;
+        }
+        /* DXVK rejects shader-resource views on depth textures that were not
+           created with D3D10_BIND_SHADER_RESOURCE; add it for single-sample
+           depth targets so GTAO can bind the raw depth (MSAA depth targets
+           never run GTAO and are left without the SRV flag). */
+        if (desc->SampleDesc.Count == 1 &&
+            (adjusted.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+             adjusted.Format == DXGI_FORMAT_R32_TYPELESS ||
+             adjusted.Format == DXGI_FORMAT_R16_TYPELESS) &&
+            (adjusted.BindFlags & D3D10_BIND_SHADER_RESOURCE) == 0) {
+            adjusted.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
+            changed = true;
+        }
+        if (changed) {
+            use = &adjusted;
+            static bool loggedDepthRewrite = false;
+            if (!loggedDepthRewrite) {
+                loggedDepthRewrite = true;
+                Log(EE_LEVEL_INFO, "display: D3D10 depth resource: fmt %d -> "
+                    "%d, bind 0x%X -> 0x%X for GTAO raw-depth sampling "
+                    "(%ux%u, %ux MSAA)", (int)desc->Format,
+                    (int)adjusted.Format, desc->BindFlags, adjusted.BindFlags,
+                    desc->Width, desc->Height, desc->SampleDesc.Count);
+            }
+        }
+    }
+    return real(device, use, data, texture);
+}
+
+HRESULT STDMETHODCALLTYPE D3D10CreateDepthStencilViewDetour(
+    ID3D10Device* device, ID3D10Resource* resource,
+    const D3D10_DEPTH_STENCIL_VIEW_DESC* desc,
+    ID3D10DepthStencilView** view) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    CreateDepthStencilView10Fn real = (entry && entry->createDepthStencilView)
+        ? entry->createDepthStencilView : g_realD3D10CreateDepthStencilView;
+    if (!real) {
+        return E_FAIL;
+    }
+    D3D10_DEPTH_STENCIL_VIEW_DESC adjusted;
+    const D3D10_DEPTH_STENCIL_VIEW_DESC* use = desc;
+    if (resource && !g_inD3D10InternalCall) {
+        ID3D10Texture2D* tex = NULL;
+        if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D10Texture2D),
+                                               (void**)&tex)) && tex) {
+            D3D10_TEXTURE2D_DESC td;
+            ZeroMemory(&td, sizeof(td));
+            tex->GetDesc(&td);
+            tex->Release();
+            DXGI_FORMAT typed = DXGI_FORMAT_UNKNOWN;
+            if (D3D10DepthTypelessToTyped(td.Format, &typed)) {
+                if (!desc) {
+                    ZeroMemory(&adjusted, sizeof(adjusted));
+                    adjusted.Format = typed;
+                    adjusted.ViewDimension = (td.SampleDesc.Count > 1)
+                        ? D3D10_DSV_DIMENSION_TEXTURE2DMS
+                        : D3D10_DSV_DIMENSION_TEXTURE2D;
+                    use = &adjusted;
+                } else if (desc->Format == DXGI_FORMAT_UNKNOWN ||
+                           desc->Format == td.Format) {
+                    adjusted = *desc;
+                    adjusted.Format = typed;
+                    use = &adjusted;
+                }
+            }
+        }
+    }
+    return real(device, resource, use, view);
+}
+
 /* ---- water-reflection near-plane clip fix (F-290) ------------------------
    The engine's D3D10 rasterizer states are created with DepthClipEnable=FALSE.
    When the planar water reflection is captured, its mirrored view camera sits
@@ -3355,6 +3497,8 @@ void* g_d3d10PrevDrawInstanced = NULL;
 void* g_d3d10PrevCheckMsaa = NULL;
 void* g_d3d10PrevCreateSamplerState = NULL;
 void* g_d3d10PrevCreateRenderTargetView = NULL;
+void* g_d3d10PrevCreateTexture2D = NULL;
+void* g_d3d10PrevCreateDepthStencilView = NULL;
 void* g_d3d10PrevCreateVertexShader = NULL;
 void* g_d3d10PrevCreateGeometryShader = NULL;
 void* g_d3d10PrevCreatePixelShader = NULL;
@@ -3422,6 +3566,14 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10CreateRenderTargetViewDetour,
           &g_d3d10PrevCreateRenderTargetView,
           (void**)&entry->createRenderTargetView },
+        { kVtable10CreateTexture2D,
+          (void*)&D3D10CreateTexture2DDetour,
+          &g_d3d10PrevCreateTexture2D,
+          (void**)&entry->createTexture2D },
+        { kVtable10CreateDepthStencilView,
+          (void*)&D3D10CreateDepthStencilViewDetour,
+          &g_d3d10PrevCreateDepthStencilView,
+          (void**)&entry->createDepthStencilView },
         { kVtable10CreateVertexShader,
           (void*)&D3D10CreateVertexShaderDetour,
           &g_d3d10PrevCreateVertexShader,
@@ -3498,6 +3650,12 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevCreateRenderTargetView) {
         g_realD3D10CreateRenderTargetView = entry->createRenderTargetView;
+    }
+    if (g_d3d10PrevCreateTexture2D) {
+        g_realD3D10CreateTexture2D = entry->createTexture2D;
+    }
+    if (g_d3d10PrevCreateDepthStencilView) {
+        g_realD3D10CreateDepthStencilView = entry->createDepthStencilView;
     }
     if (g_d3d10PrevCreateVertexShader) {
         g_realD3D10CreateVertexShader = entry->createVertexShader;
