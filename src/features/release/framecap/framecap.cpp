@@ -108,6 +108,9 @@ Settings g_settings = {
    never change the value between its zero check and its division. */
 volatile bool g_capOn = false;
 volatile unsigned g_capFps = 0;
+volatile LONG g_capUpdatePending = 0;   /* guard/Bink thread -> Present thread */
+bool g_armMemoryHeaderValid = false;
+unsigned g_armMemoryHeader[8] = { 0 };
 volatile bool g_guardArmed = false;
 void* volatile g_guardCamera = NULL;
 float g_guardFov = 0.0f;          /* baseline after the arm movie */
@@ -323,7 +326,9 @@ void DisarmGuard(const char* reason) {
     g_guardCamera = NULL;
     g_guardFov = 0.0f;
     Log(EE_LEVEL_INFO, "framecap: guard released: %s", reason);
-    ApplyCapState();
+    /* ApplyCapState touches limiter/timer state owned by the Present thread;
+       the camera/Bink thread only requests the update. */
+    InterlockedExchange(&g_capUpdatePending, 1);
 }
 
 void ArmGuard(const char* movie) {
@@ -334,7 +339,7 @@ void ArmGuard(const char* movie) {
     g_guardCamera = NULL;
     g_guardFov = 0.0f;
     g_guardStart = GetTickCount();
-    ApplyCapState();
+    InterlockedExchange(&g_capUpdatePending, 1);
     Log(EE_LEVEL_INFO, "framecap: guard armed by \"%s\" - Pigsy's bomb window "
         "is capped at %u FPS until the next cutscene (timeout %us)",
         movie ? movie : "?", g_settings.guardFps, g_settings.timeoutSeconds);
@@ -344,10 +349,21 @@ void ArmGuard(const char* movie) {
 
 void* __stdcall BinkOpenDetour(const char* name, unsigned flags) {
     unsigned magic = 0;
+    bool memoryArmMatch = false;
     char path[260] = { 0 };
     if (name) {
         __try {
             magic = *(const unsigned*)name;
+            if (magic == 0x694B4942u && g_settings.softlock &&
+                g_armMemoryHeaderValid) {
+                /* The engine opens its films from memory (BIKi image, no
+                   filename). Match the arm movie's on-disk BIKi header (size,
+                   frame count, largest frame, dimensions, frame rate) so the
+                   memory-opened ReleaseClamp1.bik arms the guard too. */
+                memoryArmMatch =
+                    memcmp(name, g_armMemoryHeader,
+                           sizeof(g_armMemoryHeader)) == 0;
+            }
             if (magic != 0x694B4942u) {   /* not a memory "BIKi" blob */
                 int i = 0;
                 for (; i < (int)sizeof(path) - 1; ++i) {
@@ -382,8 +398,11 @@ void* __stdcall BinkOpenDetour(const char* name, unsigned flags) {
         }
     } else {
         Log(EE_LEVEL_INFO, "framecap: movie open (memory) first=%08X flags=%08X "
-            "-> %p", magic, flags, bink);
-        if (g_guardArmed) {
+            "-> %p%s", magic, flags, bink,
+            memoryArmMatch ? " [arm movie]" : "");
+        if (memoryArmMatch) {
+            ArmGuard("ReleaseClamp1.bik (in-memory BINK header match)");
+        } else if (g_guardArmed) {
             DisarmGuard("the next movie started");
         }
     }
@@ -554,6 +573,9 @@ void PresentBefore() {
             }
         }
         PollManualSettings();
+        if (InterlockedExchange(&g_capUpdatePending, 0)) {
+            ApplyCapState();
+        }
         LimitFrame();
 
         /* Record the interval between successive front edges (the moment the
@@ -830,6 +852,46 @@ void WriteDefaultIniIfMissing(const std::string& path) {
     CloseHandle(file);
 }
 
+bool LoadArmMovieHeader(const std::string& armMovie) {
+    char exe[MAX_PATH] = { 0 };
+    const DWORD length = GetModuleFileNameA(NULL, exe, (DWORD)sizeof(exe));
+    if (length == 0 || length >= sizeof(exe)) {
+        return false;
+    }
+    std::string dir(exe, length);
+    size_t slash = dir.find_last_of("\\/");
+    if (slash == std::string::npos) {
+        return false;
+    }
+    dir.resize(slash);
+    std::string base = armMovie;
+    slash = base.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        base = base.substr(slash + 1);
+    }
+    if (base.empty()) {
+        return false;
+    }
+    /* The exe lives in <game>\Binaries\Win32; movies sit in
+       <game>\MonkeyGame\Movies, two levels up from the exe directory. */
+    const std::string path = dir + "\\..\\..\\MonkeyGame\\Movies\\" + base;
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    unsigned char header[sizeof(g_armMemoryHeader)] = { 0 };
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, header, (DWORD)sizeof(header), &read, NULL);
+    CloseHandle(file);
+    if (!ok || read != sizeof(header)) {
+        return false;
+    }
+    memcpy(g_armMemoryHeader, header, sizeof(header));
+    return g_armMemoryHeader[0] == 0x694B4942u;   /* "BIKi" */
+}
+
 void LoadSettings(const std::string& path) {
     const char* ini = path.empty() ? NULL : path.c_str();
 
@@ -852,6 +914,17 @@ void LoadSettings(const std::string& path) {
     GetPrivateProfileStringA("Softlock", "ArmMovie", "ReleaseClamp1.bik",
                              movie, (DWORD)sizeof(movie), ini);
     g_settings.armMovie = movie[0] ? movie : "ReleaseClamp1.bik";
+    g_armMemoryHeaderValid = LoadArmMovieHeader(g_settings.armMovie);
+    if (g_armMemoryHeaderValid) {
+        Log(EE_LEVEL_INFO, "framecap: arm movie \"%s\" will also be matched "
+            "when opened from memory (BIKi header %ux%u, %u frames)",
+            g_settings.armMovie.c_str(), g_armMemoryHeader[5],
+            g_armMemoryHeader[6], g_armMemoryHeader[2]);
+    } else {
+        Log(EE_LEVEL_INFO, "framecap: arm movie \"%s\" has no readable on-disk "
+            "BIKi header; only path-opened movies can arm the guard",
+            g_settings.armMovie.c_str());
+    }
 
     char fov[64] = { 0 };
     GetPrivateProfileStringA("Softlock", "DisarmFovDelta", "2", fov,

@@ -783,7 +783,7 @@ const char* IntervalName(DWORD interval) {
    the identity: the authored horizontal FOV is kept and the taller 16:10 frame
    simply gains vertical view.
    --------------------------------------------------------------------------- */
-typedef void (__fastcall *FovGetterFn)(void*, void*, void*, void*);
+typedef void* (__fastcall *FovGetterFn)(void*, void*, void*, void*);
 
 FovGetterFn g_realFovGetter = NULL;
 float g_fovAspect = 0.0f;        /* 0 = leave the field alone */
@@ -797,7 +797,12 @@ float HorPlusFov(float base, float aspect) {
     return 2.0f * atanf(tanf(half) * aspect / sixteenNine) * 180.0f / pi;
 }
 
-void __fastcall FovGetterDetour(void* self, void* edx, void* arg1, void* arg2) {
+/* The hooked function is __fastcall with two stack arguments (ret 8): ECX
+   is the camera object holding the FOV at +0x58, the stack arguments are the
+   property/context and the output float pointer. Preserve the original's EAX
+   return value (the real body returns its output pointer in EAX). */
+void* __fastcall FovGetterDetour(void* self, void* edx, void* arg1,
+                                 void* arg2) {
     if (g_settings.enabled && g_settings.fovMode == 1 && self) {
         __try {
             float* field = (float*)((unsigned char*)self + 0x58);
@@ -848,8 +853,9 @@ void __fastcall FovGetterDetour(void* self, void* edx, void* arg1, void* arg2) {
         }
     }
     if (g_realFovGetter) {
-        g_realFovGetter(self, edx, arg1, arg2);
+        return g_realFovGetter(self, edx, arg1, arg2);
     }
+    return arg2;
 }
 
 void UpdateFovState() {
@@ -1431,6 +1437,28 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         return;
     }
 
+    /* Apply the windowed/fullscreen policy on Reset too (CreateDevice did
+       this via ApplyDisplaySettings; a Reset asking for fullscreen ignored
+       Fullscreen=0). */
+    if (g_settings.enabled) {
+        if (g_autoBorderless) {
+            if (p->Windowed != TRUE) {
+                Log(EE_LEVEL_INFO, "display: %s: %s -> windowed (borderless "
+                    "fallback for a fullscreen mode this display does not have)",
+                    where, p->Windowed ? "windowed" : "fullscreen");
+                p->Windowed = TRUE;
+            }
+        } else if (g_settings.fullscreen >= 0) {
+            const BOOL want = g_settings.fullscreen ? FALSE : TRUE;
+            if (p->Windowed != want) {
+                Log(EE_LEVEL_INFO, "display: %s: %s -> %s", where,
+                    p->Windowed ? "windowed" : "fullscreen",
+                    want ? "windowed" : "fullscreen");
+                p->Windowed = want;
+            }
+        }
+    }
+
     /* The size is pinned, but not because that protects the world - F-032
        measured the opposite. The game resizes its own render targets on the
        menu path no matter what Direct3D does, so refusing the size change
@@ -1453,23 +1481,27 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
             chain->Release();
         }
 
+        const unsigned currentOutputWidth =
+            g_outputWidth ? g_outputWidth : current.BackBufferWidth;
+        const unsigned currentOutputHeight =
+            g_outputHeight ? g_outputHeight : current.BackBufferHeight;
         if (haveCurrent &&
-            (p->BackBufferWidth != current.BackBufferWidth ||
-             p->BackBufferHeight != current.BackBufferHeight)) {
+            (p->BackBufferWidth != currentOutputWidth ||
+             p->BackBufferHeight != currentOutputHeight)) {
             Log(EE_LEVEL_WARN, "display: %s asked for %ux%u while the game is "
                 "running at %ux%u - keeping %ux%u.",
                 where, p->BackBufferWidth, p->BackBufferHeight,
-                current.BackBufferWidth, current.BackBufferHeight,
-                current.BackBufferWidth, current.BackBufferHeight);
+                currentOutputWidth, currentOutputHeight,
+                currentOutputWidth, currentOutputHeight);
             Log(EE_LEVEL_WARN, "display: the engine resized its own viewport before "
                 "asking Direct3D; the renderer is being moved back to %ux%u (F-044). "
                 "If the world loses its ground, that is the engine's own damage "
                 "(KI-014) and a checkpoint reload repairs it. If the game asked for "
                 "the desktop mode by itself, there is nothing to move and this is "
                 "routine.",
-                current.BackBufferWidth, current.BackBufferHeight);
-            p->BackBufferWidth = current.BackBufferWidth;
-            p->BackBufferHeight = current.BackBufferHeight;
+                currentOutputWidth, currentOutputHeight);
+            p->BackBufferWidth = currentOutputWidth;
+            p->BackBufferHeight = currentOutputHeight;
         }
     }
 
@@ -1537,15 +1569,15 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         }
     }
 
+    const unsigned outputWidth =
+        (p->Windowed && g_settings.width > 0) ? g_settings.width
+                                              : p->BackBufferWidth;
+    const unsigned outputHeight =
+        (p->Windowed && g_settings.height > 0) ? g_settings.height
+                                               : p->BackBufferHeight;
+    g_outputWidth = outputWidth;
+    g_outputHeight = outputHeight;
     if (p->Windowed && g_visuals.renderScale > 100) {
-        unsigned outputWidth =
-            g_settings.width > 0 ? g_settings.width
-                                : (g_outputWidth ? g_outputWidth
-                                                 : p->BackBufferWidth);
-        unsigned outputHeight =
-            g_settings.height > 0 ? g_settings.height
-                                 : (g_outputHeight ? g_outputHeight
-                                                   : p->BackBufferHeight);
         const unsigned renderWidth = ScaledRenderWidth(outputWidth);
         const unsigned renderHeight = ScaledRenderHeight(outputHeight);
         if (renderWidth != p->BackBufferWidth ||
@@ -2456,14 +2488,23 @@ LRESULT CALLBACK BorderlessWndProc(HWND window, UINT message, WPARAM wParam,
             break;
         }
 
-        case WM_NCDESTROY:
-            if (g_borderlessOriginalProc) {
-                SetWindowLongPtrA(window, GWLP_WNDPROC,
-                                  (LONG_PTR)g_borderlessOriginalProc);
+        case WM_NCDESTROY: {
+            WNDPROC original = g_borderlessOriginalProc;
+            if (original) {
+                SetWindowLongPtrA(window, GWLP_WNDPROC, (LONG_PTR)original);
             }
-            g_borderlessWindow = NULL;
-            g_borderlessOriginalProc = NULL;
+            if (g_borderlessWindow == window) {
+                g_borderlessWindow = NULL;
+                g_borderlessOriginalProc = NULL;
+            }
+            /* Pass WM_NCDESTROY to the original procedure, not DefWindowProc:
+               dropping it breaks the game's own window cleanup. */
+            if (original) {
+                return CallWindowProcA(original, window, message, wParam,
+                                       lParam);
+            }
             break;
+        }
     }
 
     if (g_borderlessOriginalProc) {
@@ -3784,7 +3825,10 @@ bool MsaaIsWorldDepth(const D3DSURFACE_DESC& desc) {
 unsigned MsaaSamples() {
     if (!g_msaaSamplesRead) {
         g_msaaSamplesRead = true;
-        unsigned want = g_visuals.msaa ? g_visuals.msaa : g_settings.msaa;
+        /* visuals.ini MSAA owns the offscreen world pair; display.ini MSAA is
+           the legacy swap-chain knob only. MSAA=0 must be able to turn the
+           world pair off even when display.ini has a swap-chain value. */
+        unsigned want = g_visuals.msaa;
         if (want != 2 && want != 4 && want != 8) {
             want = 0;
         }
@@ -3804,7 +3848,7 @@ bool MsaaLiveEnabled() {
     if (g_msaaUnavailable) {
         return false;
     }
-    const unsigned want = g_visuals.msaa ? g_visuals.msaa : g_settings.msaa;
+    const unsigned want = g_visuals.msaa;
     if (want == 0) {
         return false;
     }
@@ -4664,6 +4708,12 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
     if (SUCCEEDED(result)) {
         g_currentPixelShader = shader;
     }
+    /* The shadow-blur pass restores the engine's pixel shader while
+       g_inShadowBlur is set; that restore must not re-arm the blur (which
+       would run it again on the next draw) or inject constants. */
+    if (g_inShadowBlur) {
+        return result;
+    }
     if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
         IsPostShader(shader)) {
         /* c100 = EE_VisualParams0 (x enable, y GT7 strength, z saturation).
@@ -5263,8 +5313,10 @@ void HookDevice(IDirect3DDevice9* device) {
 
     HookMsaaHooks(device);
 
-    if (g_settings.enabled && g_settings.maxAnisotropy > 1 &&
-        vtable[kVtableSetSamplerState] != (void*)&SetSamplerStateDetour) {
+    /* Always install the sampler-state hook: MIPFILTER/LOD-bias handling must
+       work even with MaxAnisotropy<=1 and when MipBias is changed live from 0
+       to a non-zero value after startup. */
+    if (vtable[kVtableSetSamplerState] != (void*)&SetSamplerStateDetour) {
         void* previous = hook::PatchVtable(vtable, kVtableSetSamplerState,
                                            (void*)&SetSamplerStateDetour);
         if (!previous) {
@@ -5274,8 +5326,8 @@ void HookDevice(IDirect3DDevice9* device) {
                 g_realSetSamplerState = (SetSamplerStateFn)previous;
             }
             Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::SetSamplerState "
-                "hooked (real %p); anisotropy ceiling %ux", previous,
-                g_settings.maxAnisotropy);
+                "hooked (real %p); anisotropy ceiling %ux, MipBias %.2f",
+                previous, g_settings.maxAnisotropy, g_visuals.mipBias);
         }
     }
 
@@ -5375,7 +5427,13 @@ IDirect3D9* WINAPI Direct3DCreate9Detour(UINT sdkVersion) {
         Log(EE_LEVEL_ERROR, "display: Direct3DCreate9 returned null");
         return NULL;
     }
+    if (g_d3d9) {
+        g_d3d9->Release();
+    }
     g_d3d9 = direct3d;
+    /* Keep our own reference: the engine releases its Direct3D9 object, and
+       later validation/Reset paths must not call a freed interface. */
+    g_d3d9->AddRef();
     /* The device list is available now, before the engine performs its first
        viewport resize. Clamp an impossible fullscreen size here so the engine
        never rebuilds the projection and HUD from it. */
@@ -5712,6 +5770,67 @@ void LoadSettings(const std::string& path) {
         g_settings.width = 0;
         g_settings.height = 0;
     }
+
+    /* AutoResolution=1 resolves the monitor's current mode here as well as in
+       the loader. On a fresh install display.ini does not exist until this
+       plugin writes its template, so the loader's pre-load pass is a no-op;
+       resolving in-process makes first-run AutoResolution work (F-325). */
+    if (g_settings.enabled && g_settings.autoResolution) {
+        static const unsigned k169[][2] = {
+            { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 }
+        };
+        static const unsigned k1610[][2] = {
+            { 1280, 800 }, { 1920, 1200 }, { 2560, 1600 }, { 3840, 2400 }
+        };
+        static const unsigned k219[][2] = {
+            { 1680, 720 }, { 2560, 1080 }, { 3440, 1440 }, { 3840, 1600 }
+        };
+        DEVMODEA mode;
+        ZeroMemory(&mode, sizeof(mode));
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &mode) &&
+            mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0) {
+            const double aspect =
+                (double)mode.dmPelsWidth / (double)mode.dmPelsHeight;
+            const unsigned (*table)[2] = k169;
+            const char* family = "16:9";
+            if (aspect >= 2.1) {
+                table = k219;
+                family = "21:9";
+            } else if (aspect >= 1.5 && aspect < 1.7) {
+                table = k1610;
+                family = "16:10";
+            }
+            int best = 0;
+            unsigned bestHeightDiff = 0xFFFFFFFFu;
+            unsigned bestWidthDiff = 0xFFFFFFFFu;
+            for (int i = 0; i < 4; ++i) {
+                const unsigned heightDiff =
+                    table[i][1] > mode.dmPelsHeight
+                        ? table[i][1] - mode.dmPelsHeight
+                        : mode.dmPelsHeight - table[i][1];
+                const unsigned widthDiff =
+                    table[i][0] > mode.dmPelsWidth
+                        ? table[i][0] - mode.dmPelsWidth
+                        : mode.dmPelsWidth - table[i][0];
+                if (heightDiff < bestHeightDiff ||
+                    (heightDiff == bestHeightDiff &&
+                     widthDiff < bestWidthDiff)) {
+                    best = i;
+                    bestHeightDiff = heightDiff;
+                    bestWidthDiff = widthDiff;
+                }
+            }
+            g_settings.width = table[best][0];
+            g_settings.height = table[best][1];
+            Log(EE_LEVEL_INFO, "display: auto resolution: desktop %ux%u -> "
+                "%ux%u (%s)", mode.dmPelsWidth, mode.dmPelsHeight,
+                g_settings.width, g_settings.height, family);
+        } else {
+            Log(EE_LEVEL_WARN, "display: auto resolution: could not read the "
+                "desktop mode");
+        }
+    }
 }
 
 void LogSettings() {
@@ -5906,8 +6025,15 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         g_settings.width > 0 && g_settings.height > 0) {
         g_outputWidth = g_effectiveWidth;
         g_outputHeight = g_effectiveHeight;
-        g_activeWidth = ScaledRenderWidth(g_effectiveWidth);
-        g_activeHeight = ScaledRenderHeight(g_effectiveHeight);
+        if (g_settings.fullscreen == 1) {
+            /* Exclusive fullscreen never uses SSAA; seeding the scaled size
+               here would mismatch the device created below. */
+            g_activeWidth = g_effectiveWidth;
+            g_activeHeight = g_effectiveHeight;
+        } else {
+            g_activeWidth = ScaledRenderWidth(g_effectiveWidth);
+            g_activeHeight = ScaledRenderHeight(g_effectiveHeight);
+        }
         Log(EE_LEVEL_INFO, "display: engine size seeded to %ux%u before the game "
             "starts (window %ux%u, supersampling %u%% pixels), so its first viewport "
             "request is rewritten too", g_activeWidth, g_activeHeight,

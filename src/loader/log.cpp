@@ -9,8 +9,16 @@ namespace eelog {
 namespace {
 
 CRITICAL_SECTION g_lock;
+bool             g_lockReady = false;
 bool             g_ready = false;
 HANDLE           g_file  = INVALID_HANDLE_VALUE;
+
+void EnsureLock() {
+    if (!g_lockReady) {
+        InitializeCriticalSection(&g_lock);
+        g_lockReady = true;
+    }
+}
 
 /* A ceiling on the log. A plugin that logs in a loop, or a hook that calls
    itself, would otherwise write hundreds of megabytes before anyone could
@@ -40,7 +48,7 @@ void Stamp(char* out, size_t outSize) {
 } // namespace
 
 bool Open(const char* path) {
-    InitializeCriticalSection(&g_lock);
+    EnsureLock();
     g_ready = true;
 
     if (path && *path) {
@@ -64,8 +72,13 @@ bool Open(const char* path) {
 }
 
 void Close() {
+    if (!g_lockReady) {
+        return;
+    }
+    g_ready = false;
     EnterCriticalSection(&g_lock);
     if (g_file != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(g_file);
         CloseHandle(g_file);
         g_file = INVALID_HANDLE_VALUE;
     }
@@ -73,7 +86,7 @@ void Close() {
 }
 
 void Write(int level, const char* format, ...) {
-    if (!g_ready) {
+    if (!g_ready || !g_lockReady) {
         return;
     }
 

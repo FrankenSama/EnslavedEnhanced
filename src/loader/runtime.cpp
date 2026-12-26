@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <intrin.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -160,6 +161,30 @@ bool WriteWholeFile(const std::string& path, const std::string& text) {
     return ok && written == text.size();
 }
 
+/* Replaces a config beside its temp copy, retrying transient sharing
+   violations (the engine or a scanner holding the file at startup). */
+bool ReplaceConfigFileWithRetry(const std::string& config,
+                                const std::string& temp) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (ReplaceFileA(config.c_str(), temp.c_str(), NULL,
+                         REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
+            return true;
+        }
+        if (MoveFileExA(temp.c_str(), config.c_str(),
+                        MOVEFILE_REPLACE_EXISTING |
+                        MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED &&
+            err != ERROR_LOCK_VIOLATION) {
+            return false;
+        }
+        Sleep((DWORD)(15 * (attempt + 1)));
+    }
+    return false;
+}
+
 void ApplySubtitleFont(const std::string& dataDir) {
     const std::string pluginIni = dataDir + "\\plugins\\hudscale.ini";
     char name[128] = { 0 };
@@ -183,7 +208,7 @@ void ApplySubtitleFont(const std::string& dataDir) {
     bool haveDocuments = false;
     HMODULE shell = GetModuleHandleA("shell32.dll");
     if (!shell) {
-        shell = LoadLibraryA("shell32.dll");
+        shell = LoadLibraryExA("shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (shell) {
         typedef HRESULT (WINAPI *GetFolderPathAFn)(HWND, int, HANDLE, DWORD,
@@ -280,13 +305,14 @@ void ApplySubtitleFont(const std::string& dataDir) {
         SetFileAttributesA(config.c_str(),
                            originalAttributes & ~FILE_ATTRIBUTE_READONLY);
     }
-    bool replaced = WriteWholeFile(temp, text);
-    if (replaced &&
-        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
-                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
-        replaced = MoveFileExA(temp.c_str(), config.c_str(),
-                               MOVEFILE_REPLACE_EXISTING |
-                               MOVEFILE_WRITE_THROUGH) != FALSE;
+    bool replaced = false;
+    for (int attempt = 0; attempt < 4 && !replaced; ++attempt) {
+        if (WriteWholeFile(temp, text) &&
+            ReplaceConfigFileWithRetry(config, temp)) {
+            replaced = true;
+        } else {
+            Sleep((DWORD)(20 * (attempt + 1)));
+        }
     }
     if (!replaced) {
         DeleteFileA(temp.c_str());
@@ -317,7 +343,7 @@ bool FindUserMonkeyEngineIni(std::string* out) {
     bool haveDocuments = false;
     HMODULE shell = GetModuleHandleA("shell32.dll");
     if (!shell) {
-        shell = LoadLibraryA("shell32.dll");
+        shell = LoadLibraryExA("shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (shell) {
         typedef HRESULT (WINAPI *GetFolderPathAFn)(HWND, int, HANDLE, DWORD,
@@ -362,13 +388,14 @@ bool WriteUserMonkeyEngineIni(const std::string& config,
         SetFileAttributesA(config.c_str(),
                            originalAttributes & ~FILE_ATTRIBUTE_READONLY);
     }
-    bool replaced = WriteWholeFile(temp, text);
-    if (replaced &&
-        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
-                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
-        replaced = MoveFileExA(temp.c_str(), config.c_str(),
-                               MOVEFILE_REPLACE_EXISTING |
-                               MOVEFILE_WRITE_THROUGH) != FALSE;
+    bool replaced = false;
+    for (int attempt = 0; attempt < 4 && !replaced; ++attempt) {
+        if (WriteWholeFile(temp, text) &&
+            ReplaceConfigFileWithRetry(config, temp)) {
+            replaced = true;
+        } else {
+            Sleep((DWORD)(20 * (attempt + 1)));
+        }
     }
     if (!replaced) {
         DeleteFileA(temp.c_str());
@@ -1111,55 +1138,67 @@ void LoadPlugins(const std::string& dataDir) {
         return;
     }
 
-    int loaded = 0;
-    int failed = 0;
-
+    /* Deterministic order regardless of the filesystem's directory order:
+       display.asi resolves hooks before hudgui.asi installs its own, and the
+       panel expects the display/HUD plugins to be loaded first. */
+    std::vector<std::string> names;
     do {
         if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             continue;
         }
+        names.push_back(entry.cFileName);
+    } while (FindNextFileA(find, &entry));
+    FindClose(find);
+    std::sort(names.begin(), names.end(),
+              [](const std::string& a, const std::string& b) {
+                  return _stricmp(a.c_str(), b.c_str()) < 0;
+              });
 
-        const std::string path = pluginDir + "\\" + entry.cFileName;
+    int loaded = 0;
+    int failed = 0;
+
+    for (const std::string& name : names) {
+        const std::string path = pluginDir + "\\" + name;
 
         /* A .off file next to a plugin disables it without deleting it. */
         if (FileExists(path + ".off")) {
-            EE_LOG_INFO("plugins: %s skipped (.off file present)", entry.cFileName);
+            EE_LOG_INFO("plugins: %s skipped (.off file present)", name.c_str());
             continue;
         }
 
         HMODULE module = LoadLibraryA(path.c_str());
         if (!module) {
-            EE_LOG_ERROR("plugins: %s failed to load (error %lu)", entry.cFileName,
+            EE_LOG_ERROR("plugins: %s failed to load (error %lu)", name.c_str(),
                          (unsigned long)GetLastError());
             ++failed;
             continue;
         }
 
-        EE_LOG_INFO("plugins: %s loaded at %08X", entry.cFileName, (unsigned)module);
+        EE_LOG_INFO("plugins: %s loaded at %08X", name.c_str(), (unsigned)module);
 
         EEPluginInitializeFn initialize =
             (EEPluginInitializeFn)GetProcAddress(module, EE_PLUGIN_ENTRY_POINT);
         if (!initialize) {
-            EE_LOG_WARN("plugins: %s has no %s export", entry.cFileName,
-                        EE_PLUGIN_ENTRY_POINT);
-            FreeLibrary(module);
+            EE_LOG_WARN("plugins: %s has no %s export (module left loaded)",
+                        name.c_str(), EE_PLUGIN_ENTRY_POINT);
             ++failed;
             continue;
         }
 
         if (initialize(&g_api)) {
             EE_LOG_INFO("plugins: %s accepted the api (v%u, %u bytes)",
-                        entry.cFileName, (unsigned)g_api.version,
+                        name.c_str(), (unsigned)g_api.version,
                         (unsigned)g_api.size);
             ++loaded;
         } else {
-            EE_LOG_WARN("plugins: %s refused to initialise", entry.cFileName);
-            FreeLibrary(module);
+            /* Never FreeLibrary here: a plugin can install inline/vtable hooks
+               and then fail later, which would leave those hooks pointing into
+               unloaded code. The process-lifetime leak is harmless. */
+            EE_LOG_WARN("plugins: %s refused to initialise (module left loaded)",
+                        name.c_str());
             ++failed;
         }
-    } while (FindNextFileA(find, &entry));
-
-    FindClose(find);
+    }
     EE_LOG_INFO("plugins: %d loaded, %d failed", loaded, failed);
 }
 

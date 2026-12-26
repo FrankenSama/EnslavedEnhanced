@@ -26,6 +26,53 @@ bool DllNamesMatch(const char* a, const char* b) {
     return _strnicmp(a, b, lengthA) == 0;
 }
 
+bool ImageRange(uintptr_t base, const IMAGE_NT_HEADERS32* nt, uintptr_t rva,
+                size_t bytes) {
+    if (!base || !nt || bytes == 0) {
+        return false;
+    }
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    if (rva >= imageSize) {
+        return false;
+    }
+    return bytes <= imageSize - rva;
+}
+
+bool ImageAddressRange(uintptr_t base, const IMAGE_NT_HEADERS32* nt,
+                       uintptr_t address, size_t bytes) {
+    if (!nt || address < base) {
+        return false;
+    }
+    return ImageRange(base, nt, (uintptr_t)(address - base), bytes);
+}
+
+bool ReadImageString(uintptr_t base, const IMAGE_NT_HEADERS32* nt,
+                     uintptr_t rva, char* out, size_t outSize) {
+    if (!out || outSize == 0 || !ImageRange(base, nt, rva, 1)) {
+        return false;
+    }
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const char* text = (const char*)(base + rva);
+    const size_t maxBytes = imageSize - (size_t)rva;
+    size_t i = 0;
+    for (; i + 1 < outSize && i < maxBytes; ++i) {
+        out[i] = text[i];
+        if (text[i] == '\0') {
+            return true;
+        }
+    }
+    out[outSize - 1] = '\0';
+    return false;
+}
+
+bool ReadImportFunctionName(uintptr_t base, const IMAGE_NT_HEADERS32* nt,
+                            uintptr_t hintNameRva, char* out, size_t outSize) {
+    if (!ImageRange(base, nt, hintNameRva, sizeof(IMAGE_IMPORT_BY_NAME))) {
+        return false;
+    }
+    return ReadImageString(base, nt, hintNameRva + 2, out, outSize);
+}
+
 /* Walks the module's import descriptors and returns a pointer to the IAT slot
    for `functionName`, or nullptr.
 
@@ -41,22 +88,41 @@ IMAGE_THUNK_DATA32* FindIatSlot(uintptr_t moduleBase, const char* importedDll,
 
     const IMAGE_DATA_DIRECTORY& directory =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!directory.VirtualAddress || !directory.Size) {
+    if (!directory.VirtualAddress || !directory.Size ||
+        !ImageRange(moduleBase, nt, directory.VirtualAddress,
+                    sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
         return nullptr;
+    }
+
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const size_t maxDescriptors =
+        (imageSize - directory.VirtualAddress) /
+        sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    DWORD descriptorCount = directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    if (descriptorCount > maxDescriptors) {
+        descriptorCount = (DWORD)maxDescriptors;
     }
 
     IMAGE_IMPORT_DESCRIPTOR* descriptor =
         (IMAGE_IMPORT_DESCRIPTOR*)(moduleBase + directory.VirtualAddress);
-    const DWORD descriptorCount =
-        directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
 
     for (DWORD i = 0; i < descriptorCount && descriptor->Name;
          ++i, ++descriptor) {
-        const char* dllName = (const char*)(moduleBase + descriptor->Name);
+        char dllName[128];
+        if (!ReadImageString(moduleBase, nt, descriptor->Name, dllName,
+                             sizeof(dllName))) {
+            continue;
+        }
         if (!DllNamesMatch(dllName, importedDll)) {
             continue;
         }
-        if (!descriptor->OriginalFirstThunk) {
+        if (!descriptor->OriginalFirstThunk || !descriptor->FirstThunk) {
+            return nullptr;
+        }
+        if (!ImageRange(moduleBase, nt, descriptor->OriginalFirstThunk,
+                        sizeof(IMAGE_THUNK_DATA32)) ||
+            !ImageRange(moduleBase, nt, descriptor->FirstThunk,
+                        sizeof(IMAGE_THUNK_DATA32))) {
             return nullptr;
         }
 
@@ -65,13 +131,21 @@ IMAGE_THUNK_DATA32* FindIatSlot(uintptr_t moduleBase, const char* importedDll,
         IMAGE_THUNK_DATA32* slot =
             (IMAGE_THUNK_DATA32*)(moduleBase + descriptor->FirstThunk);
 
-        for (; name->u1.AddressOfData; ++name, ++slot) {
+        for (; ImageAddressRange(moduleBase, nt, (uintptr_t)name,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               ImageAddressRange(moduleBase, nt, (uintptr_t)slot,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               name->u1.AddressOfData;
+             ++name, ++slot) {
             if (name->u1.Ordinal & IMAGE_ORDINAL_FLAG32) {
                 continue;   // imported by ordinal, no name to compare
             }
-            const IMAGE_IMPORT_BY_NAME* imported =
-                (const IMAGE_IMPORT_BY_NAME*)(moduleBase + name->u1.AddressOfData);
-            if (strcmp((const char*)imported->Name, functionName) == 0) {
+            char importedName[256];
+            if (!ReadImportFunctionName(moduleBase, nt, name->u1.AddressOfData,
+                                        importedName, sizeof(importedName))) {
+                continue;
+            }
+            if (strcmp(importedName, functionName) == 0) {
                 return slot;
             }
         }
@@ -91,22 +165,41 @@ IMAGE_THUNK_DATA32* FindIatSlotOrdinal(uintptr_t moduleBase, const char* importe
 
     const IMAGE_DATA_DIRECTORY& directory =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!directory.VirtualAddress || !directory.Size) {
+    if (!directory.VirtualAddress || !directory.Size ||
+        !ImageRange(moduleBase, nt, directory.VirtualAddress,
+                    sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
         return nullptr;
+    }
+
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const size_t maxDescriptors =
+        (imageSize - directory.VirtualAddress) /
+        sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    DWORD descriptorCount = directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    if (descriptorCount > maxDescriptors) {
+        descriptorCount = (DWORD)maxDescriptors;
     }
 
     IMAGE_IMPORT_DESCRIPTOR* descriptor =
         (IMAGE_IMPORT_DESCRIPTOR*)(moduleBase + directory.VirtualAddress);
-    const DWORD descriptorCount =
-        directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
 
     for (DWORD i = 0; i < descriptorCount && descriptor->Name;
          ++i, ++descriptor) {
-        const char* dllName = (const char*)(moduleBase + descriptor->Name);
+        char dllName[128];
+        if (!ReadImageString(moduleBase, nt, descriptor->Name, dllName,
+                             sizeof(dllName))) {
+            continue;
+        }
         if (!DllNamesMatch(dllName, importedDll)) {
             continue;
         }
-        if (!descriptor->OriginalFirstThunk) {
+        if (!descriptor->OriginalFirstThunk || !descriptor->FirstThunk) {
+            return nullptr;
+        }
+        if (!ImageRange(moduleBase, nt, descriptor->OriginalFirstThunk,
+                        sizeof(IMAGE_THUNK_DATA32)) ||
+            !ImageRange(moduleBase, nt, descriptor->FirstThunk,
+                        sizeof(IMAGE_THUNK_DATA32))) {
             return nullptr;
         }
 
@@ -115,7 +208,12 @@ IMAGE_THUNK_DATA32* FindIatSlotOrdinal(uintptr_t moduleBase, const char* importe
         IMAGE_THUNK_DATA32* slot =
             (IMAGE_THUNK_DATA32*)(moduleBase + descriptor->FirstThunk);
 
-        for (; name->u1.AddressOfData; ++name, ++slot) {
+        for (; ImageAddressRange(moduleBase, nt, (uintptr_t)name,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               ImageAddressRange(moduleBase, nt, (uintptr_t)slot,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               name->u1.AddressOfData;
+             ++name, ++slot) {
             if (!(name->u1.Ordinal & IMAGE_ORDINAL_FLAG32)) {
                 continue;
             }
@@ -144,7 +242,7 @@ struct Swap {
     void*      next;        // what that hook must call
 };
 
-const int kMaxSwaps = 64;
+const int kMaxSwaps = 256;
 Swap g_swaps[kMaxSwaps];
 
 /* Short and uncontended: swaps are made on the loader thread and on the game's
@@ -243,20 +341,36 @@ IMAGE_THUNK_DATA32* FindDelayIatSlot(uintptr_t moduleBase, const char* importedD
 
     const IMAGE_DATA_DIRECTORY& directory =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
-    if (!directory.VirtualAddress || !directory.Size) {
+    if (!directory.VirtualAddress || !directory.Size ||
+        !ImageRange(moduleBase, nt, directory.VirtualAddress,
+                    sizeof(DelayLoadDescriptor))) {
         return nullptr;
+    }
+
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const size_t maxDescriptors =
+        (imageSize - directory.VirtualAddress) / sizeof(DelayLoadDescriptor);
+    DWORD descriptorCount = directory.Size / sizeof(DelayLoadDescriptor);
+    if (descriptorCount > maxDescriptors) {
+        descriptorCount = (DWORD)maxDescriptors;
     }
 
     DelayLoadDescriptor* descriptor =
         (DelayLoadDescriptor*)(moduleBase + directory.VirtualAddress);
-    const DWORD descriptorCount =
-        directory.Size / sizeof(DelayLoadDescriptor);
 
     for (DWORD i = 0; i < descriptorCount && descriptor->dllName;
          ++i, ++descriptor) {
         const bool rva = (descriptor->attributes & 0x1) != 0;   /* dlattrRva */
-        const char* dllName = (const char*)(rva ? moduleBase + descriptor->dllName
-                                                 : descriptor->dllName);
+        uintptr_t dllAddress = rva ? moduleBase + descriptor->dllName
+                                   : descriptor->dllName;
+        if (!ImageAddressRange(moduleBase, nt, dllAddress, 1)) {
+            continue;
+        }
+        char dllName[128];
+        uintptr_t dllRva = dllAddress - moduleBase;
+        if (!ReadImageString(moduleBase, nt, dllRva, dllName, sizeof(dllName))) {
+            continue;
+        }
         if (!DllNamesMatch(dllName, importedDll)) {
             continue;
         }
@@ -264,21 +378,43 @@ IMAGE_THUNK_DATA32* FindDelayIatSlot(uintptr_t moduleBase, const char* importedD
             return nullptr;
         }
 
-        IMAGE_THUNK_DATA32* name =
-            (IMAGE_THUNK_DATA32*)(rva ? moduleBase + descriptor->importNameTable
-                                      : descriptor->importNameTable);
-        IMAGE_THUNK_DATA32* slot =
-            (IMAGE_THUNK_DATA32*)(rva ? moduleBase + descriptor->importAddressTable
-                                      : descriptor->importAddressTable);
+        uintptr_t nameTable = rva ? moduleBase + descriptor->importNameTable
+                                  : descriptor->importNameTable;
+        uintptr_t addressTable = rva ? moduleBase + descriptor->importAddressTable
+                                     : descriptor->importAddressTable;
+        if (!ImageAddressRange(moduleBase, nt, nameTable,
+                               sizeof(IMAGE_THUNK_DATA32)) ||
+            !ImageAddressRange(moduleBase, nt, addressTable,
+                               sizeof(IMAGE_THUNK_DATA32))) {
+            return nullptr;
+        }
 
-        for (; name->u1.AddressOfData; ++name, ++slot) {
+        IMAGE_THUNK_DATA32* name = (IMAGE_THUNK_DATA32*)nameTable;
+        IMAGE_THUNK_DATA32* slot = (IMAGE_THUNK_DATA32*)addressTable;
+
+        for (; ImageAddressRange(moduleBase, nt, (uintptr_t)name,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               ImageAddressRange(moduleBase, nt, (uintptr_t)slot,
+                                 sizeof(IMAGE_THUNK_DATA32)) &&
+               name->u1.AddressOfData;
+             ++name, ++slot) {
             if (name->u1.Ordinal & IMAGE_ORDINAL_FLAG32) {
                 continue;
             }
-            const IMAGE_IMPORT_BY_NAME* imported =
-                (const IMAGE_IMPORT_BY_NAME*)(rva ? moduleBase + name->u1.AddressOfData
-                                                  : name->u1.AddressOfData);
-            if (strcmp((const char*)imported->Name, functionName) == 0) {
+            uintptr_t importedAddress =
+                rva ? moduleBase + name->u1.AddressOfData
+                    : name->u1.AddressOfData;
+            if (!ImageAddressRange(moduleBase, nt, importedAddress,
+                                   sizeof(IMAGE_IMPORT_BY_NAME))) {
+                continue;
+            }
+            char importedName[256];
+            if (!ReadImportFunctionName(
+                    moduleBase, nt, importedAddress - moduleBase, importedName,
+                    sizeof(importedName))) {
+                continue;
+            }
+            if (strcmp(importedName, functionName) == 0) {
                 return slot;
             }
         }
@@ -398,8 +534,52 @@ bool WriteBytes(void* address, const void* bytes, size_t length) {
     return true;
 }
 
+struct JmpHook {
+    void* target;
+    void* replacement;
+    void* trampoline;
+};
+const int kMaxJmpHooks = 128;
+JmpHook g_jmpHooks[kMaxJmpHooks];
+volatile LONG g_jmpSpin = 0;
+
+void LockJmpHooks() {
+    while (InterlockedExchange(&g_jmpSpin, 1) != 0) {
+        YieldProcessor();
+    }
+}
+void UnlockJmpHooks() {
+    InterlockedExchange(&g_jmpSpin, 0);
+}
+
 void* InstallJmpHook(void* target, void* replacement, size_t length) {
     if (!target || !replacement || length < 5 || length > 64) {
+        return nullptr;
+    }
+
+    LockJmpHooks();
+    /* Installing the same inline hook twice (for example on a device or window
+       re-creation path) must not patch the already-patched bytes again; that
+       would move the detour into a trampoline and corrupt the instruction
+       stream. Return the existing trampoline instead. */
+    for (int i = 0; i < kMaxJmpHooks; ++i) {
+        if (g_jmpHooks[i].target == target) {
+            void* existing = g_jmpHooks[i].replacement == replacement
+                                 ? g_jmpHooks[i].trampoline
+                                 : nullptr;
+            UnlockJmpHooks();
+            return existing;
+        }
+    }
+    int freeIndex = -1;
+    for (int i = 0; i < kMaxJmpHooks; ++i) {
+        if (!g_jmpHooks[i].target) {
+            freeIndex = i;
+            break;
+        }
+    }
+    if (freeIndex < 0) {
+        UnlockJmpHooks();
         return nullptr;
     }
 
@@ -411,6 +591,7 @@ void* InstallJmpHook(void* target, void* replacement, size_t length) {
     unsigned char* trampoline = (unsigned char*)VirtualAlloc(
         nullptr, length + 8, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!trampoline) {
+        UnlockJmpHooks();
         return nullptr;
     }
 
@@ -421,6 +602,7 @@ void* InstallJmpHook(void* target, void* replacement, size_t length) {
         (intptr_t)(origin + length) - ((intptr_t)(trampoline + length) + 5);
     if (backDelta < INT32_MIN || backDelta > INT32_MAX) {
         VirtualFree(trampoline, 0, MEM_RELEASE);
+        UnlockJmpHooks();
         return nullptr;
     }
     int32_t back = (int32_t)backDelta;
@@ -434,6 +616,7 @@ void* InstallJmpHook(void* target, void* replacement, size_t length) {
         (intptr_t)replacement - ((intptr_t)origin + 5);
     if (forwardDelta < INT32_MIN || forwardDelta > INT32_MAX) {
         VirtualFree(trampoline, 0, MEM_RELEASE);
+        UnlockJmpHooks();
         return nullptr;
     }
     int32_t forward = (int32_t)forwardDelta;
@@ -441,8 +624,13 @@ void* InstallJmpHook(void* target, void* replacement, size_t length) {
 
     if (!WriteBytes(origin, patch, length)) {
         VirtualFree(trampoline, 0, MEM_RELEASE);
+        UnlockJmpHooks();
         return nullptr;
     }
+    g_jmpHooks[freeIndex].target = target;
+    g_jmpHooks[freeIndex].replacement = replacement;
+    g_jmpHooks[freeIndex].trampoline = trampoline;
+    UnlockJmpHooks();
     return trampoline;
 }
 

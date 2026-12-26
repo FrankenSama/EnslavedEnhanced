@@ -428,13 +428,28 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     params[9][2] = g_visuals.reshadeLightingMode == EE_MATERIAL_PRESET_ENHANCED
         ? EE_RESHADE_LIGHTING_ENHANCED : 0.0f;
     params[9][3] = 0.0f;
+    if (entry->eeParamsValid &&
+        memcmp(entry->eeParamsLast, params, sizeof(params)) == 0) {
+        return;   /* 160-byte constant block unchanged: skip the upload */
+    }
     entry->device->UpdateSubresource((ID3D10Resource*)entry->eeParamsBuffer,
                                      0, NULL, params, 0, 0);
+    memcpy(entry->eeParamsLast, params, sizeof(params));
+    entry->eeParamsValid = true;
 }
 
 void UpdateD3D10EEParamsAll() {
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
-        UpdateD3D10EEParamsEntry(&g_d3d10Devices[i]);
+        D3D10DeviceEntry* entry = &g_d3d10Devices[i];
+        if (!entry->device || !entry->eeParamsBuffer) {
+            continue;
+        }
+        /* Never call into a stale/probe device that is no longer the live
+           swap-chain device. */
+        if (g_d3d10LiveDevice && entry->device != g_d3d10LiveDevice) {
+            continue;
+        }
+        UpdateD3D10EEParamsEntry(entry);
     }
 }
 

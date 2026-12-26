@@ -179,6 +179,60 @@ void WriteDefaultIniIfMissing(const std::string& path) {
     CloseHandle(file);
 }
 
+/* WritePrivateProfileStringA returns 0 on read-only/locked/full files; the
+   old flush helpers ignored that and marked the value as saved anyway. */
+bool g_iniWriteError = false;
+DWORD g_iniWriteErrorTick = 0;
+char g_iniWriteErrorFile[64] = "";
+
+void MarkIniWriteResult(bool ok, const char* fileName) {
+    if (ok) {
+        return;
+    }
+    const DWORD now = GetTickCount();
+    const bool wasError = g_iniWriteError &&
+                          now - g_iniWriteErrorTick < 8000;
+    g_iniWriteError = true;
+    g_iniWriteErrorTick = now;
+    if (fileName && strcmp(g_iniWriteErrorFile, fileName) != 0) {
+        _snprintf_s(g_iniWriteErrorFile, sizeof(g_iniWriteErrorFile),
+                    _TRUNCATE, "%s", fileName);
+    }
+    if (!wasError) {
+        Log(EE_LEVEL_WARN, "hudgui: could not save %s - is the file read-only "
+            "or locked by another program? Changes stay pending and will be "
+            "retried.",
+            (fileName && fileName[0]) ? fileName : "an INI file");
+    }
+}
+
+bool WriteIniValue(const char* section, const char* key, const char* value,
+                   const std::string& path, const char* fileName) {
+    if (path.empty()) {
+        MarkIniWriteResult(false, fileName);
+        return false;
+    }
+    const bool ok =
+        WritePrivateProfileStringA(section, key, value, path.c_str()) != 0;
+    MarkIniWriteResult(ok, fileName);
+    return ok;
+}
+
+bool WriteIniInt(const char* section, const char* key, int value,
+                 const std::string& path, const char* fileName) {
+    char text[16];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
+    return WriteIniValue(section, key, text, path, fileName);
+}
+
+bool WriteIniFloat(const char* section, const char* key, float value,
+                   const std::string& path, const char* fileName,
+                   const char* format = "%.3f") {
+    char text[32];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, format, value);
+    return WriteIniValue(section, key, text, path, fileName);
+}
+
 void LoadSettings(const std::string& path) {
     const char* ini = path.empty() ? NULL : path.c_str();
     g_settings.enabled = GetPrivateProfileIntA("Panel", "Enabled", 1, ini) != 0;
@@ -260,24 +314,23 @@ int ReadKeyCompat(const char* key, const char* legacy, int fallback) {
     return value;
 }
 
-void WriteKey(const char* key, int value) {
-    char text[16];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
-    WritePrivateProfileStringA("HUD", key, text, g_hudIniPath.c_str());
+bool WriteKey(const char* key, int value) {
+    return WriteIniInt("HUD", key, value, g_hudIniPath, "hudscale.ini");
 }
 
 void LoadHudValues() {
-    g_values.enabled         = ReadKey("Enabled", 1);
-    g_values.scalePercent    = ReadKey("ScalePercent", 100);
-    g_values.barIconScale      = ReadKeyCompat("BarIconScale", "IconScale", 100);
-    g_values.tripsStatusScale  = ReadKeyCompat("TripsStatusScale", "CornerIconScale", 100);
-    g_values.barIconOffsetX    = ReadKeyCompat("BarIconOffsetX", "IconOffsetX", 0);
-    g_values.barIconOffsetY    = ReadKeyCompat("BarIconOffsetY", "IconOffsetY", -10);
+    /* Fallbacks match the shipped hudscale.ini template (F-325). */
+    g_values.enabled         = ReadKey("Enabled", 1) != 0 ? 1 : 0;
+    g_values.scalePercent    = ReadKey("ScalePercent", 92);
+    g_values.barIconScale      = ReadKeyCompat("BarIconScale", "IconScale", 68);
+    g_values.tripsStatusScale  = ReadKeyCompat("TripsStatusScale", "CornerIconScale", 81);
+    g_values.barIconOffsetX    = ReadKeyCompat("BarIconOffsetX", "IconOffsetX", -3);
+    g_values.barIconOffsetY    = ReadKeyCompat("BarIconOffsetY", "IconOffsetY", -7);
     g_values.orbTextDX       = ReadKey("OrbTextDX", 50);
     g_values.orbTextDY       = ReadKey("OrbTextDY", 39);
-    g_values.debugOrb        = ReadKey("DebugOrb", 0);
+    g_values.debugOrb        = ReadKey("DebugOrb", 0) != 0 ? 1 : 0;
     g_values.debugOrbValue   = ReadKey("DebugOrbValue", 1234);
-    g_values.subtitleScale   = ReadKey("SubtitleScale", 100);
+    g_values.subtitleScale   = ReadKey("SubtitleScale", 130);
     g_values.textScale       = ReadKey("TextScale", 100);
     g_values.uiTextScale     = ReadKey("UiTextScale", 100);
     g_values.captionDX       = ReadKey("CaptionDX", 0);
@@ -285,12 +338,15 @@ void LoadHudValues() {
     g_values.overlayOffsetX  = ReadKey("OverlayOffsetX", -12);
     g_values.overlayOffsetY  = ReadKey("OverlayOffsetY", -19);
     g_values.overlayIconScale = ReadKey("OverlayIconScale", 300);
+    if (g_values.overlayIconScale < 0) {
+        g_values.overlayIconScale = 0;
+    }
     if (g_values.overlayIconScale > 300) {
         g_values.overlayIconScale = 300;
     }
     g_values.commandOffsetX = ReadKey("CommandOffsetX", 0);
     g_values.commandOffsetY = ReadKey("CommandOffsetY", 0);
-    g_values.hideHud        = ReadKey("HideHud", 0);
+    g_values.hideHud        = ReadKey("HideHud", 0) != 0 ? 1 : 0;
     g_written = g_values;
 }
 
@@ -299,56 +355,69 @@ void LoadHudValues() {
    into a handful of writes instead of one per frame. `force` is used when the
    panel closes, so no final value is left pending. */
 DWORD g_lastFlush = 0;
+bool g_hudFlushFailed = false;
 
-void FlushHudValues(bool force) {
+bool FlushHudValues(bool force) {
     if (memcmp(&g_values, &g_written, sizeof(g_values)) == 0) {
-        return;
+        return true;
     }
     const DWORD now = GetTickCount();
     if (!force && now - g_lastFlush < 120) {
-        return;
+        return false;
+    }
+    if (force && g_hudFlushFailed && now - g_lastFlush < 1000) {
+        return false;
     }
     g_lastFlush = now;
 
-    if (g_values.enabled != g_written.enabled) WriteKey("Enabled", g_values.enabled);
+    bool ok = true;
+    if (g_values.enabled != g_written.enabled)
+        ok &= WriteKey("Enabled", g_values.enabled);
     if (g_values.scalePercent != g_written.scalePercent)
-        WriteKey("ScalePercent", g_values.scalePercent);
+        ok &= WriteKey("ScalePercent", g_values.scalePercent);
     if (g_values.barIconScale != g_written.barIconScale)
-        WriteKey("BarIconScale", g_values.barIconScale);
+        ok &= WriteKey("BarIconScale", g_values.barIconScale);
     if (g_values.tripsStatusScale != g_written.tripsStatusScale)
-        WriteKey("TripsStatusScale", g_values.tripsStatusScale);
+        ok &= WriteKey("TripsStatusScale", g_values.tripsStatusScale);
     if (g_values.barIconOffsetX != g_written.barIconOffsetX)
-        WriteKey("BarIconOffsetX", g_values.barIconOffsetX);
+        ok &= WriteKey("BarIconOffsetX", g_values.barIconOffsetX);
     if (g_values.barIconOffsetY != g_written.barIconOffsetY)
-        WriteKey("BarIconOffsetY", g_values.barIconOffsetY);
-    if (g_values.orbTextDX != g_written.orbTextDX) WriteKey("OrbTextDX", g_values.orbTextDX);
-    if (g_values.orbTextDY != g_written.orbTextDY) WriteKey("OrbTextDY", g_values.orbTextDY);
-    if (g_values.debugOrb != g_written.debugOrb) WriteKey("DebugOrb", g_values.debugOrb);
+        ok &= WriteKey("BarIconOffsetY", g_values.barIconOffsetY);
+    if (g_values.orbTextDX != g_written.orbTextDX)
+        ok &= WriteKey("OrbTextDX", g_values.orbTextDX);
+    if (g_values.orbTextDY != g_written.orbTextDY)
+        ok &= WriteKey("OrbTextDY", g_values.orbTextDY);
+    if (g_values.debugOrb != g_written.debugOrb)
+        ok &= WriteKey("DebugOrb", g_values.debugOrb);
     if (g_values.debugOrbValue != g_written.debugOrbValue)
-        WriteKey("DebugOrbValue", g_values.debugOrbValue);
+        ok &= WriteKey("DebugOrbValue", g_values.debugOrbValue);
     if (g_values.subtitleScale != g_written.subtitleScale)
-        WriteKey("SubtitleScale", g_values.subtitleScale);
+        ok &= WriteKey("SubtitleScale", g_values.subtitleScale);
     if (g_values.textScale != g_written.textScale)
-        WriteKey("TextScale", g_values.textScale);
+        ok &= WriteKey("TextScale", g_values.textScale);
     if (g_values.uiTextScale != g_written.uiTextScale)
-        WriteKey("UiTextScale", g_values.uiTextScale);
+        ok &= WriteKey("UiTextScale", g_values.uiTextScale);
     if (g_values.captionDX != g_written.captionDX)
-        WriteKey("CaptionDX", g_values.captionDX);
+        ok &= WriteKey("CaptionDX", g_values.captionDX);
     if (g_values.overlayScale != g_written.overlayScale)
-        WriteKey("OverlayScale", g_values.overlayScale);
+        ok &= WriteKey("OverlayScale", g_values.overlayScale);
     if (g_values.overlayOffsetX != g_written.overlayOffsetX)
-        WriteKey("OverlayOffsetX", g_values.overlayOffsetX);
+        ok &= WriteKey("OverlayOffsetX", g_values.overlayOffsetX);
     if (g_values.overlayOffsetY != g_written.overlayOffsetY)
-        WriteKey("OverlayOffsetY", g_values.overlayOffsetY);
+        ok &= WriteKey("OverlayOffsetY", g_values.overlayOffsetY);
     if (g_values.overlayIconScale != g_written.overlayIconScale)
-        WriteKey("OverlayIconScale", g_values.overlayIconScale);
+        ok &= WriteKey("OverlayIconScale", g_values.overlayIconScale);
     if (g_values.commandOffsetX != g_written.commandOffsetX)
-        WriteKey("CommandOffsetX", g_values.commandOffsetX);
+        ok &= WriteKey("CommandOffsetX", g_values.commandOffsetX);
     if (g_values.commandOffsetY != g_written.commandOffsetY)
-        WriteKey("CommandOffsetY", g_values.commandOffsetY);
+        ok &= WriteKey("CommandOffsetY", g_values.commandOffsetY);
     if (g_values.hideHud != g_written.hideHud)
-        WriteKey("HideHud", g_values.hideHud);
-    g_written = g_values;
+        ok &= WriteKey("HideHud", g_values.hideHud);
+    g_hudFlushFailed = !ok;
+    if (ok) {
+        g_written = g_values;
+    }
+    return ok;
 }
 
 /* ---- display values -------------------------------------------------------
@@ -383,26 +452,66 @@ int ReadDisplayKey(const char* key, int fallback) {
                                  g_displayIniPath.c_str());
 }
 
-void WriteDisplayKey(const char* key, int value) {
-    char text[16];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
-    WritePrivateProfileStringA("Display", key, text, g_displayIniPath.c_str());
+bool WriteDisplayKey(const char* key, int value) {
+    return WriteIniInt("Display", key, value, g_displayIniPath, "display.ini");
+}
+
+const int kDisplayMinWidth = 320;
+const int kDisplayMinHeight = 200;
+const int kDisplayMaxDim = 16384;
+const int kDisplayMaxRefreshHz = 1000;
+
+int ClampDisplayFlag(int v) {
+    return v != 0 ? 1 : 0;
+}
+
+bool DisplayResolutionValid(int width, int height) {
+    if (width == 0 && height == 0) {
+        return true;
+    }
+    return width >= kDisplayMinWidth && width <= kDisplayMaxDim &&
+           height >= kDisplayMinHeight && height <= kDisplayMaxDim;
 }
 
 void LoadDisplayValues() {
-    g_displayValues.enabled    = ReadDisplayKey("Enabled", 1);
-    g_displayValues.autoResolution = ReadDisplayKey("AutoResolution", 1);
+    g_displayValues.enabled = ClampDisplayFlag(ReadDisplayKey("Enabled", 1));
+    g_displayValues.autoResolution =
+        ClampDisplayFlag(ReadDisplayKey("AutoResolution", 1));
     g_displayValues.width      = ReadDisplayKey("Width", 0);
     g_displayValues.height     = ReadDisplayKey("Height", 0);
-    g_displayValues.refreshHz  = ReadDisplayKey("RefreshHz", 0);
+    if (g_displayValues.width < 0) g_displayValues.width = 0;
+    if (g_displayValues.height < 0) g_displayValues.height = 0;
+    if (g_displayValues.width > kDisplayMaxDim)
+        g_displayValues.width = kDisplayMaxDim;
+    if (g_displayValues.height > kDisplayMaxDim)
+        g_displayValues.height = kDisplayMaxDim;
+    if ((g_displayValues.width == 0) != (g_displayValues.height == 0)) {
+        g_displayValues.width = 0;
+        g_displayValues.height = 0;
+    } else if (g_displayValues.width > 0) {
+        if (g_displayValues.width < kDisplayMinWidth)
+            g_displayValues.width = kDisplayMinWidth;
+        if (g_displayValues.height < kDisplayMinHeight)
+            g_displayValues.height = kDisplayMinHeight;
+    }
+    g_displayValues.refreshHz = ReadDisplayKey("RefreshHz", 0);
+    if (g_displayValues.refreshHz < 0) g_displayValues.refreshHz = 0;
+    if (g_displayValues.refreshHz > kDisplayMaxRefreshHz)
+        g_displayValues.refreshHz = kDisplayMaxRefreshHz;
     g_displayValues.fullscreen = ReadDisplayKey("Fullscreen", -1);
-    g_displayValues.borderless = ReadDisplayKey("Borderless", 0);
+    if (g_displayValues.fullscreen < -1) g_displayValues.fullscreen = -1;
+    if (g_displayValues.fullscreen > 1) g_displayValues.fullscreen = 1;
+    g_displayValues.borderless =
+        ClampDisplayFlag(ReadDisplayKey("Borderless", 0));
     g_displayValues.borderlessFallback =
-        ReadDisplayKey("BorderlessFallback", 1);
-    g_displayValues.vsync      = ReadDisplayKey("VSync", 0);
+        ClampDisplayFlag(ReadDisplayKey("BorderlessFallback", 1));
+    g_displayValues.vsync = ReadDisplayKey("VSync", 0);
+    if (g_displayValues.vsync < 0) g_displayValues.vsync = 0;
+    if (g_displayValues.vsync > 1) g_displayValues.vsync = 1;
     g_displayValues.keepResolutionOnReset =
-        ReadDisplayKey("KeepResolutionOnReset", 1);
-    g_displayValues.keepEngineSize = ReadDisplayKey("KeepEngineSize", 1);
+        ClampDisplayFlag(ReadDisplayKey("KeepResolutionOnReset", 1));
+    g_displayValues.keepEngineSize =
+        ClampDisplayFlag(ReadDisplayKey("KeepEngineSize", 1));
     g_displayValues.d3d10MaxMsaa = ReadDisplayKey("D3D10MaxMsaa", 1);
     if (g_displayValues.d3d10MaxMsaa != 0 &&
         g_displayValues.d3d10MaxMsaa != 1 &&
@@ -414,35 +523,61 @@ void LoadDisplayValues() {
     g_displayWritten = g_displayValues;
 }
 
-void FlushDisplayValues() {
+DWORD g_displayLastFlush = 0;
+bool g_displayFlushFailed = false;
+
+/* Returns true when there is nothing left to write and all changed keys were
+   written successfully. Invalid Width/Height pairs are left for the user to
+   finish editing (nothing is written until the pair is valid). */
+bool FlushDisplayValues(bool force = true) {
     if (memcmp(&g_displayValues, &g_displayWritten, sizeof(g_displayValues)) == 0) {
-        return;
+        return true;
     }
+    if (!DisplayResolutionValid(g_displayValues.width,
+                                g_displayValues.height)) {
+        return false;
+    }
+    const DWORD now = GetTickCount();
+    if (!force && now - g_displayLastFlush < 120) {
+        return false;
+    }
+    if (force && g_displayFlushFailed && now - g_displayLastFlush < 1000) {
+        return false;
+    }
+    g_displayLastFlush = now;
+    bool ok = true;
     if (g_displayValues.enabled != g_displayWritten.enabled)
-        WriteDisplayKey("Enabled", g_displayValues.enabled);
+        ok &= WriteDisplayKey("Enabled", g_displayValues.enabled);
     if (g_displayValues.autoResolution != g_displayWritten.autoResolution)
-        WriteDisplayKey("AutoResolution", g_displayValues.autoResolution);
+        ok &= WriteDisplayKey("AutoResolution", g_displayValues.autoResolution);
     if (g_displayValues.width != g_displayWritten.width)
-        WriteDisplayKey("Width", g_displayValues.width);
+        ok &= WriteDisplayKey("Width", g_displayValues.width);
     if (g_displayValues.height != g_displayWritten.height)
-        WriteDisplayKey("Height", g_displayValues.height);
+        ok &= WriteDisplayKey("Height", g_displayValues.height);
     if (g_displayValues.refreshHz != g_displayWritten.refreshHz)
-        WriteDisplayKey("RefreshHz", g_displayValues.refreshHz);
+        ok &= WriteDisplayKey("RefreshHz", g_displayValues.refreshHz);
     if (g_displayValues.fullscreen != g_displayWritten.fullscreen)
-        WriteDisplayKey("Fullscreen", g_displayValues.fullscreen);
+        ok &= WriteDisplayKey("Fullscreen", g_displayValues.fullscreen);
     if (g_displayValues.borderless != g_displayWritten.borderless)
-        WriteDisplayKey("Borderless", g_displayValues.borderless);
+        ok &= WriteDisplayKey("Borderless", g_displayValues.borderless);
     if (g_displayValues.borderlessFallback != g_displayWritten.borderlessFallback)
-        WriteDisplayKey("BorderlessFallback", g_displayValues.borderlessFallback);
+        ok &= WriteDisplayKey("BorderlessFallback",
+                              g_displayValues.borderlessFallback);
     if (g_displayValues.vsync != g_displayWritten.vsync)
-        WriteDisplayKey("VSync", g_displayValues.vsync);
-    if (g_displayValues.keepResolutionOnReset != g_displayWritten.keepResolutionOnReset)
-        WriteDisplayKey("KeepResolutionOnReset", g_displayValues.keepResolutionOnReset);
+        ok &= WriteDisplayKey("VSync", g_displayValues.vsync);
+    if (g_displayValues.keepResolutionOnReset !=
+        g_displayWritten.keepResolutionOnReset)
+        ok &= WriteDisplayKey("KeepResolutionOnReset",
+                              g_displayValues.keepResolutionOnReset);
     if (g_displayValues.keepEngineSize != g_displayWritten.keepEngineSize)
-        WriteDisplayKey("KeepEngineSize", g_displayValues.keepEngineSize);
+        ok &= WriteDisplayKey("KeepEngineSize", g_displayValues.keepEngineSize);
     if (g_displayValues.d3d10MaxMsaa != g_displayWritten.d3d10MaxMsaa)
-        WriteDisplayKey("D3D10MaxMsaa", g_displayValues.d3d10MaxMsaa);
-    g_displayWritten = g_displayValues;
+        ok &= WriteDisplayKey("D3D10MaxMsaa", g_displayValues.d3d10MaxMsaa);
+    g_displayFlushFailed = !ok;
+    if (ok) {
+        g_displayWritten = g_displayValues;
+    }
+    return ok;
 }
 
 /* ---- visual values --------------------------------------------------------
@@ -479,6 +614,13 @@ struct VisualValues {
 VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
 VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
 
+float ClampVisualFloat(float v, float fallback, float lo, float hi) {
+    if (!_finite(v)) v = fallback;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
         return;
@@ -488,10 +630,10 @@ void LoadVisualValues() {
         "Visuals", "TonemapEnabled", 1, g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "TonemapStrength", "0.5", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.tonemapStrength = (float)atof(buffer);
+    g_visualValues.tonemapStrength = ClampVisualFloat((float)atof(buffer), 0.5f, 0.0f, 1.0f);
     GetPrivateProfileStringA("Visuals", "Saturation", "1.05", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.saturation = (float)atof(buffer);
+    g_visualValues.saturation = ClampVisualFloat((float)atof(buffer), 1.05f, 0.5f, 2.0f);
     g_visualValues.msaa = GetPrivateProfileIntA("Visuals", "MSAA", 0,
                                                 g_visualsIniPath.c_str());
     if (g_visualValues.msaa != 0 && g_visualValues.msaa != 2 &&
@@ -500,25 +642,27 @@ void LoadVisualValues() {
     }
     g_visualValues.renderScale = GetPrivateProfileIntA(
         "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
+    if (g_visualValues.renderScale < 100) g_visualValues.renderScale = 100;
+    if (g_visualValues.renderScale > 400) g_visualValues.renderScale = 400;
     g_visualValues.postAA = GetPrivateProfileIntA(
         "Visuals", "PostAA", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     g_visualValues.bloomEnabled = GetPrivateProfileIntA("Visuals", "Bloom", 1,
                                                         g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "BloomThreshold", "1.15", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.bloomThreshold = (float)atof(buffer);
+    g_visualValues.bloomThreshold = ClampVisualFloat((float)atof(buffer), 1.15f, 0.5f, 4.0f);
     GetPrivateProfileStringA("Visuals", "BloomKnee", "0.8", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.bloomKnee = (float)atof(buffer);
+    g_visualValues.bloomKnee = ClampVisualFloat((float)atof(buffer), 0.8f, 0.05f, 3.0f);
     GetPrivateProfileStringA("Visuals", "BloomKaris", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.bloomKaris = (float)atof(buffer);
+    g_visualValues.bloomKaris = ClampVisualFloat((float)atof(buffer), 1.0f, 0.0f, 1.0f);
     GetPrivateProfileStringA("Visuals", "BloomStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.bloomStrength = (float)atof(buffer);
+    g_visualValues.bloomStrength = ClampVisualFloat((float)atof(buffer), 1.0f, 0.0f, 2.0f);
     GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.mipBias = (float)atof(buffer);
+    g_visualValues.mipBias = ClampVisualFloat((float)atof(buffer), 0.0f, -3.0f, 1.0f);
     if (g_visualValues.mipBias < -3.0f) {
         g_visualValues.mipBias = -3.0f;
     }
@@ -543,17 +687,17 @@ void LoadVisualValues() {
         "Visuals", "GTAO", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     GetPrivateProfileStringA("Visuals", "GTAOStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.gtaoStrength = (float)atof(buffer);
+    g_visualValues.gtaoStrength = ClampVisualFloat((float)atof(buffer), 1.0f, 0.0f, 2.0f);
     if (g_visualValues.gtaoStrength < 0.0f) g_visualValues.gtaoStrength = 0.0f;
     if (g_visualValues.gtaoStrength > 2.0f) g_visualValues.gtaoStrength = 2.0f;
     GetPrivateProfileStringA("Visuals", "GTAORadius", "120", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.gtaoRadius = (float)atof(buffer);
+    g_visualValues.gtaoRadius = ClampVisualFloat((float)atof(buffer), 120.0f, 5.0f, 400.0f);
     if (g_visualValues.gtaoRadius < 5.0f) g_visualValues.gtaoRadius = 5.0f;
     if (g_visualValues.gtaoRadius > 400.0f) g_visualValues.gtaoRadius = 400.0f;
     GetPrivateProfileStringA("Visuals", "GTAOBias", "4.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.gtaoBias = (float)atof(buffer);
+    g_visualValues.gtaoBias = ClampVisualFloat((float)atof(buffer), 4.0f, 0.0f, 50.0f);
     if (g_visualValues.gtaoBias < 0.0f) g_visualValues.gtaoBias = 0.0f;
     if (g_visualValues.gtaoBias > 50.0f) g_visualValues.gtaoBias = 50.0f;
     g_visualValues.specularAAMode =
@@ -577,148 +721,125 @@ void LoadVisualValues() {
     g_visualWritten = g_visualValues;
 }
 
-void WriteVisualFloat(const char* key, float value) {
-    char text[32];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%.3f", value);
-    WritePrivateProfileStringA("Visuals", key, text, g_visualsIniPath.c_str());
+bool WriteVisualFloat(const char* key, float value) {
+    return WriteIniFloat("Visuals", key, value, g_visualsIniPath,
+                         "visuals.ini");
 }
 
-void WriteVisualInt(const char* key, int value) {
-    char text[16];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
-    WritePrivateProfileStringA("Visuals", key, text, g_visualsIniPath.c_str());
+bool WriteVisualInt(const char* key, int value) {
+    return WriteIniInt("Visuals", key, value, g_visualsIniPath,
+                       "visuals.ini");
 }
 
-void FlushVisualValues(bool force) {
+bool FlushVisualValues(bool force) {
     if (memcmp(&g_visualValues, &g_visualWritten,
                sizeof(g_visualValues)) == 0) {
-        return;
+        return true;
     }
     static DWORD last = 0;
+    static bool failed = false;
     const DWORD now = GetTickCount();
     if (!force && now - last < 120) {
-        return;
+        return false;
+    }
+    if (force && failed && now - last < 1000) {
+        return false;
     }
     last = now;
+    bool ok = true;
     if (g_visualValues.tonemapEnabled != g_visualWritten.tonemapEnabled) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.tonemapEnabled);
-        WritePrivateProfileStringA("Visuals", "TonemapEnabled", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("TonemapEnabled", g_visualValues.tonemapEnabled);
     }
     if (g_visualValues.tonemapStrength != g_visualWritten.tonemapStrength) {
-        WriteVisualFloat("TonemapStrength", g_visualValues.tonemapStrength);
+        ok &= WriteVisualFloat("TonemapStrength", g_visualValues.tonemapStrength);
     }
     if (g_visualValues.saturation != g_visualWritten.saturation) {
-        WriteVisualFloat("Saturation", g_visualValues.saturation);
+        ok &= WriteVisualFloat("Saturation", g_visualValues.saturation);
     }
     if (g_visualValues.msaa != g_visualWritten.msaa) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", g_visualValues.msaa);
-        WritePrivateProfileStringA("Visuals", "MSAA", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("MSAA", g_visualValues.msaa);
     }
     if (g_visualValues.renderScale != g_visualWritten.renderScale) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.renderScale);
-        WritePrivateProfileStringA("Visuals", "Supersampling", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("Supersampling", g_visualValues.renderScale);
     }
     if (g_visualValues.postAA != g_visualWritten.postAA) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.postAA);
-        WritePrivateProfileStringA("Visuals", "PostAA", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("PostAA", g_visualValues.postAA);
     }
     if (g_visualValues.bloomEnabled != g_visualWritten.bloomEnabled) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.bloomEnabled);
-        WritePrivateProfileStringA("Visuals", "Bloom", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("Bloom", g_visualValues.bloomEnabled);
     }
     if (g_visualValues.bloomThreshold != g_visualWritten.bloomThreshold) {
-        WriteVisualFloat("BloomThreshold", g_visualValues.bloomThreshold);
+        ok &= WriteVisualFloat("BloomThreshold", g_visualValues.bloomThreshold);
     }
     if (g_visualValues.bloomKnee != g_visualWritten.bloomKnee) {
-        WriteVisualFloat("BloomKnee", g_visualValues.bloomKnee);
+        ok &= WriteVisualFloat("BloomKnee", g_visualValues.bloomKnee);
     }
     if (g_visualValues.bloomKaris != g_visualWritten.bloomKaris) {
-        WriteVisualFloat("BloomKaris", g_visualValues.bloomKaris);
+        ok &= WriteVisualFloat("BloomKaris", g_visualValues.bloomKaris);
     }
     if (g_visualValues.bloomStrength != g_visualWritten.bloomStrength) {
-        WriteVisualFloat("BloomStrength", g_visualValues.bloomStrength);
+        ok &= WriteVisualFloat("BloomStrength", g_visualValues.bloomStrength);
     }
     if (g_visualValues.mipBias != g_visualWritten.mipBias) {
-        WriteVisualFloat("MipBias", g_visualValues.mipBias);
+        ok &= WriteVisualFloat("MipBias", g_visualValues.mipBias);
     }
     if (g_visualValues.modelLodBias != g_visualWritten.modelLodBias) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.modelLodBias);
-        WritePrivateProfileStringA("Visuals", "ModelLodBias", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("ModelLodBias", g_visualValues.modelLodBias);
     }
     if (g_visualValues.shadowPCSS != g_visualWritten.shadowPCSS) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.shadowPCSS);
-        WritePrivateProfileStringA("Visuals", "ShadowPCSS", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("ShadowPCSS", g_visualValues.shadowPCSS);
     }
     if (g_visualValues.shadowPCSSScale != g_visualWritten.shadowPCSSScale) {
-        WriteVisualFloat("ShadowPCSSScale", g_visualValues.shadowPCSSScale);
+        ok &= WriteVisualFloat("ShadowPCSSScale", g_visualValues.shadowPCSSScale);
     }
     if (g_visualValues.shadowPCSSMinRadius !=
         g_visualWritten.shadowPCSSMinRadius) {
-        WriteVisualFloat("ShadowPCSSMinRadius",
-                         g_visualValues.shadowPCSSMinRadius);
+        ok &= WriteVisualFloat("ShadowPCSSMinRadius",
+                               g_visualValues.shadowPCSSMinRadius);
     }
     if (g_visualValues.shadowPCSSMaxRadius !=
         g_visualWritten.shadowPCSSMaxRadius) {
-        WriteVisualFloat("ShadowPCSSMaxRadius",
-                         g_visualValues.shadowPCSSMaxRadius);
+        ok &= WriteVisualFloat("ShadowPCSSMaxRadius",
+                               g_visualValues.shadowPCSSMaxRadius);
     }
     if (g_visualValues.shadowPCSSSearchRadius !=
         g_visualWritten.shadowPCSSSearchRadius) {
-        WriteVisualFloat("ShadowPCSSSearchRadius",
-                         g_visualValues.shadowPCSSSearchRadius);
+        ok &= WriteVisualFloat("ShadowPCSSSearchRadius",
+                               g_visualValues.shadowPCSSSearchRadius);
     }
     if (g_visualValues.gtao != g_visualWritten.gtao) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", g_visualValues.gtao);
-        WritePrivateProfileStringA("Visuals", "GTAO", text,
-                                   g_visualsIniPath.c_str());
+        ok &= WriteVisualInt("GTAO", g_visualValues.gtao);
     }
     if (g_visualValues.gtaoStrength != g_visualWritten.gtaoStrength) {
-        WriteVisualFloat("GTAOStrength", g_visualValues.gtaoStrength);
+        ok &= WriteVisualFloat("GTAOStrength", g_visualValues.gtaoStrength);
     }
     if (g_visualValues.gtaoRadius != g_visualWritten.gtaoRadius) {
-        WriteVisualFloat("GTAORadius", g_visualValues.gtaoRadius);
+        ok &= WriteVisualFloat("GTAORadius", g_visualValues.gtaoRadius);
     }
     if (g_visualValues.gtaoBias != g_visualWritten.gtaoBias) {
-        WriteVisualFloat("GTAOBias", g_visualValues.gtaoBias);
+        ok &= WriteVisualFloat("GTAOBias", g_visualValues.gtaoBias);
     }
     if (g_visualValues.specularAAMode != g_visualWritten.specularAAMode) {
-        WriteVisualInt("SpecularAAMode", g_visualValues.specularAAMode);
+        ok &= WriteVisualInt("SpecularAAMode", g_visualValues.specularAAMode);
     }
     if (g_visualValues.skinWrapMode != g_visualWritten.skinWrapMode) {
-        WriteVisualInt("SkinWrapMode", g_visualValues.skinWrapMode);
+        ok &= WriteVisualInt("SkinWrapMode", g_visualValues.skinWrapMode);
     }
     if (g_visualValues.foliageBacklightMode !=
         g_visualWritten.foliageBacklightMode) {
-        WriteVisualInt("FoliageBacklightMode",
-                       g_visualValues.foliageBacklightMode);
+        ok &= WriteVisualInt("FoliageBacklightMode",
+                             g_visualValues.foliageBacklightMode);
     }
     if (g_visualValues.reshadeLightingMode !=
         g_visualWritten.reshadeLightingMode) {
-        WriteVisualInt("ReshadeLightingMode",
-                       g_visualValues.reshadeLightingMode);
+        ok &= WriteVisualInt("ReshadeLightingMode",
+                             g_visualValues.reshadeLightingMode);
     }
-    g_visualWritten = g_visualValues;
+    failed = !ok;
+    if (ok) {
+        g_visualWritten = g_visualValues;
+    }
+    return ok;
 }
 
 /* ---- frame cap values -----------------------------------------------------
@@ -729,15 +850,12 @@ int ReadFramecapKey(const char* section, const char* key, int fallback) {
                                  g_framecapIniPath.c_str());
 }
 
-void WriteFramecapKey(const char* section, const char* key, int value) {
-    char text[16];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", value);
-    WritePrivateProfileStringA(section, key, text,
-                               g_framecapIniPath.c_str());
+bool WriteFramecapKey(const char* section, const char* key, int value) {
+    return WriteIniInt(section, key, value, g_framecapIniPath, "framecap.ini");
 }
 
 void LoadFrameValues() {
-    g_frameLock = ReadFramecapKey("Cap", "LockFps", 0);
+    g_frameLock = ReadFramecapKey("Cap", "LockFps", 0) != 0 ? 1 : 0;
     g_frameMaxFps = ReadFramecapKey("Cap", "MaxFps", 60);
     if (g_frameMaxFps < 20) {
         g_frameMaxFps = 20;
@@ -748,18 +866,26 @@ void LoadFrameValues() {
     g_frameMaxFpsWritten = g_frameMaxFps;
 }
 
-void FlushFrameValues(bool force) {
+bool FlushFrameValues(bool force) {
     if (g_frameMaxFps == g_frameMaxFpsWritten) {
-        return;
+        return true;
     }
     static DWORD last = 0;
+    static bool failed = false;
     const DWORD now = GetTickCount();
     if (!force && now - last < 120) {
-        return;
+        return false;
+    }
+    if (force && failed && now - last < 1000) {
+        return false;
     }
     last = now;
-    WriteFramecapKey("Cap", "MaxFps", g_frameMaxFps);
-    g_frameMaxFpsWritten = g_frameMaxFps;
+    const bool ok = WriteFramecapKey("Cap", "MaxFps", g_frameMaxFps);
+    failed = !ok;
+    if (ok) {
+        g_frameMaxFpsWritten = g_frameMaxFps;
+    }
+    return ok;
 }
 
 /* ---- panel state ---------------------------------------------------------- */
@@ -960,6 +1086,7 @@ unsigned g_vaUsedMiB = 0;
 unsigned g_vaTotalMiB = 0;
 unsigned g_freeBlockMiB = 0;
 unsigned g_vramFreeMiB = 0;
+bool g_vramValid = false;
 
 void UpdateFrameStats() {
     LARGE_INTEGER now;
@@ -992,9 +1119,11 @@ void UpdateSystemStats(IDirect3DDevice9* device) {
         return;
     }
     g_lastSysQuery = now;
+    g_vramValid = false;
     if (device) {
         const UINT avail = device->GetAvailableTextureMem();
         g_vramFreeMiB = avail / (1024u * 1024u);
+        g_vramValid = true;
     }
     unsigned totalMiB = 0;
     MEMORYSTATUSEX ms;
@@ -1043,9 +1172,16 @@ void DrawStatsBox() {
     _snprintf_s(line2, sizeof(line2), _TRUNCATE, "%u / %u MiB (%u%%)",
                 g_vaUsedMiB, g_vaTotalMiB, pct);
     char line3[160];
-    _snprintf_s(line3, sizeof(line3), _TRUNCATE,
-                Tr("Free Block: %u MiB  |  VRAM: %u MiB free"),
-                g_freeBlockMiB, g_vramFreeMiB);
+    if (g_vramValid) {
+        _snprintf_s(line3, sizeof(line3), _TRUNCATE,
+                    Tr("Free Block: %u MiB  |  VRAM: %u MiB free"),
+                    g_freeBlockMiB, g_vramFreeMiB);
+    } else {
+        /* D3D10 panel has no IDirect3DDevice9 texture-memory query; do not
+           show a misleading "0 MiB free" (F-325). */
+        _snprintf_s(line3, sizeof(line3), _TRUNCATE,
+                    Tr("Free Block: %u MiB"), g_freeBlockMiB);
+    }
     const float padX = 13.0f * s;
     const float padY = 9.0f * s;
     ImGui::PushFont(NULL, 14.0f);
@@ -1347,17 +1483,17 @@ void DrawHudPage() {
     Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
 
     SectionHeader(Tr("Size"));
-    RowSliderInt(Tr("Whole HUD %"), &g_values.scalePercent, 50, 200, "%d%%", "live");
+    RowSliderInt(Tr("Whole HUD %"), &g_values.scalePercent, 10, 400, "%d%%", "live");
     Hint(Tr("Applies to every element below."));
 
     SectionHeader(Tr("Health & shield bars"));
-    RowSliderInt(Tr("Glyph size %"), &g_values.barIconScale, 25, 200, "%d%%", "live");
+    RowSliderInt(Tr("Glyph size %"), &g_values.barIconScale, 25, 300, "%d%%", "live");
     RowSliderInt(Tr("Glyph offset X"), &g_values.barIconOffsetX, -100, 100, "%d", "live");
     RowSliderInt(Tr("Glyph offset Y"), &g_values.barIconOffsetY, -100, 100, "%d", "live");
     Hint(Tr("Top-left vitals. The bars follow the HUD size; these are their glyphs."));
 
     SectionHeader(Tr("Trip's Status"));
-    RowSliderInt(Tr("Status size %"), &g_values.tripsStatusScale, 25, 200, "%d%%", "live");
+    RowSliderInt(Tr("Status size %"), &g_values.tripsStatusScale, 25, 300, "%d%%", "live");
     RowSliderInt(Tr("Locator ring %"), &g_values.overlayScale, 25, 200, "%d%%", "live");
     RowSliderInt(Tr("Ring offset X %"), &g_values.overlayOffsetX, -25, 25, "%d%%", "live");
     RowSliderInt(Tr("Ring offset Y %"), &g_values.overlayOffsetY, -25, 25, "%d%%", "live");
@@ -1380,7 +1516,7 @@ void DrawHudPage() {
     RowSliderInt(Tr("Text Y"), &g_values.orbTextDY, -100, 200, "%d", "live");
 
     SectionHeader(Tr("HUD text"));
-    RowSliderInt(Tr("HUD text %"), &g_values.textScale, 50, 200, "%d%%", "live");
+    RowSliderInt(Tr("HUD text %"), &g_values.textScale, 50, 300, "%d%%", "live");
     RowSliderInt(Tr("UI text %"), &g_values.uiTextScale, 50, 300, "%d%%", "live");
     Hint(Tr("Plain Canvas text (tips, prompts, orb number) and UI scene text (menus, EXTRAS, tutorial tips)."));
 
@@ -1429,8 +1565,12 @@ void DrawHudPage() {
             "icon 300, UI text 100."));
 }
 
+char g_displaySaveNote[256] = "";
+bool g_displaySaveNoteOk = true;
+
 void DrawDisplayPage() {
     const float s = g_uiScale;
+    const DisplayValues beforeEdits = g_displayValues;
     Hint(Tr("Changes are saved to display.ini and apply on the next launch."));
 
     SectionHeader(Tr("Display"));
@@ -1551,40 +1691,81 @@ void DrawDisplayPage() {
     const int oldHeight = g_displayValues.height;
     RowInputInt(Tr("Width"), &g_displayValues.width, "", 16);
     RowInputInt(Tr("Height"), &g_displayValues.height, "", 8);
+    if (g_displayValues.width < 0) g_displayValues.width = 0;
+    if (g_displayValues.height < 0) g_displayValues.height = 0;
+    if (g_displayValues.width > kDisplayMaxDim)
+        g_displayValues.width = kDisplayMaxDim;
+    if (g_displayValues.height > kDisplayMaxDim)
+        g_displayValues.height = kDisplayMaxDim;
+    /* 0 x 0 means "the game's choice": when one field is cleared, clear the
+       other too so the pair stays meaningful. */
+    if (oldWidth != 0 && g_displayValues.width == 0)
+        g_displayValues.height = 0;
+    if (oldHeight != 0 && g_displayValues.height == 0)
+        g_displayValues.width = 0;
     if (g_displayValues.width != oldWidth || g_displayValues.height != oldHeight) {
         g_displayValues.autoResolution = 0;
     }
-    Hint(Tr("0 x 0 = the game's choice. With a gamepad, focus a field and "
-            "press left/right to adjust it; A edits the number."));
+    if (!DisplayResolutionValid(g_displayValues.width, g_displayValues.height)) {
+        Hint(Tr("Width and Height must both be set (minimum 320 x 200), or both "
+                "0 for the game's choice."));
+    } else {
+        Hint(Tr("0 x 0 = the game's choice. With a gamepad, focus a field and "
+                "press left/right to adjust it; A edits the number."));
+    }
 
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
-    static char saveNote[256] = "";
     if (BlueButton(Tr("Save display settings"))) {
-        FlushDisplayValues();
-        if (g_displayValues.autoResolution != 0) {
-            _snprintf_s(saveNote, sizeof(saveNote), _TRUNCATE, "%s",
-                        Tr("Saved. The matching monitor preset will be chosen at the next launch."));
+        if (!DisplayResolutionValid(g_displayValues.width,
+                                    g_displayValues.height)) {
+            _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
+                        _TRUNCATE, "%s",
+                        Tr("Width and Height must both be set (minimum 320 x 200), "
+                           "or both 0 for the game's choice."));
+            g_displaySaveNoteOk = false;
+        } else if (FlushDisplayValues(true)) {
+            if (g_displayValues.autoResolution != 0) {
+                _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
+                            _TRUNCATE, "%s",
+                            Tr("Saved. The matching monitor preset will be chosen at the next launch."));
+            } else {
+                _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
+                            _TRUNCATE,
+                            Tr("Saved. Restart the game to apply %dx%d."),
+                            g_displayValues.width, g_displayValues.height);
+            }
+            g_displaySaveNoteOk = true;
         } else {
-            _snprintf_s(saveNote, sizeof(saveNote), _TRUNCATE,
-                        Tr("Saved. Restart the game to apply %dx%d."),
-                        g_displayValues.width, g_displayValues.height);
+            _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
+                        _TRUNCATE,
+                        Tr("Could not save %s. Check that the file is not "
+                           "read-only or locked."),
+                        "display.ini");
+            g_displaySaveNoteOk = false;
         }
     }
-    if (saveNote[0]) {
-        Hint(saveNote);
+    if (g_displaySaveNote[0]) {
+        if (g_displaySaveNoteOk) {
+            Hint(g_displaySaveNote);
+        } else {
+            Notice(g_displaySaveNote, ImVec4(0.96f, 0.62f, 0.42f, 1.0f));
+        }
     }
     if (g_backend == kPanelBackendDx10 && g_swapChain10) {
         DXGI_SWAP_CHAIN_DESC desc;
         ZeroMemory(&desc, sizeof(desc));
         if (SUCCEEDED(g_swapChain10->GetDesc(&desc))) {
-            char nowText[96];
+            char nowText[128];
             _snprintf_s(nowText, sizeof(nowText), _TRUNCATE,
-                        "Now: %ux%u %s (D3D10)", desc.BufferDesc.Width,
+                        Tr("Now: %ux%u %s"), desc.BufferDesc.Width,
                         desc.BufferDesc.Height,
-                        desc.Windowed ? "windowed" : "fullscreen");
+                        desc.Windowed ? Tr("windowed") : Tr("fullscreen"));
+            const size_t nowLen = strlen(nowText);
+            _snprintf_s(nowText + nowLen, sizeof(nowText) - nowLen,
+                        _TRUNCATE, " (D3D10)");
             ImGui::TextColored(ImVec4(0.76f, 0.86f, 0.96f, 1.0f), "%s", nowText);
         }
-        ImGui::TextColored(kDimTextColor, "Desktop: %ux%u",
+        ImGui::TextColored(kDimTextColor, Tr("Desktop: %ux%u"),
                            (unsigned)GetSystemMetrics(SM_CXSCREEN),
                            (unsigned)GetSystemMetrics(SM_CYSCREEN));
     } else if (g_device) {
@@ -1655,9 +1836,12 @@ void DrawDisplayPage() {
         g_frameLock = lock ? 1 : 0;
         WriteFramecapKey("Cap", "LockFps", g_frameLock);
     }
-    RowSliderInt(Tr("Target FPS"), &g_frameMaxFps, 30, 300, "%d", "live");
-    Hint(Tr("30-300 FPS. The Chapter 13 softlock guard uses 60 FPS while it is armed, then returns to this setting."));
+    RowSliderInt(Tr("Target FPS"), &g_frameMaxFps, 20, 300, "%d", "live");
+    Hint(Tr("20-300 FPS. The Chapter 13 softlock guard uses 60 FPS while it is armed, then returns to this setting."));
     Hint(Tr("Restart the game to apply. The game's RESOLUTION row stays inert while this is on."));
+    if (memcmp(&beforeEdits, &g_displayValues, sizeof(g_displayValues)) != 0) {
+        g_displaySaveNote[0] = '\0';
+    }
 }
 
 void DrawVisualsPage() {
@@ -1669,7 +1853,7 @@ void DrawVisualsPage() {
     }
     RowSliderFloat(Tr("GT7 strength"), &g_visualValues.tonemapStrength, 0.0f, 1.0f,
                    "%.2f", "live");
-    RowSliderFloat(Tr("Saturation"), &g_visualValues.saturation, 0.8f, 1.4f,
+    RowSliderFloat(Tr("Saturation"), &g_visualValues.saturation, 0.5f, 2.0f,
                    "%.2f", "live");
 
     SectionHeader(Tr("Supersampling"));
@@ -1689,17 +1873,19 @@ void DrawVisualsPage() {
 
     if (g_backend == kPanelBackendDx10) {
         /* Native D3D10 MSAA, directly under SSAA: stored in display.ini
-           [Display] D3D10MaxMsaa (1/2/4/8) and applied on the next launch. */
+           [Display] D3D10MaxMsaa (0 = game default, 1/2/4/8) and applied on
+           the next launch. */
         SectionHeader(Tr("Anti-aliasing"));
-        const char* msaaItems[] = { Tr("Off"), "2x", "4x", "8x" };
-        const int msaaSamples[] = { 1, 2, 4, 8 };
+        const char* msaaItems[] = { Tr("Game default"), Tr("Off"), "2x", "4x",
+                                    "8x" };
+        const int msaaSamples[] = { 0, 1, 2, 4, 8 };
         int msaaIndex = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (msaaSamples[i] == g_displayValues.d3d10MaxMsaa) {
                 msaaIndex = i;
             }
         }
-        if (RowCombo(Tr("MSAA"), &msaaIndex, msaaItems, 4, "")) {
+        if (RowCombo(Tr("MSAA"), &msaaIndex, msaaItems, 5, "")) {
             g_displayValues.d3d10MaxMsaa = msaaSamples[msaaIndex];
         }
         Hint(Tr("Smooths geometry edges. 4x is a good balance; 8x is heavy at 4K. "
@@ -1837,26 +2023,23 @@ void DrawPanelPage() {
     int scale = (int)g_settings.uiScale;
     if (RowSliderInt(Tr("Panel size %"), &scale, 60, 300, "%d%%", "live")) {
         g_settings.uiScale = (unsigned)scale;
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", scale);
-        WritePrivateProfileStringA("Panel", "UiScale", text, g_iniPath.c_str());
+        WriteIniInt("Panel", "UiScale", scale, g_iniPath, "hudgui.ini");
         g_pendingUiScale = true;
     }
     Hint(Tr("100% = the same panel size at every resolution; the layout scales with the render height."));
 
     if (RowSliderFloat(Tr("Opacity"), &g_settings.opacity, 0.35f, 1.0f, "%.2f",
                        "live")) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%.2f", g_settings.opacity);
-        WritePrivateProfileStringA("Panel", "Opacity", text, g_iniPath.c_str());
+        WriteIniFloat("Panel", "Opacity", g_settings.opacity, g_iniPath,
+                      "hudgui.ini", "%.2f");
     }
 
     bool stats = g_settings.statsAlways != 0;
     if (RowCheckbox(Tr("Stats box while closed"), &stats, "live")) {
         g_settings.statsAlways = stats ? 1 : 0;
-        WritePrivateProfileStringA("Panel", "StatsAlways",
-                                   g_settings.statsAlways ? "1" : "0",
-                                   g_iniPath.c_str());
+        WriteIniValue("Panel", "StatsAlways",
+                      g_settings.statsAlways ? "1" : "0", g_iniPath,
+                      "hudgui.ini");
     }
     Hint(Tr("Top-right box: FPS and frame time, 32-bit address space, largest free block and free VRAM. "
             "It is always shown while this panel is open."));
@@ -1886,8 +2069,8 @@ void DrawPanelPage() {
                             _TRUNCATE, "%s", kUiLanguages[languageIndex - 1].code);
                 g_panelLanguage = languageIndex - 1;
             }
-            WritePrivateProfileStringA("Panel", "Language", g_settings.language,
-                                       g_iniPath.c_str());
+            WriteIniValue("Panel", "Language", g_settings.language, g_iniPath,
+                          "hudgui.ini");
             Log(EE_LEVEL_INFO, "hudgui: language %s (%s, from %s)",
                 kUiLanguages[g_panelLanguage].code,
                 kUiLanguages[g_panelLanguage].nativeName, g_settings.language);
@@ -2079,11 +2262,8 @@ void DrawMainPanel() {
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         if (ImGui::SliderFloat("##op", &g_settings.opacity, 0.35f, 1.0f,
                                "%.2f")) {
-            char text[16];
-            _snprintf_s(text, sizeof(text), _TRUNCATE, "%.2f",
-                        g_settings.opacity);
-            WritePrivateProfileStringA("Panel", "Opacity", text,
-                                       g_iniPath.c_str());
+            WriteIniFloat("Panel", "Opacity", g_settings.opacity, g_iniPath,
+                          "hudgui.ini", "%.2f");
         }
         ImGui::PopItemFlag();
         ImGui::PopID();
@@ -2195,6 +2375,16 @@ void DrawMainPanel() {
                 DrawPanelPage();
                 break;
         }
+        if (g_iniWriteError &&
+            GetTickCount() - g_iniWriteErrorTick < 8000) {
+            char writeError[256];
+            _snprintf_s(writeError, sizeof(writeError), _TRUNCATE,
+                        Tr("Could not save %s. Check that the file is not "
+                           "read-only or locked."),
+                        g_iniWriteErrorFile[0] ? g_iniWriteErrorFile
+                                               : "the INI file");
+            Notice(writeError, ImVec4(0.96f, 0.62f, 0.42f, 1.0f));
+        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
@@ -2228,7 +2418,7 @@ void DrawPanel() {
        own timers; Flush* is throttled to 120 ms and is a no-op when nothing
        changed. Force the last drag out when the panel closes. */
     FlushHudValues(!g_open);
-    FlushDisplayValues();
+    FlushDisplayValues(false);
     FlushVisualValues(!g_open);
     FlushFrameValues(!g_open);
 }
@@ -2298,7 +2488,7 @@ void ApplyPanelOpen(bool open) {
     }
     if (!open) {
         FlushHudValues(true);   /* do not lose the last drag */
-        FlushDisplayValues();
+        FlushDisplayValues(true);
         FlushVisualValues(true);
         FlushFrameValues(true);
     }
@@ -2306,6 +2496,7 @@ void ApplyPanelOpen(bool open) {
     SetCursorVisible(!open);
     Log(EE_LEVEL_INFO, "hudgui: panel %s", open ? "opened" : "closed");
     if (open) {
+        g_displaySaveNote[0] = '\0';
         LoadHudValues();
         LoadDisplayValues();
         LoadFrameValues();
@@ -2456,6 +2647,21 @@ ID3D10BlendState* g_imgui10Blend = NULL;
 ID3D10RasterizerState* g_imgui10Raster = NULL;
 ID3D10DepthStencilState* g_imgui10Depth = NULL;
 ID3D10SamplerState* g_imgui10Sampler = NULL;
+IDXGISwapChain* g_imgui10RtvSwapChain = NULL;
+ID3D10Texture2D* g_imgui10RtvBackBuffer = NULL;
+ID3D10RenderTargetView* g_imgui10Rtv = NULL;
+
+void ReleaseImGui10RtvCache() {
+    if (g_imgui10Rtv) {
+        g_imgui10Rtv->Release();
+        g_imgui10Rtv = NULL;
+    }
+    if (g_imgui10RtvBackBuffer) {
+        g_imgui10RtvBackBuffer->Release();
+        g_imgui10RtvBackBuffer = NULL;
+    }
+    g_imgui10RtvSwapChain = NULL;
+}
 
 bool InitD3D10ImGuiRenderer(ID3D10Device* device) {
     if (!device) {
@@ -2680,18 +2886,32 @@ void RenderImGui10(IDXGISwapChain* swapChain, ImDrawData* draw_data) {
     if (!EnsureImGui10Buffers(draw_data)) {
         return;
     }
+    /* Cache the backbuffer RTV: it stayed constant across frames and every
+       F10 panel frame used to create and destroy a new view (F-325). */
     ID3D10Texture2D* backBuffer = NULL;
     if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
                                     (void**)&backBuffer)) || !backBuffer) {
         return;
     }
-    ID3D10RenderTargetView* rtv = NULL;
-    const HRESULT rtvResult =
-        g_device10->CreateRenderTargetView(backBuffer, NULL, &rtv);
-    backBuffer->Release();
-    if (FAILED(rtvResult) || !rtv) {
-        return;
+    if (g_imgui10RtvSwapChain != swapChain ||
+        g_imgui10RtvBackBuffer != backBuffer) {
+        ReleaseImGui10RtvCache();
+        const HRESULT rtvResult =
+            g_device10->CreateRenderTargetView(backBuffer, NULL, &g_imgui10Rtv);
+        if (FAILED(rtvResult) || !g_imgui10Rtv) {
+            if (g_imgui10Rtv) {
+                g_imgui10Rtv->Release();
+                g_imgui10Rtv = NULL;
+            }
+            backBuffer->Release();
+            return;
+        }
+        g_imgui10RtvSwapChain = swapChain;
+        g_imgui10RtvBackBuffer = backBuffer;   /* keeps the GetBuffer ref */
+    } else {
+        backBuffer->Release();   /* cache already owns a reference */
     }
+    ID3D10RenderTargetView* rtv = g_imgui10Rtv;
 
     void* vbMapped = NULL;
     void* ibMapped = NULL;
@@ -2700,7 +2920,6 @@ void RenderImGui10(IDXGISwapChain* swapChain, ImDrawData* draw_data) {
         if (vbMapped) {
             g_imgui10VB->Unmap();
         }
-        rtv->Release();
         return;
     }
     ImDrawIdx* idxDst = (ImDrawIdx*)ibMapped;
@@ -2947,7 +3166,6 @@ void RenderImGui10(IDXGISwapChain* swapChain, ImDrawData* draw_data) {
     if (savedPsCb) {
         savedPsCb->Release();
     }
-    rtv->Release();
 }
 
 void AddPanelCursor10(const ImVec2& pos, float scale) {
@@ -3320,6 +3538,36 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     }
     g_keyWasDown = down;
 
+    /* Hidden-panel fast path: with the panel closed and the stats box off
+       there is nothing to draw, so skip ImGui's frame, font atlas upload and
+       full-screen overlay pass entirely. The keyboard toggle above and a
+       direct XInput poll cover opening; once open the normal ImGui path takes
+       over. */
+    if (!g_open && !g_settings.statsAlways) {
+        bool padCombo = false;
+        if (foreground && g_realXInputGetState) {
+            for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
+                 ++index) {
+                XINPUT_STATE state;
+                ZeroMemory(&state, sizeof(state));
+                if (g_realXInputGetState(index, &state) == ERROR_SUCCESS) {
+                    const WORD buttons = state.Gamepad.wButtons;
+                    if ((buttons & XINPUT_GAMEPAD_LEFT_THUMB) &&
+                        (buttons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+                        padCombo = true;
+                    }
+                }
+            }
+        }
+        if (padCombo && !g_padToggleHeld) {
+            ApplyPanelOpen(true);
+        }
+        g_padToggleHeld = padCombo;
+        if (!g_open) {
+            return;
+        }
+    }
+
     /* The game hides the system cursor and keeps it hidden, so a single
        ShowCursor on open is cancelled a frame later - which is why the
        pointer was invisible over the panel. A solid pointer is drawn into the
@@ -3436,7 +3684,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         /* Closed with the title-bar X, not the F10 key: flush and put
            the system cursor back. */
         FlushHudValues(true);
-        FlushDisplayValues();
+        FlushDisplayValues(true);
         FlushVisualValues(true);
         FlushFrameValues(true);
         SetCursorVisible(true);
@@ -3537,6 +3785,7 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainPanelDetour(
                                                     swapChain);
     if (SUCCEEDED(result) && swapChain && *swapChain) {
         if (g_swapChain10 != *swapChain) {
+            ReleaseImGui10RtvCache();
             if (g_swapChain10) {
                 g_swapChain10->Release();
             }
@@ -3553,6 +3802,7 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainPanelDetour(
             activeDevice = (ID3D10Device*)device;
         }
         if (activeDevice && g_device10 != activeDevice) {
+            ReleaseImGui10RtvCache();
             if (g_device10) {
                 g_device10->Release();
             }
@@ -3744,6 +3994,13 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         kUiLanguages[g_panelLanguage].code, kUiLanguages[g_panelLanguage].nativeName,
         g_settings.language, g_hudIniPath.c_str());
     return 1;
+}
+
+/* Called by display.asi before IDXGISwapChain::ResizeBuffers. DXGI requires
+   every reference to the old backbuffer (including an RTV) to be released
+   before the resize, or ResizeBuffers fails with DXGI_ERROR_INVALID_CALL. */
+extern "C" __declspec(dllexport) void __cdecl EEHudGuiReleaseD3D10BackBuffer() {
+    ReleaseImGui10RtvCache();
 }
 
 /* Called by display.asi from its D3D10 swap-chain Present detour, after the

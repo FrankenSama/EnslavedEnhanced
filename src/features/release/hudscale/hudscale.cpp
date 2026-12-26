@@ -125,12 +125,12 @@ extern "C" { unsigned g_hideUi = 0; }
 
 /* Defaults locked in from the owner's tuning session, 2026-11-28:
    ScalePercent 92, whole sheet, BarIconOffsetX -3, BarIconOffsetY -7,
-   BarIconScale 68, Trip's Status 81, subtitles 130, orb text offset 72,39.
+   BarIconScale 68, Trip's Status 81, subtitles 130, orb text offset 50,39.
    The sheet is only ever drawn whole: splitting it placed the glyphs precisely
    but cut the glow against the sub-rectangle edge (F-062 to F-065). */
 Settings g_settings = { true, 720, 8, 92, false, false,
                         -3, -7, 68, 100, 81, 100, 0, 0, 0, 0, 0,
-                        100, 100, 720, 100, 1440, 100, 720, 130, 0, 72, 39,
+                        100, 100, 720, 100, 1440, 100, 720, 130, 0, 50, 39,
                         false, 1234, false, false, false, 100 };
 
 void Log(int level, const char* format, ...);
@@ -1261,11 +1261,13 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
         }
     }
 
-    /* The settings panel writes this ini while the game runs, so re-read it when
-       the file changes. Cheap: a file-time check every 60 widget updates. */
-    static unsigned reloadTick = 0;
-    if (++reloadTick >= 60) {
-        reloadTick = 0;
+    /* The settings panel writes this ini while the game runs, so re-read it
+       when the file changes. Time-based (250 ms) rather than tied to a count
+       of widget updates, which can be very frequent or very rare. */
+    static DWORD lastIniCheck = 0;
+    const DWORD iniNow = GetTickCount();
+    if (lastIniCheck == 0 || iniNow - lastIniCheck >= 250) {
+        lastIniCheck = iniNow;
         WIN32_FILE_ATTRIBUTE_DATA info;
         if (GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard, &info)) {
             if (g_iniLastWrite.dwLowDateTime != info.ftLastWriteTime.dwLowDateTime ||
@@ -1283,10 +1285,11 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
         }
     }
 
-    /* One summary per 1200 widget updates, so a session that reached dialogue
-       says how many text calls each path saw. */
+    /* Diagnostic only: one summary per 1200 widget updates while a text/tile
+       log flag is enabled. */
     static unsigned summaryTick = 0;
-    if (++summaryTick >= 1200) {
+    if ((g_settings.logBlitter || g_settings.logTiles) &&
+        ++summaryTick >= 1200) {
         summaryTick = 0;
         Log(EE_LEVEL_INFO, "hudscale: text calls plain %u, clipped %u, distinct "
             "pairs %u, base jumps ignored %u, UI text hooks %u, UI tile hits %u "
@@ -1720,10 +1723,16 @@ void LoadSettings(const std::string& path) {
     g_hideHud = (g_settings.enabled && hideHud) ? 1u : 0u;
     g_settings.referenceHeight =
         (unsigned)GetPrivateProfileIntA("HUD", "ReferenceHeight", 720, ini);
+    if (g_settings.referenceHeight < 360) {
+        g_settings.referenceHeight = 360;
+    }
+    if (g_settings.referenceHeight > 4320) {
+        g_settings.referenceHeight = 4320;
+    }
     g_settings.logFirst =
         (unsigned)GetPrivateProfileIntA("HUD", "LogFirst", 8, ini);
     g_settings.scalePercent =
-        (unsigned)GetPrivateProfileIntA("HUD", "ScalePercent", 100, ini);
+        (unsigned)GetPrivateProfileIntA("HUD", "ScalePercent", 92, ini);
     g_settings.materialBrightness =
         (unsigned)GetPrivateProfileIntA("HUD", "MaterialBrightness", 100, ini);
     if (g_settings.materialBrightness < 10) {
@@ -1737,14 +1746,14 @@ void LoadSettings(const std::string& path) {
     g_settings.logTextures =
         GetPrivateProfileIntA("HUD", "LogTextures", 0, ini) != 0;
     g_settings.barIconOffsetX =
-        ReadHudInt("BarIconOffsetX", "IconOffsetX", 0, ini);
+        ReadHudInt("BarIconOffsetX", "IconOffsetX", -3, ini);
     if (g_settings.barIconOffsetX < -100) g_settings.barIconOffsetX = -100;
     if (g_settings.barIconOffsetX > 100) g_settings.barIconOffsetX = 100;
     g_settings.barIconOffsetY =
-        ReadHudInt("BarIconOffsetY", "IconOffsetY", -10, ini);
+        ReadHudInt("BarIconOffsetY", "IconOffsetY", -7, ini);
     if (g_settings.barIconOffsetY < -100) g_settings.barIconOffsetY = -100;
     if (g_settings.barIconOffsetY > 100) g_settings.barIconOffsetY = 100;
-    g_settings.barIconScale = ReadHudInt("BarIconScale", "IconScale", 100, ini);
+    g_settings.barIconScale = ReadHudInt("BarIconScale", "IconScale", 68, ini);
     if (g_settings.barIconScale < 25) g_settings.barIconScale = 25;
     if (g_settings.barIconScale > 300) g_settings.barIconScale = 300;
     g_settings.textScale =
@@ -1784,16 +1793,16 @@ void LoadSettings(const std::string& path) {
     }
     SyncMenuCaptureDivider();
     g_settings.subtitleScale =
-        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleScale", 100, ini);
+        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleScale", 130, ini);
     if (g_settings.subtitleScale < 50) g_settings.subtitleScale = 50;
     if (g_settings.subtitleScale > 300) g_settings.subtitleScale = 300;
     g_settings.tripsStatusScale =
-        (unsigned)ReadHudInt("TripsStatusScale", "CornerIconScale", 100, ini);
+        (unsigned)ReadHudInt("TripsStatusScale", "CornerIconScale", 81, ini);
     if (g_settings.tripsStatusScale < 25) {
         g_settings.tripsStatusScale = 25;
     }
-    if (g_settings.tripsStatusScale > 200) {
-        g_settings.tripsStatusScale = 200;
+    if (g_settings.tripsStatusScale > 300) {
+        g_settings.tripsStatusScale = 300;
     }
     g_settings.overlayScale =
         (unsigned)GetPrivateProfileIntA("HUD", "OverlayScale", 70, ini);
@@ -2988,11 +2997,16 @@ void ProbeUiMatrixOnce() {
    apply the values from the tile path (after the script's own write). */
 int g_maskEntry[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 bool g_maskEntriesMapped = false;
+void* g_maskMappedMI = NULL;
 
 void MapMaskEntries(void* mi) {
-    if (g_maskEntriesMapped) {
+    if (g_maskEntriesMapped && g_maskMappedMI == mi) {
         return;
     }
+    for (int i = 0; i < 8; ++i) {
+        g_maskEntry[i] = -1;
+    }
+    g_maskEntriesMapped = false;
     unsigned char* data = NULL;
     int count = 0, maximum = 0;
     unsigned headerOffset = 0;
@@ -3007,6 +3021,7 @@ void MapMaskEntries(void* mi) {
             g_maskEntry[text[0] - '1'] = i;
         }
     }
+    g_maskMappedMI = mi;
     g_maskEntriesMapped = true;
     Log(EE_LEVEL_INFO, "hudscale: ring mask entries: 1=%d 2=%d 3=%d 4=%d "
         "5=%d 6=%d 7=%d 8=%d", g_maskEntry[0], g_maskEntry[1], g_maskEntry[2],
@@ -3018,7 +3033,9 @@ void ApplyVisibleIconMasks(void* mi) {
     if (!mi) {
         return;
     }
-    if (!g_maskEntriesMapped) {
+    /* The material instance can be re-created when the radial menu reopens;
+       stale entry indices would write the wrong scalars. */
+    if (!g_maskEntriesMapped || g_maskMappedMI != mi) {
         MapMaskEntries(mi);
     }
     if (!g_ringDrawValid) {
@@ -4458,13 +4475,13 @@ unsigned g_seenHudMaterials[64];
 int g_seenHudMaterialCount = 0;
 
 bool MarkHudMaterialSeen(unsigned material) {
+    if (g_seenHudMaterialCount >= 64) {
+        return false;   /* log list full: skip the per-call scan */
+    }
     for (int i = 0; i < g_seenHudMaterialCount; ++i) {
         if (g_seenHudMaterials[i] == material) {
             return false;
         }
-    }
-    if (g_seenHudMaterialCount >= 64) {
-        return false;
     }
     g_seenHudMaterials[g_seenHudMaterialCount++] = material;
     return true;
@@ -4512,11 +4529,19 @@ extern "C" void NoteTileCall(const unsigned* p) {
             g_subScaleMinusOne = 0.0f;
             g_captionOneMinusK = 0.0f;
             g_captionDX = 0.0f;
+            g_isRingTile = false;
             RestoreRingMasks(g_ringStaticMI);
         }
         const unsigned ret = p[0];
         const unsigned item = p[1];
         SetActiveFCanvas((void*)(uintptr_t)item);
+        g_uiScaleTextTile = 0u;
+        /* Everything below is read-only diagnostic bookkeeping (O(seen) scan
+           per tile draw). Keep it behind the diagnostic flags so normal play
+           only pays for SetActiveFCanvas and the safety gate. */
+        if (!g_settings.logTiles && !g_settings.logBlitter) {
+            return;
+        }
         const float x = *(const float*)&p[2];
         const float y = *(const float*)&p[3];
         const float w = *(const float*)&p[4];
@@ -4582,7 +4607,6 @@ extern "C" void NoteTileCall(const unsigned* p) {
            around the labels, not the glyphs. Keep the probe for diagnostics,
            but do not scale them: the labels belong to UIComp_DrawString/UIString
            and need the UI scene/font path instead. */
-        g_uiScaleTextTile = 0u;
         (void)textLine;
 
         if (ret == g_uiTileReturn && material != 0 && textLine) {
@@ -6744,7 +6768,11 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     InstallSubtitleScale();
     InstallUiTextScale();
     InstallUiTileTextScale();
-    InstallUiFontProbe();
+    /* Diagnostic-only per-glyph probe: installing it in normal play added a
+       wrapped call for every glyph drawn. */
+    if (g_settings.logBlitter || g_settings.logTextures) {
+        InstallUiFontProbe();
+    }
     InstallMenuCaptureAspect();
     InstallMenuProjectionHook();
 

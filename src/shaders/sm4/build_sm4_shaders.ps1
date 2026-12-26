@@ -1,8 +1,36 @@
 param(
-    [string]$Fxc = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x86\fxc.exe",
-    [switch]$Deploy
+    [string]$Fxc = '',
+    [switch]$Check
 )
 $ErrorActionPreference = 'Stop'
+function Find-Fxc {
+    $candidates = @()
+    $roots = @(
+        [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),
+        [Environment]::GetEnvironmentVariable('ProgramFiles')
+    )
+    foreach ($root in $roots) {
+        if (-not $root) { continue }
+        $bin = Join-Path $root 'Windows Kits\10\bin'
+        if (-not (Test-Path $bin)) { continue }
+        foreach ($version in (Get-ChildItem $bin -Directory | Sort-Object Name -Descending)) {
+            $candidate = Join-Path $version.FullName 'x86\fxc.exe'
+            if (Test-Path $candidate) { $candidates += $candidate }
+        }
+    }
+    $onPath = Get-Command fxc.exe -ErrorAction SilentlyContinue
+    if ($onPath) { $candidates += $onPath.Source }
+    return ($candidates | Select-Object -First 1)
+}
+if (-not $Fxc) {
+    $Fxc = Find-Fxc
+    if (-not $Fxc) {
+        Write-Error 'fxc.exe not found; install the Windows SDK or pass -Fxc <path>'
+    }
+}
+if (-not (Test-Path $Fxc)) {
+    Write-Error "fxc not found: $Fxc"
+}
 $inc = $PSScriptRoot
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $out = Join-Path $repoRoot 'build\shadercompile\sm4\out'
@@ -23,10 +51,6 @@ function Compile($source, $entry, $chunks, $defines, $destName) {
     $fxcExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction
     if ($fxcExit -ne 0 -or -not (Test-Path $dest)) { throw "fxc failed for ${destName}: $outText" }
-    Copy-Item $dest (Join-Path $out ("ps_$destName")) -Force
-    if ($Deploy) {
-        $repo = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
-    }
     Write-Host ("{0}  {1} bytes" -f $destName, (Get-Item $dest).Length)
 }
 Compile 'ShadowProjectionPixelShader_EE.usf' 'Main' 4 @() 'BA08E0D2.bin'
@@ -114,7 +138,42 @@ $dest = Join-Path $out '6B854481.bin'
 & $Fxc /nologo /T ps_4_0 /E MainPixelShaderDynamicVelocitiesOnly /Gec /Gfa /I $inc /D PIXELSHADER=1 /D VERTEXSHADER=0 /D COMPILER_HLSL=1 /D SM4_PROFILE=1 /D NUM_SAMPLES=5 /Fo $dest (Join-Path $inc 'MotionBlurShader_EE.usf')
 if ($LASTEXITCODE -ne 0) { throw 'fxc failed for motion blur (dynamic velocities only)' }
 Write-Host ("6B854481.bin  {0} bytes" -f (Get-Item $dest).Length)
-if ($Deploy) {
+if ($Check) {
+    # Verify every freshly compiled blob against the shipped store without
+    # touching shaderinject10\ps or families.
     $ps = Join-Path $repoRoot 'shaderinject10\ps'
-    Write-Host "compiled blobs in $out; copy the needed ones to $ps manually after RDEF validation"
+    $famStore = Join-Path $repoRoot 'shaderinject10\families'
+    $mismatches = 0
+    $checked = 0
+    foreach ($file in (Get-ChildItem $out -File | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}\.bin$' })) {
+        $shipped = Join-Path $ps $file.Name
+        $checked++
+        if (-not (Test-Path $shipped)) {
+            Write-Host ("MISSING in shaderinject10\ps: {0}" -f $file.Name)
+            $mismatches++
+            continue
+        }
+        if ((Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne
+            (Get-FileHash $shipped -Algorithm SHA256).Hash) {
+            Write-Host ("DIFFERS from shaderinject10\ps: {0}" -f $file.Name)
+            $mismatches++
+        }
+    }
+    foreach ($file in (Get-ChildItem $fam -File)) {
+        $shipped = Join-Path $famStore $file.Name
+        $checked++
+        if (-not (Test-Path $shipped) -or
+            (Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne
+            (Get-FileHash $shipped -Algorithm SHA256).Hash) {
+            Write-Host ("MISMATCH in shaderinject10\families: {0}" -f $file.Name)
+            $mismatches++
+        }
+    }
+    if ($checked -eq 0 -or $mismatches -gt 0) {
+        Write-Error ("shader check FAILED: {0} of {1} blobs differ from shaderinject10" -f $mismatches, $checked)
+        exit 1
+    }
+    Write-Host ("shader check OK: {0} blobs match shaderinject10 byte-for-byte" -f $checked)
+    exit 0
 }
+Write-Host "compiled blobs in $out; run with -Check to verify them against shaderinject10\ps and families"

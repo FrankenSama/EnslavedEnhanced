@@ -61,6 +61,13 @@ struct D3D10GTAOState {
     ID3D10BlendState* replaceRgbBlend;
     ID3D10Buffer* params;
     bool failed;
+    bool targetFailed;
+    UINT failedWidth;
+    UINT failedHeight;
+    DXGI_FORMAT failedFormat;
+    UINT failedSamples;
+    bool depthResolveAttempted[3];   /* 2x, 4x, 8x shader slot */
+    bool loggedResolveSkip;
     bool loggedActive;
     bool loggedUnsupported;
     bool loggedMsaaSkip;
@@ -246,6 +253,15 @@ void ReleaseD3D10GTAOAll() {
     if (s.params) { s.params->Release(); s.params = NULL; }
     s.ownerDevice = NULL;
     s.failed = false;
+    s.targetFailed = false;
+    s.failedWidth = 0;
+    s.failedHeight = 0;
+    s.failedFormat = DXGI_FORMAT_UNKNOWN;
+    s.failedSamples = 0;
+    s.depthResolveAttempted[0] = false;
+    s.depthResolveAttempted[1] = false;
+    s.depthResolveAttempted[2] = false;
+    s.loggedResolveSkip = false;
     s.loggedActive = false;
     s.loggedUnsupported = false;
     s.loggedMsaaSkip = false;
@@ -317,34 +333,39 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
             return false;
         }
     }
-    if (!s.depthResolve2Ps) {
+    /* MSAA depth-resolve shaders are per sample count: a failure for one
+       count must not disable 1x or the other MSAA modes. Try each once. */
+    if (!s.depthResolve2Ps && !s.depthResolveAttempted[0]) {
+        s.depthResolveAttempted[0] = true;
         if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve2PS,
                                      sizeof(kD3D10GTAODepthResolve2PS),
                                      &s.depthResolve2Ps))) {
-            s.failed = true;
+            s.depthResolve2Ps = NULL;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 2x depth-resolve "
-                "shader creation failed; AO disabled");
-            return false;
+                "shader creation failed; 2x MSAA AO skipped, other modes "
+                "unaffected");
         }
     }
-    if (!s.depthResolve4Ps) {
+    if (!s.depthResolve4Ps && !s.depthResolveAttempted[1]) {
+        s.depthResolveAttempted[1] = true;
         if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve4PS,
                                      sizeof(kD3D10GTAODepthResolve4PS),
                                      &s.depthResolve4Ps))) {
-            s.failed = true;
+            s.depthResolve4Ps = NULL;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 4x depth-resolve "
-                "shader creation failed; AO disabled");
-            return false;
+                "shader creation failed; 4x MSAA AO skipped, other modes "
+                "unaffected");
         }
     }
-    if (!s.depthResolve8Ps) {
+    if (!s.depthResolve8Ps && !s.depthResolveAttempted[2]) {
+        s.depthResolveAttempted[2] = true;
         if (!realPS || FAILED(realPS(device, kD3D10GTAODepthResolve8PS,
                                      sizeof(kD3D10GTAODepthResolve8PS),
                                      &s.depthResolve8Ps))) {
-            s.failed = true;
+            s.depthResolve8Ps = NULL;
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA 8x depth-resolve "
-                "shader creation failed; AO disabled");
-            return false;
+                "shader creation failed; 8x MSAA AO skipped, other modes "
+                "unaffected");
         }
     }
     if (!s.raster) {
@@ -424,6 +445,16 @@ bool CreateD3D10GTAOStates(D3D10DeviceEntry* entry) {
     return true;
 }
 
+void MarkD3D10GTAOTargetsFailed(UINT width, UINT height, DXGI_FORMAT format,
+                                UINT samples) {
+    D3D10GTAOState& s = g_d3d10GTAO;
+    s.targetFailed = true;
+    s.failedWidth = width;
+    s.failedHeight = height;
+    s.failedFormat = format;
+    s.failedSamples = samples;
+}
+
 bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
                             DXGI_FORMAT format, UINT samples) {
     D3D10GTAOState& s = g_d3d10GTAO;
@@ -440,6 +471,13 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
         s.samples == samples) {
         return true;
     }
+    /* One log/attempt per scene target configuration, not every frame. */
+    if (s.targetFailed && s.failedWidth == width &&
+        s.failedHeight == height && s.failedFormat == format &&
+        s.failedSamples == samples) {
+        return false;
+    }
+    s.targetFailed = false;
     ReleaseD3D10GTAOTargets();
     ID3D10Device* device = entry->device;
 
@@ -460,8 +498,10 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
         FAILED(device->CreateShaderResourceView(s.aoTexture, NULL, &s.aoSrv)) ||
         !s.aoSrv) {
         Log(EE_LEVEL_WARN, "display: D3D10 GTAO: AO mask target creation "
-            "failed (%ux%u)", aoWidth, aoHeight);
+            "failed (%ux%u); AO disabled until the scene target changes",
+            aoWidth, aoHeight);
         ReleaseD3D10GTAOTargets();
+        MarkD3D10GTAOTargetsFailed(width, height, format, samples);
         return false;
     }
     if (FAILED(device->CreateTexture2D(&ad, NULL, &s.aoBlurTexture)) ||
@@ -471,8 +511,10 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
         FAILED(device->CreateShaderResourceView(s.aoBlurTexture, NULL,
                                                 &s.aoBlurSrv)) || !s.aoBlurSrv) {
         Log(EE_LEVEL_WARN, "display: D3D10 GTAO: AO blur target creation "
-            "failed (%ux%u)", aoWidth, aoHeight);
+            "failed (%ux%u); AO disabled until the scene target changes",
+            aoWidth, aoHeight);
         ReleaseD3D10GTAOTargets();
+        MarkD3D10GTAOTargetsFailed(width, height, format, samples);
         return false;
     }
     for (int i = 0; i < 2; ++i) {
@@ -485,8 +527,10 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
                                                     &s.histSrv[i])) ||
             !s.histSrv[i]) {
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: history target creation "
-                "failed (%ux%u)", aoWidth, aoHeight);
+                "failed (%ux%u); AO disabled until the scene target changes",
+                aoWidth, aoHeight);
             ReleaseD3D10GTAOTargets();
+            MarkD3D10GTAOTargetsFailed(width, height, format, samples);
             return false;
         }
     }
@@ -510,8 +554,10 @@ bool EnsureD3D10GTAOTargets(D3D10DeviceEntry* entry, UINT width, UINT height,
                                                     &s.depth1xSrv)) ||
             !s.depth1xSrv) {
             Log(EE_LEVEL_WARN, "display: D3D10 GTAO: MSAA depth resolve target "
-                "creation failed (%ux%u)", width, height);
+                "creation failed (%ux%u); AO disabled until the scene target "
+                "changes", width, height);
             ReleaseD3D10GTAOTargets();
+            MarkD3D10GTAOTargetsFailed(width, height, format, samples);
             return false;
         }
     }
@@ -918,6 +964,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
     device->OMSetRenderTargets(1, &s.aoRtv, NULL);
     ID3D10ShaderResourceView* depthSrc = PrepareD3D10GTAODepthSRV(entry, dsv);
     ID3D10ShaderResourceView* depthForPasses = depthSrc;
+    bool resolveUnavailable = false;
     if (depthSrc && hdrSamples > 1) {
         ID3D10PixelShader* resolvePs =
             D3D10GTAODepthResolveShader(s, hdrSamples);
@@ -942,6 +989,13 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
             }
         } else {
             depthForPasses = NULL;
+            resolveUnavailable = true;
+            if (!s.loggedResolveSkip) {
+                s.loggedResolveSkip = true;
+                Log(EE_LEVEL_INFO, "display: D3D10 GTAO: %ux MSAA depth-resolve "
+                    "shader unavailable; AO skipped for this MSAA mode",
+                    hdrSamples);
+            }
         }
     }
     if (depthForPasses) {
@@ -985,7 +1039,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
                                                : s.multiplyBlend,
                                 NULL, 0xFFFFFFFF);
         device->Draw(3, 0);
-    } else if (!s.loggedUnsupported) {
+    } else if (!resolveUnavailable && !s.loggedUnsupported) {
         s.loggedUnsupported = true;
         Log(EE_LEVEL_INFO, "display: D3D10 GTAO: raw depth resource is not "
             "usable; AO skipped");

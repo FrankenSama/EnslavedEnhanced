@@ -36,6 +36,10 @@ struct D3D10PostAAState {
     ID3D10DepthStencilState* depth;
     ID3D10Buffer* params;
     bool failed;
+    bool targetFailed;
+    UINT failedWidth;
+    UINT failedHeight;
+    DXGI_FORMAT failedFormat;
     bool loggedActive;
     bool loggedUnsupportedFormat;
 };
@@ -74,6 +78,10 @@ void ReleaseD3D10PostAAStates() {
     if (s.params) { s.params->Release(); s.params = NULL; }
     s.ownerDevice = NULL;
     s.failed = false;
+    s.targetFailed = false;
+    s.failedWidth = 0;
+    s.failedHeight = 0;
+    s.failedFormat = DXGI_FORMAT_UNKNOWN;
 }
 
 bool CreateD3D10PostAAStates(D3D10DeviceEntry* entry) {
@@ -266,6 +274,13 @@ bool EnsureD3D10PostAATargets(D3D10DeviceEntry* entry, UINT width,
         s.width == width && s.height == height && s.format == format) {
         return true;
     }
+    /* Do not retry (and log) a failing target allocation every frame for the
+       same size/format; wait until the backbuffer changes. */
+    if (s.targetFailed && s.failedWidth == width &&
+        s.failedHeight == height && s.failedFormat == format) {
+        return false;
+    }
+    s.targetFailed = false;
     ReleaseD3D10PostAATargets();
     if (!entry || !entry->device || !width || !height) {
         return false;
@@ -306,8 +321,13 @@ bool EnsureD3D10PostAATargets(D3D10DeviceEntry* entry, UINT width,
                                                 &s.sceneSrv)) ||
         !s.sceneSrv) {
         Log(EE_LEVEL_WARN, "display: D3D10 post-AA: scene copy target "
-            "creation failed (%ux%u fmt=%u)", width, height, (unsigned)format);
+            "creation failed (%ux%u fmt=%u); disabled until the backbuffer "
+            "size/format changes", width, height, (unsigned)format);
         ReleaseD3D10PostAATargets();
+        s.targetFailed = true;
+        s.failedWidth = width;
+        s.failedHeight = height;
+        s.failedFormat = format;
         return false;
     }
     D3D10_TEXTURE2D_DESC ed = td;
@@ -330,8 +350,13 @@ bool EnsureD3D10PostAATargets(D3D10DeviceEntry* entry, UINT width,
                                                 &s.blendSrv)) ||
         !s.blendSrv) {
         Log(EE_LEVEL_WARN, "display: D3D10 post-AA: SMAA intermediate target "
-            "creation failed (%ux%u)", width, height);
+            "creation failed (%ux%u); disabled until the backbuffer size/format "
+            "changes", width, height);
         ReleaseD3D10PostAATargets();
+        s.targetFailed = true;
+        s.failedWidth = width;
+        s.failedHeight = height;
+        s.failedFormat = format;
         return false;
     }
     s.width = width;
@@ -341,6 +366,15 @@ bool EnsureD3D10PostAATargets(D3D10DeviceEntry* entry, UINT width,
 }
 
 D3D10DeviceEntry* FindD3D10PostAADevice() {
+    /* The live swap-chain device is the only one guaranteed alive; stale
+       probe entries may remain in the table. */
+    if (g_d3d10LiveDevice) {
+        for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+            if (g_d3d10Devices[i].device == g_d3d10LiveDevice) {
+                return &g_d3d10Devices[i];
+            }
+        }
+    }
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         if (g_d3d10Devices[i].device &&
             (g_d3d10Devices[i].overlay.usedThisFrame ||
@@ -368,29 +402,21 @@ void RunD3D10PostAA(IDXGISwapChain* swapChain) {
     if (s.failed && s.ownerDevice == entry->device) {
         return;
     }
-    ID3D10Texture2D* backbuffer = NULL;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
-                                    (void**)&backbuffer)) || !backbuffer) {
-        return;
-    }
+    ID3D10Device* device = entry->device;
     D3D10_TEXTURE2D_DESC bbDesc;
     ZeroMemory(&bbDesc, sizeof(bbDesc));
-    backbuffer->GetDesc(&bbDesc);
+    ID3D10Texture2D* backbuffer = NULL;   /* borrowed from the RTV cache */
+    ID3D10RenderTargetView* bbRtv =
+        AcquireD3D10BackBufferRtv(device, swapChain, &bbDesc, &backbuffer);
+    if (!bbRtv || !backbuffer) {
+        return;
+    }
     if (bbDesc.SampleDesc.Count > 1 || !bbDesc.Width || !bbDesc.Height) {
-        backbuffer->Release();
         return;
     }
     if (!CreateD3D10PostAAStates(entry) ||
         !EnsureD3D10PostAATargets(entry, bbDesc.Width, bbDesc.Height,
                                   bbDesc.Format)) {
-        backbuffer->Release();
-        return;
-    }
-    ID3D10Device* device = entry->device;
-    ID3D10RenderTargetView* bbRtv = NULL;
-    if (FAILED(device->CreateRenderTargetView(backbuffer, NULL, &bbRtv)) ||
-        !bbRtv) {
-        backbuffer->Release();
         return;
     }
 
@@ -525,8 +551,7 @@ void RunD3D10PostAA(IDXGISwapChain* swapChain) {
         if (savedSRVs[i]) savedSRVs[i]->Release();
     }
     if (savedCB) savedCB->Release();
-    bbRtv->Release();
-    backbuffer->Release();
+    /* bbRtv/backbuffer are owned by the shared backbuffer RTV cache. */
 
     if (!s.loggedActive) {
         s.loggedActive = true;

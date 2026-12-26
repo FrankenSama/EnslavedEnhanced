@@ -216,10 +216,12 @@ typedef void (STDMETHODCALLTYPE *ClearDepthStencilView10Fn)(
     ID3D10Device*, ID3D10DepthStencilView*, UINT, FLOAT, UINT);
 typedef void (STDMETHODCALLTYPE *RSSetState10Fn)(
     ID3D10Device*, ID3D10RasterizerState*);
+typedef ULONG (STDMETHODCALLTYPE *Release10Fn)(ID3D10Device*);
 typedef HRESULT (STDMETHODCALLTYPE *CreateRasterizerState10Fn)(
     ID3D10Device*, const D3D10_RASTERIZER_DESC*, ID3D10RasterizerState**);
 typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
+const int kVtable10Release                = 2;
 const int kVtable10DrawIndexed            = 8;
 const int kVtable10Draw                   = 9;
 const int kVtable10DrawIndexedInstanced   = 14;
@@ -325,6 +327,7 @@ struct D3D10WaterClipRaster {
 
 struct D3D10DeviceEntry {
     ID3D10Device* device;
+    Release10Fn release;
     OMSetRenderTargets10Fn omSetRenderTargets;
     OMSetBlendState10Fn omSetBlendState;
     OMSetDepthStencilState10Fn omSetDepthStencilState;
@@ -355,6 +358,8 @@ struct D3D10DeviceEntry {
     bool currentPSUsesEEParams;   /* current PS is in the EEParams registry */
     UINT currentPSEEParamsSlot;   /* 3 for post/shadow blobs, 4 for Specular AA material blobs */
     void* eeParamsBuffer;         /* ID3D10Buffer* for EEParams (b3) */
+    float eeParamsLast[40];       /* last uploaded 10x4 EEParams values */
+    bool eeParamsValid;           /* eeParamsLast matches the GPU buffer */
     D3D10Overlay overlay;         /* depth-tested holo/UI overlay (engine MSAA) */
     D3D10Overlay canvasOverlay;   /* depthless HUD/canvas overlay (1x) */
     bool loggedRedirect;
@@ -435,7 +440,9 @@ void D3D10GTAOOnClear(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv,
 void D3D10GTAOEndFrame();
 void ReleaseD3D10GTAOAll();
 
-const int kMaxD3D10Devices = 8;
+/* Large enough that a long session with device re-creation never runs out;
+   entries are reused once a device is released or pruned as a probe. */
+const int kMaxD3D10Devices = 32;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
 int g_d3d10DeviceCount = 0;
 
@@ -448,10 +455,28 @@ D3D10DeviceEntry* FindD3D10Device(ID3D10Device* device) {
     return NULL;
 }
 
+void RetireD3D10DeviceEntry(D3D10DeviceEntry* entry) {
+    if (!entry) {
+        return;
+    }
+    if (entry->device && g_d3d10LiveDevice == entry->device) {
+        g_d3d10LiveDevice = NULL;
+    }
+    ZeroMemory(entry, sizeof(*entry));
+}
+
 D3D10DeviceEntry* AddD3D10Device(ID3D10Device* device) {
     D3D10DeviceEntry* existing = FindD3D10Device(device);
     if (existing) {
         return existing;
+    }
+    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+        if (!g_d3d10Devices[i].device) {
+            D3D10DeviceEntry& reused = g_d3d10Devices[i];
+            ZeroMemory(&reused, sizeof(reused));
+            reused.device = device;
+            return &reused;
+        }
     }
     if (g_d3d10DeviceCount >= kMaxD3D10Devices) {
         return NULL;
@@ -1129,19 +1154,104 @@ bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, D3D10Overlay& overlay,
     return true;
 }
 
+/* Shared per-backbuffer RTV cache for the Present-time passes (PostAA and the
+   HUD overlay composite). DXGI requires every backbuffer reference to be gone
+   before ResizeBuffers, so ReleaseD3D10SwapChainReferences drops the cache. */
+struct D3D10BackBufferRtvCache {
+    IDXGISwapChain* swapChain;
+    ID3D10Texture2D* backBuffer;
+    ID3D10RenderTargetView* rtv;
+};
+D3D10BackBufferRtvCache g_d3d10BackBufferRtvCache = { NULL, NULL, NULL };
+
+void ReleaseD3D10BackBufferRtvCache() {
+    D3D10BackBufferRtvCache& c = g_d3d10BackBufferRtvCache;
+    if (c.rtv) {
+        c.rtv->Release();
+        c.rtv = NULL;
+    }
+    if (c.backBuffer) {
+        c.backBuffer->Release();
+        c.backBuffer = NULL;
+    }
+    c.swapChain = NULL;
+}
+
+/* Returns a borrowed RTV valid until the backbuffer or swap chain changes or
+   ReleaseD3D10BackBufferRtvCache is called. outDesc receives the backbuffer
+   description (even on the cached path). */
+ID3D10RenderTargetView* AcquireD3D10BackBufferRtv(
+    ID3D10Device* device, IDXGISwapChain* swapChain,
+    D3D10_TEXTURE2D_DESC* outDesc, ID3D10Texture2D** outBackBuffer = NULL) {
+    if (outBackBuffer) {
+        *outBackBuffer = NULL;
+    }
+    if (!device || !swapChain) {
+        return NULL;
+    }
+    ID3D10Texture2D* backbuffer = NULL;
+    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
+                                    (void**)&backbuffer)) || !backbuffer) {
+        return NULL;
+    }
+    D3D10_TEXTURE2D_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    backbuffer->GetDesc(&desc);
+    if (outDesc) {
+        *outDesc = desc;
+    }
+    D3D10BackBufferRtvCache& c = g_d3d10BackBufferRtvCache;
+    if (c.rtv && c.swapChain == swapChain && c.backBuffer == backbuffer) {
+        backbuffer->Release();
+        if (outBackBuffer) {
+            *outBackBuffer = c.backBuffer;
+        }
+        return c.rtv;
+    }
+    ReleaseD3D10BackBufferRtvCache();
+    ID3D10RenderTargetView* rtv = NULL;
+    const HRESULT hr = device->CreateRenderTargetView(backbuffer, NULL, &rtv);
+    if (FAILED(hr) || !rtv) {
+        backbuffer->Release();
+        return NULL;
+    }
+    c.swapChain = swapChain;      /* identity only; cleared on resize/release */
+    c.backBuffer = backbuffer;    /* keeps the GetBuffer reference */
+    c.rtv = rtv;
+    if (outBackBuffer) {
+        *outBackBuffer = c.backBuffer;
+    }
+    return rtv;
+}
+
 void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (!swapChain || g_inD3D10InternalCall) {
         return;
     }
     /* ReShade's device wrapper and swap chain return different device
-       pointers from GetDevice(), so find the device entry whose overlay was
-       written this frame instead of matching GetDevice(). */
+       pointers from GetDevice(), so prefer an entry whose overlay was written
+       this frame; restrict that to the live device when it is known so a
+       retired/re-created device entry can never be called. */
     D3D10DeviceEntry* entry = NULL;
-    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
-        if (g_d3d10Devices[i].overlay.usedThisFrame ||
-            g_d3d10Devices[i].canvasOverlay.usedThisFrame) {
-            entry = &g_d3d10Devices[i];
-            break;
+    if (g_d3d10LiveDevice) {
+        for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+            D3D10DeviceEntry* candidate = &g_d3d10Devices[i];
+            if (candidate->device == g_d3d10LiveDevice &&
+                (candidate->overlay.usedThisFrame ||
+                 candidate->canvasOverlay.usedThisFrame)) {
+                entry = candidate;
+                break;
+            }
+        }
+    }
+    if (!entry) {
+        for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+            if (g_d3d10Devices[i].device &&
+                (g_d3d10Devices[i].overlay.usedThisFrame ||
+                 g_d3d10Devices[i].canvasOverlay.usedThisFrame)) {
+                entry = &g_d3d10Devices[i];
+                break;
+            }
         }
     }
     if (!entry || !entry->device) {
@@ -1162,20 +1272,11 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
         device->ResolveSubresource(overlay.resolveTexture, 0, overlay.texture, 0,
                                    DXGI_FORMAT_R8G8B8A8_UNORM);
     }
-    ID3D10Texture2D* backbuffer = NULL;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
-                                    (void**)&backbuffer)) || !backbuffer) {
-        device->Release();
-        return;
-    }
     D3D10_TEXTURE2D_DESC backDesc;
     ZeroMemory(&backDesc, sizeof(backDesc));
-    backbuffer->GetDesc(&backDesc);
-    ID3D10RenderTargetView* backbufferRTV = NULL;
-    const HRESULT rtvResult = device->CreateRenderTargetView(backbuffer, NULL,
-                                                             &backbufferRTV);
-    backbuffer->Release();
-    if (FAILED(rtvResult) || !backbufferRTV) {
+    ID3D10RenderTargetView* backbufferRTV =
+        AcquireD3D10BackBufferRtv(device, swapChain, &backDesc);
+    if (!backbufferRTV) {
         device->Release();
         return;
     }
@@ -1296,7 +1397,6 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (savedRaster) savedRaster->Release();
     if (savedSampler) savedSampler->Release();
     if (savedSRV) savedSRV->Release();
-    backbufferRTV->Release();
     entry->overlay.usedThisFrame = false;
     entry->canvasOverlay.usedThisFrame = false;
     device->Release();
@@ -1515,7 +1615,11 @@ bool CaptureMenuCbShadow(ID3D10Device* device, ID3D10Buffer* buffer) {
     if (SUCCEEDED(staging->Map(D3D10_MAP_READ, 0, &p)) && p) {
         memcpy(g_menuCbShadow.data, p, bd.ByteWidth);
         staging->Unmap();
+        if (g_menuCbShadow.buffer) {
+            g_menuCbShadow.buffer->Release();
+        }
         g_menuCbShadow.buffer = buffer;
+        buffer->AddRef();   /* keep the tracked address valid */
         g_menuCbShadow.bytes = bd.ByteWidth;
         g_menuCbShadow.valid = true;
         ok = true;
@@ -2333,6 +2437,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
 }
 
 void ReleaseD3D10SwapChainReferences(IDXGISwapChain* swapChain) {
+    ReleaseD3D10BackBufferRtvCache();
     ReleaseD3D10PostAATargets();
     ReleaseD3D10GTAOAll();
     /* The engine creates and releases a probe D3D10 device before the real
@@ -2403,22 +2508,41 @@ HRESULT STDMETHODCALLTYPE D3D10ResizeBuffersDetour(
     const DXGI_FORMAT currentFormat = current.BufferDesc.Format;
     const DXGI_FORMAT wantedFormat =
         format == DXGI_FORMAT_UNKNOWN ? currentFormat : format;
+    /* The API's width/height are backbuffer pixels, but the game uses them as
+       its output (window/viewport) size. When supersampling is on, the live
+       backbuffer is larger than the output size, so track the two separately:
+       a 0 width/height keeps the output size, not the scaled backbuffer. */
+    const UINT currentOutputWidth =
+        g_outputWidth ? g_outputWidth : currentWidth;
+    const UINT currentOutputHeight =
+        g_outputHeight ? g_outputHeight : currentHeight;
+    UINT requestedOutputWidth = width ? width : currentOutputWidth;
+    UINT requestedOutputHeight = height ? height : currentOutputHeight;
     UINT newCount = bufferCount ? bufferCount : current.BufferCount;
-    UINT newWidth = width ? width : currentWidth;
-    UINT newHeight = height ? height : currentHeight;
+    UINT newOutputWidth = requestedOutputWidth;
+    UINT newOutputHeight = requestedOutputHeight;
+    UINT newWidth = newOutputWidth;
+    UINT newHeight = newOutputHeight;
     DXGI_FORMAT newFormat = wantedFormat;
     bool adjusted = false;
     bool pinned = false;
+    bool supersampled = false;
 
     if (g_settings.enabled && g_settings.keepResolutionOnReset &&
         (width != 0 || height != 0) &&
-        (newWidth != currentWidth || newHeight != currentHeight)) {
+        (requestedOutputWidth != currentOutputWidth ||
+         requestedOutputHeight != currentOutputHeight)) {
         Log(EE_LEVEL_WARN, "display: D3D10 ResizeBuffers asked for %ux%u while "
             "the game is running at %ux%u - keeping %ux%u "
-            "(KeepResolutionOnReset=1).", newWidth, newHeight, currentWidth,
-            currentHeight, currentWidth, currentHeight);
-        newWidth = currentWidth;
-        newHeight = currentHeight;
+            "(KeepResolutionOnReset=1).", requestedOutputWidth,
+            requestedOutputHeight, currentOutputWidth, currentOutputHeight,
+            currentOutputWidth, currentOutputHeight);
+        requestedOutputWidth = currentOutputWidth;
+        requestedOutputHeight = currentOutputHeight;
+        newOutputWidth = currentOutputWidth;
+        newOutputHeight = currentOutputHeight;
+        newWidth = requestedOutputWidth;
+        newHeight = requestedOutputHeight;
         pinned = true;
         adjusted = true;
     }
@@ -2434,12 +2558,40 @@ HRESULT STDMETHODCALLTYPE D3D10ResizeBuffersDetour(
             newFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
             adjusted = true;
         }
+        if (g_visuals.renderScale > 100 && newWidth && newHeight) {
+            const UINT renderWidth = ScaledRenderWidth(newWidth);
+            const UINT renderHeight = ScaledRenderHeight(newHeight);
+            if (renderWidth != newWidth || renderHeight != newHeight) {
+                Log(EE_LEVEL_INFO,
+                    "display: D3D10 ResizeBuffers: supersampling %u%% pixels: "
+                    "backbuffer %ux%u -> %ux%u (window stays %ux%u)",
+                    g_visuals.renderScale, newWidth, newHeight, renderWidth,
+                    renderHeight, newOutputWidth, newOutputHeight);
+                newWidth = renderWidth;
+                newHeight = renderHeight;
+                supersampled = true;
+                adjusted = true;
+            }
+        }
     } else if (g_settings.enabled && !current.Windowed &&
                newFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
         newFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
         adjusted = true;
     }
 
+    /* hudgui caches the backbuffer RTV while its panel is open; DXGI refuses
+       ResizeBuffers while any backbuffer reference is alive. */
+    {
+        HMODULE hudgui = GetModuleHandleA("hudgui.asi");
+        typedef void (__cdecl *HudGuiReleaseBackBufferFn)(void);
+        HudGuiReleaseBackBufferFn releaseHudGuiBackBuffer =
+            hudgui ? (HudGuiReleaseBackBufferFn)GetProcAddress(
+                         hudgui, "EEHudGuiReleaseD3D10BackBuffer")
+                   : NULL;
+        if (releaseHudGuiBackBuffer) {
+            releaseHudGuiBackBuffer();
+        }
+    }
     ReleaseD3D10SwapChainReferences(swapChain);
     g_inD3D10InternalCall = true;
     HRESULT hr = g_realD3D10ResizeBuffers(swapChain, newCount, newWidth,
@@ -2449,36 +2601,35 @@ HRESULT STDMETHODCALLTYPE D3D10ResizeBuffersDetour(
             "adjusted settings (hr=0x%08X) - retrying with the game's format "
             "and dimensions", (unsigned)hr);
         DXGI_FORMAT retryFormat = wantedFormat;
-        UINT retryWidth = width ? width : currentWidth;
-        UINT retryHeight = height ? height : currentHeight;
-        if (pinned) {
-            retryWidth = currentWidth;
-            retryHeight = currentHeight;
-        }
-        hr = g_realD3D10ResizeBuffers(swapChain, newCount, retryWidth,
-                                      retryHeight, retryFormat, flags);
+        UINT retryOutputWidth = pinned ? currentOutputWidth : requestedOutputWidth;
+        UINT retryOutputHeight = pinned ? currentOutputHeight : requestedOutputHeight;
+        hr = g_realD3D10ResizeBuffers(swapChain, newCount, retryOutputWidth,
+                                      retryOutputHeight, retryFormat, flags);
         if (SUCCEEDED(hr)) {
-            newWidth = retryWidth;
-            newHeight = retryHeight;
+            newOutputWidth = retryOutputWidth;
+            newOutputHeight = retryOutputHeight;
+            newWidth = retryOutputWidth;
+            newHeight = retryOutputHeight;
             newFormat = retryFormat;
+            supersampled = false;
         }
     }
     g_inD3D10InternalCall = false;
     if (SUCCEEDED(hr)) {
-        if (!pinned) {
-            g_d3d10SwapWidth = newWidth;
-            g_d3d10SwapHeight = newHeight;
-            g_outputWidth = newWidth;
-            g_outputHeight = newHeight;
-            g_activeWidth = newWidth;
-            g_activeHeight = newHeight;
-        }
+        g_d3d10SwapWidth = newWidth;
+        g_d3d10SwapHeight = newHeight;
+        g_outputWidth = newOutputWidth;
+        g_outputHeight = newOutputHeight;
+        g_activeWidth = newWidth;
+        g_activeHeight = newHeight;
         UpdateD3D10TenBitState(swapChain, "ResizeBuffers");
         MaintainD3D10WindowStyle();
         Log(EE_LEVEL_INFO, "display: D3D10 ResizeBuffers: request %ux%u "
-            "fmt=%u count=%u -> %ux%u fmt=%u count=%u%s", width, height,
-            (unsigned)format, bufferCount, newWidth, newHeight,
-            (unsigned)newFormat, newCount, pinned ? " (pinned)" : "");
+            "fmt=%u count=%u -> output %ux%u backbuffer %ux%u fmt=%u count=%u%s%s",
+            width, height, (unsigned)format, bufferCount, newOutputWidth,
+            newOutputHeight, newWidth, newHeight, (unsigned)newFormat,
+            newCount, pinned ? " (pinned)" : "",
+            supersampled ? " (supersampled)" : "");
     } else {
         Log(EE_LEVEL_WARN, "display: D3D10 ResizeBuffers failed "
             "(hr=0x%08X, request %ux%u fmt=%u count=%u)", (unsigned)hr,
@@ -2567,12 +2718,14 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
         }
     }
     if (SUCCEEDED(result) && swapChain && *swapChain) {
+        ReleaseD3D10BackBufferRtvCache();
         ID3D10Device* liveDev = NULL;
         if (device && SUCCEEDED(device->QueryInterface(
                 __uuidof(ID3D10Device), (void**)&liveDev)) && liveDev) {
             g_d3d10LiveDevice = liveDev;
             liveDev->Release();
         }
+
         UpdateD3D10TenBitState(*swapChain, "swap chain creation");
         void** vtable = *(void***)*swapChain;
         if (vtable[kVtable10Present] != (void*)&D3D10PresentDetour) {
@@ -3574,7 +3727,21 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
     }
     if (dst && srcData && g_menuCbShadow.valid &&
         (const void*)dst == (const void*)g_menuCbShadow.buffer) {
-        memcpy(g_menuCbShadow.data, srcData, g_menuCbShadow.bytes);
+        /* Re-check the live buffer size in case the address was reused for a
+           smaller buffer; never read past the shadow's captured byte count. */
+        D3D10_BUFFER_DESC liveDesc;
+        ZeroMemory(&liveDesc, sizeof(liveDesc));
+        bool sizeOk = false;
+        ID3D10Buffer* buffer = NULL;
+        if (SUCCEEDED(dst->QueryInterface(__uuidof(ID3D10Buffer),
+                                          (void**)&buffer)) && buffer) {
+            buffer->GetDesc(&liveDesc);
+            buffer->Release();
+            sizeOk = liveDesc.ByteWidth == g_menuCbShadow.bytes;
+        }
+        if (sizeOk) {
+            memcpy(g_menuCbShadow.data, srcData, g_menuCbShadow.bytes);
+        }
     }
     /* The engine uploads the 96-byte VSOffsetConstants buffer with both
        pitches set to its byte width (96); texture rows carry a depth pitch of
@@ -3630,6 +3797,24 @@ void* g_d3d10PrevPSSetShader = NULL;
 void* g_d3d10PrevPSSetSamplers = NULL;
 void* g_d3d10PrevVSSetSamplers = NULL;
 void* g_d3d10PrevGSSetSamplers = NULL;
+void* g_d3d10PrevRelease = NULL;
+
+ULONG STDMETHODCALLTYPE D3D10ReleaseDetour(ID3D10Device* device) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    Release10Fn real = (entry && entry->release)
+        ? entry->release : (Release10Fn)g_d3d10PrevRelease;
+    if (!real) {
+        return 0;
+    }
+    const ULONG remaining = real(device);
+    if (remaining == 0 && entry) {
+        /* Device destroyed: free the table slot so repeated device
+           creation/re-creation cannot exhaust the table or leave a stale
+           raw pointer for later per-frame loops. */
+        RetireD3D10DeviceEntry(entry);
+    }
+    return remaining;
+}
 
 void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (!entry || !entry->device) {
@@ -3649,6 +3834,8 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
         void** stored;
     };
     SlotHook hooks[] = {
+        { kVtable10Release, (void*)&D3D10ReleaseDetour,
+          &g_d3d10PrevRelease, (void**)&entry->release },
         { kVtable10OMSetRenderTargets, (void*)&D3D10OMSetRenderTargetsDetour,
           &g_d3d10PrevOMSetRenderTargets,
           (void**)&entry->omSetRenderTargets },

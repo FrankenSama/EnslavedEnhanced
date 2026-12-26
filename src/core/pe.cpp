@@ -150,25 +150,29 @@ const IMAGE_NT_HEADERS32* NtHeaders(uintptr_t base) {
         return nullptr;
     }
 
-    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return nullptr;
-    }
-    // The e_lfanew field is the only thing that can be trusted before the NT
-    // header is validated, so keep it inside the first page.
-    if (dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
-        return nullptr;
-    }
+    __try {
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+            return nullptr;
+        }
+        // The e_lfanew field is the only thing that can be trusted before the
+        // NT header is validated, so keep it inside the first page.
+        if (dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+            return nullptr;
+        }
 
-    const IMAGE_NT_HEADERS32* nt =
-        (const IMAGE_NT_HEADERS32*)(base + (uintptr_t)dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        const IMAGE_NT_HEADERS32* nt =
+            (const IMAGE_NT_HEADERS32*)(base + (uintptr_t)dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) {
+            return nullptr;
+        }
+        if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+            return nullptr;
+        }
+        return nt;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
-    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        return nullptr;
-    }
-    return nt;
 }
 
 bool GetSections(uintptr_t base, std::vector<Section>& out) {

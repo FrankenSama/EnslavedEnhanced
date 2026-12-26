@@ -31,45 +31,41 @@ typedef HRESULT (WINAPI *DirectInput8CreateFn)(HINSTANCE, DWORD, REFIID,
 
 HMODULE              g_realDll = NULL;
 DirectInput8CreateFn g_realCreate = NULL;
-bool                 g_tried = false;
+INIT_ONCE            g_initOnce = INIT_ONCE_STATIC_INIT;
 
 /* Loads %SystemRoot%\SysWOW64\dinput8.dll (System32 is redirected for a
    32-bit process) and resolves the one function we forward.
 
-   Failure is cached as "not available" rather than retried: if the system DLL
-   is missing, the game cannot use DirectInput anyway, and retrying on every
-   call would add a file-system hit to the game's startup for no reason. */
-bool EnsureRealDll() {
-    if (g_realCreate) {
-        return true;
-    }
-    if (g_tried) {
-        return false;
-    }
-    g_tried = true;
-
+   InitOnceExecuteOnce makes this safe if the game ever calls the export from
+   more than one thread at startup; failure is cached as "not available". */
+BOOL CALLBACK InitRealDll(PINIT_ONCE, PVOID, PVOID*) {
     char directory[MAX_PATH];
     const UINT length = GetSystemDirectoryA(directory, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) {
-        return false;
+        return TRUE;
     }
     strcat_s(directory, MAX_PATH, "\\dinput8.dll");
 
-    HMODULE real = LoadLibraryA(directory);
+    HMODULE real = LoadLibraryExA(directory, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!real) {
-        return false;
+        return TRUE;
     }
 
     DirectInput8CreateFn create =
         (DirectInput8CreateFn)GetProcAddress(real, "DirectInput8Create");
     if (!create) {
         FreeLibrary(real);
-        return false;
+        return TRUE;
     }
 
     g_realDll = real;
     g_realCreate = create;
-    return true;
+    return TRUE;
+}
+
+bool EnsureRealDll() {
+    InitOnceExecuteOnce(&g_initOnce, &InitRealDll, NULL, NULL);
+    return g_realCreate != NULL;
 }
 
 } // namespace
