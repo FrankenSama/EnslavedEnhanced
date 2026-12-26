@@ -299,7 +299,11 @@ void LimitFrame() {
     while (now.QuadPart < g_nextFrame.QuadPart) {
         const LONGLONG remaining = g_nextFrame.QuadPart - now.QuadPart;
         if (remaining > spin) {
-            Sleep(1);
+            if (g_highResTimer) {
+                Sleep(1);
+            } else {
+                SwitchToThread();
+            }
         } else {
             YieldProcessor();
         }

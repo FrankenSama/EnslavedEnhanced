@@ -527,16 +527,14 @@ DWORD g_displayLastFlush = 0;
 bool g_displayFlushFailed = false;
 
 /* Returns true when there is nothing left to write and all changed keys were
-   written successfully. Invalid Width/Height pairs are left for the user to
-   finish editing (nothing is written until the pair is valid). */
+   written successfully. An invalid Width/Height pair is left for the user to
+   finish editing: it and AutoResolution are held back, the rest is written. */
 bool FlushDisplayValues(bool force = true) {
     if (memcmp(&g_displayValues, &g_displayWritten, sizeof(g_displayValues)) == 0) {
         return true;
     }
-    if (!DisplayResolutionValid(g_displayValues.width,
-                                g_displayValues.height)) {
-        return false;
-    }
+    const bool resolutionValid = DisplayResolutionValid(g_displayValues.width,
+                                                        g_displayValues.height);
     const DWORD now = GetTickCount();
     if (!force && now - g_displayLastFlush < 120) {
         return false;
@@ -548,11 +546,12 @@ bool FlushDisplayValues(bool force = true) {
     bool ok = true;
     if (g_displayValues.enabled != g_displayWritten.enabled)
         ok &= WriteDisplayKey("Enabled", g_displayValues.enabled);
-    if (g_displayValues.autoResolution != g_displayWritten.autoResolution)
+    if (resolutionValid &&
+        g_displayValues.autoResolution != g_displayWritten.autoResolution)
         ok &= WriteDisplayKey("AutoResolution", g_displayValues.autoResolution);
-    if (g_displayValues.width != g_displayWritten.width)
+    if (resolutionValid && g_displayValues.width != g_displayWritten.width)
         ok &= WriteDisplayKey("Width", g_displayValues.width);
-    if (g_displayValues.height != g_displayWritten.height)
+    if (resolutionValid && g_displayValues.height != g_displayWritten.height)
         ok &= WriteDisplayKey("Height", g_displayValues.height);
     if (g_displayValues.refreshHz != g_displayWritten.refreshHz)
         ok &= WriteDisplayKey("RefreshHz", g_displayValues.refreshHz);
@@ -575,9 +574,15 @@ bool FlushDisplayValues(bool force = true) {
         ok &= WriteDisplayKey("D3D10MaxMsaa", g_displayValues.d3d10MaxMsaa);
     g_displayFlushFailed = !ok;
     if (ok) {
+        const DisplayValues previous = g_displayWritten;
         g_displayWritten = g_displayValues;
+        if (!resolutionValid) {
+            g_displayWritten.autoResolution = previous.autoResolution;
+            g_displayWritten.width = previous.width;
+            g_displayWritten.height = previous.height;
+        }
     }
-    return ok;
+    return ok && resolutionValid;
 }
 
 /* ---- visual values --------------------------------------------------------
@@ -731,18 +736,19 @@ bool WriteVisualInt(const char* key, int value) {
                        "visuals.ini");
 }
 
+bool g_visualFlushFailed = false;
+
 bool FlushVisualValues(bool force) {
     if (memcmp(&g_visualValues, &g_visualWritten,
                sizeof(g_visualValues)) == 0) {
         return true;
     }
     static DWORD last = 0;
-    static bool failed = false;
     const DWORD now = GetTickCount();
     if (!force && now - last < 120) {
         return false;
     }
-    if (force && failed && now - last < 1000) {
+    if (force && g_visualFlushFailed && now - last < 1000) {
         return false;
     }
     last = now;
@@ -835,7 +841,7 @@ bool FlushVisualValues(bool force) {
         ok &= WriteVisualInt("ReshadeLightingMode",
                              g_visualValues.reshadeLightingMode);
     }
-    failed = !ok;
+    g_visualFlushFailed = !ok;
     if (ok) {
         g_visualWritten = g_visualValues;
     }
@@ -866,22 +872,23 @@ void LoadFrameValues() {
     g_frameMaxFpsWritten = g_frameMaxFps;
 }
 
+bool g_frameFlushFailed = false;
+
 bool FlushFrameValues(bool force) {
     if (g_frameMaxFps == g_frameMaxFpsWritten) {
         return true;
     }
     static DWORD last = 0;
-    static bool failed = false;
     const DWORD now = GetTickCount();
     if (!force && now - last < 120) {
         return false;
     }
-    if (force && failed && now - last < 1000) {
+    if (force && g_frameFlushFailed && now - last < 1000) {
         return false;
     }
     last = now;
     const bool ok = WriteFramecapKey("Cap", "MaxFps", g_frameMaxFps);
-    failed = !ok;
+    g_frameFlushFailed = !ok;
     if (ok) {
         g_frameMaxFpsWritten = g_frameMaxFps;
     }
@@ -1718,6 +1725,7 @@ void DrawDisplayPage() {
     if (BlueButton(Tr("Save display settings"))) {
         if (!DisplayResolutionValid(g_displayValues.width,
                                     g_displayValues.height)) {
+            FlushDisplayValues(true);   /* the other keys still save */
             _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
                         _TRUNCATE, "%s",
                         Tr("Width and Height must both be set (minimum 320 x 200), "
@@ -3544,18 +3552,32 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
        direct XInput poll cover opening; once open the normal ImGui path takes
        over. */
     if (!g_open && !g_settings.statsAlways) {
+        if (g_hudFlushFailed) FlushHudValues(true);
+        if (g_displayFlushFailed) FlushDisplayValues(true);
+        if (g_visualFlushFailed) FlushVisualValues(true);
+        if (g_frameFlushFailed) FlushFrameValues(true);
         bool padCombo = false;
         if (foreground && g_realXInputGetState) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
                  ++index) {
+                /* Polling an empty slot is slow, so look again only every
+                   two seconds. */
+                static DWORD emptySince[XUSER_MAX_COUNT] = { 0 };
+                const DWORD now = GetTickCount();
+                if (emptySince[index] && now - emptySince[index] < 2000) {
+                    continue;
+                }
                 XINPUT_STATE state;
                 ZeroMemory(&state, sizeof(state));
-                if (g_realXInputGetState(index, &state) == ERROR_SUCCESS) {
-                    const WORD buttons = state.Gamepad.wButtons;
-                    if ((buttons & XINPUT_GAMEPAD_LEFT_THUMB) &&
-                        (buttons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
-                        padCombo = true;
-                    }
+                if (g_realXInputGetState(index, &state) != ERROR_SUCCESS) {
+                    emptySince[index] = now ? now : 1;
+                    continue;
+                }
+                emptySince[index] = 0;
+                const WORD buttons = state.Gamepad.wButtons;
+                if ((buttons & XINPUT_GAMEPAD_LEFT_THUMB) &&
+                    (buttons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+                    padCombo = true;
                 }
             }
         }

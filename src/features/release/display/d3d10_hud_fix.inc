@@ -439,6 +439,7 @@ void D3D10GTAOOnClear(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv,
                       UINT flags);
 void D3D10GTAOEndFrame();
 void ReleaseD3D10GTAOAll();
+void ResetD3D10PostAAFailure();
 
 /* Large enough that a long session with device re-creation never runs out;
    entries are reused once a device is released or pruned as a probe. */
@@ -2439,6 +2440,7 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
 void ReleaseD3D10SwapChainReferences(IDXGISwapChain* swapChain) {
     ReleaseD3D10BackBufferRtvCache();
     ReleaseD3D10PostAATargets();
+    ResetD3D10PostAAFailure();
     ReleaseD3D10GTAOAll();
     /* The engine creates and releases a probe D3D10 device before the real
        one; entries keep raw device pointers and are never removed. Only the
@@ -3580,7 +3582,13 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
             }
         }
     }
-    return real(device, use, data, texture);
+    HRESULT result = real(device, use, data, texture);
+    if (FAILED(result) && use != desc) {
+        /* Native D3D10.0 rejects shader-readable multisampled depth; give the
+           engine the texture it asked for and let GTAO skip it. */
+        result = real(device, desc, data, texture);
+    }
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE D3D10CreateDepthStencilViewDetour(

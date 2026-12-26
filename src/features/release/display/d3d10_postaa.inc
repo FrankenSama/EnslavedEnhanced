@@ -365,6 +365,10 @@ bool EnsureD3D10PostAATargets(D3D10DeviceEntry* entry, UINT width,
     return true;
 }
 
+void ResetD3D10PostAAFailure() {
+    g_d3d10PostAA.targetFailed = false;
+}
+
 D3D10DeviceEntry* FindD3D10PostAADevice() {
     /* The live swap-chain device is the only one guaranteed alive; stale
        probe entries may remain in the table. */

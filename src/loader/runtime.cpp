@@ -378,6 +378,13 @@ bool FindUserMonkeyEngineIni(std::string* out) {
 
 bool WriteUserMonkeyEngineIni(const std::string& config,
                               const std::string& text, const char* context) {
+    if (text.size() >= 2 &&
+        (text.compare(0, 2, "\xFF\xFE") == 0 ||
+         text.compare(0, 2, "\xFE\xFF") == 0)) {
+        EE_LOG_WARN("%s: %s is UTF-16, which is not supported; left unchanged",
+                    context, config.c_str());
+        return false;
+    }
     const std::string temp = config + ".ee-" +
         std::to_string((unsigned long)GetCurrentProcessId()) + ".tmp";
     const DWORD originalAttributes = GetFileAttributesA(config.c_str());

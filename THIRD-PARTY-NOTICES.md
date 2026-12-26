@@ -12,7 +12,7 @@ reproduces the project MIT licence and every third-party notice required for
 the binaries in the package. The full licence texts also stay in the source
 repository: `LICENSE`, `src/third_party/imgui/LICENSE.txt`,
 `src/third_party/smaa/LICENSE.txt`, `src/third_party/cmaa2/LICENSE.txt` and
-`src/third_party/xegtao/LICENSE.txt` (plus the adapted-code notice in
+`src/third_party/xegtao/LICENSE` (plus the adapted-code notice in
 `src/shaders/gtao/ee_gtao_common.hlsl`).
 
 ## Dear ImGui 1.93.1
@@ -69,7 +69,7 @@ the panel.
   `XeGTAO.h`, `XeGTAO.hlsli`).
 - **Licence:** MIT. Copyright (C) 2016-2021, Intel Corporation; authors Filip
   Strugar and Steve Mccalla. The notice is reproduced in
-  `src/third_party/xegtao/LICENSE.txt`, in `src/shaders/gtao/ee_gtao_common.hlsl`
+  `src/third_party/xegtao/LICENSE`, in `src/shaders/gtao/ee_gtao_common.hlsl`
   and in the DXVK-edition release `README.txt`.
 - **Modifications:** not a wholesale replacement. The GTAO pipeline stays our
   own `ps_4_0` pixel-shader passes with quarter-res raw R24 depth, temporal

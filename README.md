@@ -161,7 +161,7 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
   reference shader and its lookup textures (`src/third_party/smaa/LICENSE.txt`).
 - **XeGTAO** - MIT licence, Copyright (C) 2016-2021, Intel Corporation; the D3D10 GTAO shader
   helpers in `display.asi` (edge-weighted 4-neighbour normals, edge-aware 5x5 denoise and the
-  64x64 Hilbert + R2 noise tile) are adapted from XeGTAO (`src/third_party/xegtao/LICENSE.txt`).
+  64x64 Hilbert + R2 noise tile) are adapted from XeGTAO (`src/third_party/xegtao/LICENSE`).
 - **Game-derived shader files** - the precompiled replacement blobs in
   `EnslavedEnhanced\shaderinject10\` and the shader sources under `src/shaders/sm4\` are modified
   versions of the game's own Unreal Engine 3 shaders (Epic Games / Ninja Theory) and are not

@@ -3047,6 +3047,13 @@ bool ReadWholeFile(const char* path, std::vector<char>& data) {
    createNew refuses to touch a file that already exists. */
 bool WriteWholeFile(const char* path, const std::vector<char>& data,
                     bool createNew) {
+    if (data.size() >= 2 &&
+        ((data[0] == '\xFF' && data[1] == '\xFE') ||
+         (data[0] == '\xFE' && data[1] == '\xFF'))) {
+        Log(EE_LEVEL_WARN, "display: %s is UTF-16, which is not supported; "
+            "left unchanged", path);
+        return false;
+    }
     const DWORD attrs = GetFileAttributesA(path);
     const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
     if (createNew && existed) {
