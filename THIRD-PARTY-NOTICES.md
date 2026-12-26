@@ -11,7 +11,9 @@ Release packages ship a single plain-text `README.txt` (no separate
 reproduces the project MIT licence and every third-party notice required for
 the binaries in the package. The full licence texts also stay in the source
 repository: `LICENSE`, `src/third_party/imgui/LICENSE.txt`,
-`src/third_party/smaa/LICENSE.txt` and `src/third_party/cmaa2/LICENSE.txt`.
+`src/third_party/smaa/LICENSE.txt`, `src/third_party/cmaa2/LICENSE.txt` and
+`src/third_party/xegtao/LICENSE.txt` (plus the adapted-code notice in
+`src/shaders/gtao/ee_gtao_common.hlsl`).
 
 ## Dear ImGui 1.93.1
 
@@ -53,6 +55,28 @@ the panel.
   `WeightPS`, `NeighborhoodPS`). The reference `AreaTex` (160x560 RG8) and
   `SearchTex` (64x16 R8) lookup textures are embedded unchanged as byte
   arrays. The pass is off by default.
+
+## XeGTAO (GTAO shader helpers in display.asi)
+
+- **Used by:** the D3D10 GTAO pass in `display.asi` (`d3d10_gtao.inc`,
+  `d3d10_gtao_data.inc`, tracked HLSL under `src/shaders/gtao/`): edge-weighted
+  4-neighbour depth normals, `GTAOEdgeWeights`, the edge-aware 5x5 denoise
+  (neighbour symmetrisation, leak term, 0.85 diagonal weight, sharp 1.2 centre
+  weight) and the 64x64 Hilbert + R2 noise tile.
+- **Location:** upstream <https://github.com/GameTechDev/XeGTAO> (archived
+  read-only by Intel on 2024-04-22), files `XeGTAO.h`, `XeGTAO.hlsli`; MIT
+  licence. The local reference copy is `src/third_party/xegtao/` (`LICENSE`,
+  `XeGTAO.h`, `XeGTAO.hlsli`).
+- **Licence:** MIT. Copyright (C) 2016-2021, Intel Corporation; authors Filip
+  Strugar and Steve Mccalla. The notice is reproduced in
+  `src/third_party/xegtao/LICENSE.txt`, in `src/shaders/gtao/ee_gtao_common.hlsl`
+  and in the DXVK-edition release `README.txt`.
+- **Modifications:** not a wholesale replacement. The GTAO pipeline stays our
+  own `ps_4_0` pixel-shader passes with quarter-res raw R24 depth, temporal
+  reprojection and full-res multiply apply; only the XeGTAO edge-weight/normal
+  formulas, edge-aware denoise weights and 64x64 Hilbert+R2 noise scheme were
+  adapted to our RGBA16F packed mask layout and temporal resolve. Changes are
+  stated in the shader headers and `docs/reference/FINDINGS.md` (F-319).
 
 ## Intel CMAA2 (research source only - not bundled)
 
@@ -144,7 +168,8 @@ covered by the project's MIT licence:
 - The small precompiled SM4 blobs embedded in `display.asi` (HUD overlay
   VS/PS, shadow-mask denoise, GTAO and the SMAA wrapper) and `hudgui.asi`
   (Dear ImGui D3D10 backend) are this project's own HLSL compiled offline,
-  except the SMAA-derived parts carrying the SMAA notice above.
+  except the SMAA-derived parts carrying the SMAA notice above and the GTAO
+  helpers adapted from XeGTAO carrying the notice above.
 
 The game's own licence/EULA continues to govern these shader files. No other
 game files are bundled in any package.
