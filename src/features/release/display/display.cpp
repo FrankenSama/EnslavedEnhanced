@@ -59,6 +59,7 @@
 #include <dxgi.h>
 
 #include <math.h>
+#include <float.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -305,26 +306,29 @@ void ReadVisualsIni(bool force = false) {
     if (g_visualsIniPath.empty()) {
         return;
     }
-    /* The 20 profile calls below open and parse the file each time; doing
-       that four times a second inside Present was ~4 ms of frame-time spike
-       per poll. Only re-read when the file actually changed. */
+    /* Only re-read when the file actually changed; snapshot the attributes
+       before and after parsing and commit only if they match, so a partial
+       in-place writer (editor or WritePrivateProfileString sequence) can never
+       latch a torn/default state into g_visuals or into the cache. */
     static FILETIME cachedWrite = { 0, 0 };
     static DWORD cachedSize = 0;
-    if (!force) {
-        WIN32_FILE_ATTRIBUTE_DATA info;
-        if (GetFileAttributesExA(g_visualsIniPath.c_str(),
-                                 GetFileExInfoStandard, &info)) {
-            if (cachedWrite.dwLowDateTime ==
-                    info.ftLastWriteTime.dwLowDateTime &&
-                cachedWrite.dwHighDateTime ==
-                    info.ftLastWriteTime.dwHighDateTime &&
-                cachedSize == info.nFileSizeLow) {
-                return;
-            }
-            cachedWrite = info.ftLastWriteTime;
-            cachedSize = info.nFileSizeLow;
-        }
+    static bool cachedValid = false;
+    WIN32_FILE_ATTRIBUTE_DATA before;
+    if (!GetFileAttributesExA(g_visualsIniPath.c_str(),
+                              GetFileExInfoStandard, &before)) {
+        cachedValid = false;   /* missing/locked: keep the current settings */
+        return;
     }
+    if (!force && cachedValid &&
+        cachedWrite.dwLowDateTime == before.ftLastWriteTime.dwLowDateTime &&
+        cachedWrite.dwHighDateTime == before.ftLastWriteTime.dwHighDateTime &&
+        cachedSize == before.nFileSizeLow) {
+        return;
+    }
+    const VisualSettings saved = g_visuals;
+    const int oldModelLodBias = saved.modelLodBias;
+    static bool renderScaleRead = false;
+    const bool readRenderScale = !renderScaleRead;
     char buffer[64];
     g_visuals.tonemapEnabled =
         GetPrivateProfileIntA("Visuals", "TonemapEnabled", 1,
@@ -355,17 +359,11 @@ void ReadVisualsIni(bool force = false) {
     }
     /* Read once: the engine viewport is sized at launch, so a later value
        would resize only the backbuffer at the next Reset. */
-    static bool renderScaleRead = false;
-    if (!renderScaleRead) {
-        renderScaleRead = true;
-        g_visuals.renderScale = (unsigned)GetPrivateProfileIntA(
+    if (readRenderScale) {
+        const int scale = GetPrivateProfileIntA(
             "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
-        if (g_visuals.renderScale < 100) {
-            g_visuals.renderScale = 100;
-        }
-        if (g_visuals.renderScale > 400) {
-            g_visuals.renderScale = 400;
-        }
+        g_visuals.renderScale = (unsigned)(scale < 100 ? 100 :
+                                           (scale > 400 ? 400 : scale));
     }
     g_visuals.postAA = GetPrivateProfileIntA("Visuals", "PostAA", 0,
                                              g_visualsIniPath.c_str()) != 0;
@@ -506,10 +504,7 @@ void ReadVisualsIni(bool force = false) {
     if (newModelLodBias > 3) {
         newModelLodBias = 3;
     }
-    if (newModelLodBias != g_visuals.modelLodBias) {
-        UpdateStaticModelLodBias(g_visuals.modelLodBias, newModelLodBias);
-        g_visuals.modelLodBias = newModelLodBias;
-    }
+    g_visuals.modelLodBias = newModelLodBias;
     GetPrivateProfileStringA("Visuals", "Sharpen", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.sharpen = (float)atof(buffer);
@@ -609,6 +604,60 @@ void ReadVisualsIni(bool force = false) {
         "Visuals", "GTAODebug", 0, g_visualsIniPath.c_str());
     if (g_visuals.gtaoDebug < 0) g_visuals.gtaoDebug = 0;
     if (g_visuals.gtaoDebug > 4) g_visuals.gtaoDebug = 4;
+    /* atof("nan"/"inf") bypasses the range clamps above; replace any
+       non-finite value with its documented default before committing. */
+    if (!_finite(g_visuals.tonemapStrength)) g_visuals.tonemapStrength = 0.5f;
+    if (!_finite(g_visuals.saturation)) g_visuals.saturation = 1.05f;
+    if (!_finite(g_visuals.bloomThreshold)) g_visuals.bloomThreshold = 1.15f;
+    if (!_finite(g_visuals.bloomKnee)) g_visuals.bloomKnee = 0.8f;
+    if (!_finite(g_visuals.bloomKaris)) g_visuals.bloomKaris = 1.0f;
+    if (!_finite(g_visuals.bloomStrength)) g_visuals.bloomStrength = 1.0f;
+    if (!_finite(g_visuals.motionStrength)) g_visuals.motionStrength = 1.0f;
+    if (!_finite(g_visuals.motionDepth)) g_visuals.motionDepth = 60.0f;
+    if (!_finite(g_visuals.motionShutterAngle)) g_visuals.motionShutterAngle = 180.0f;
+    if (!_finite(g_visuals.motionJitter)) g_visuals.motionJitter = 1.0f;
+    if (!_finite(g_visuals.motionMaxBlur)) g_visuals.motionMaxBlur = 0.02f;
+    if (!_finite(g_visuals.shadowBias)) g_visuals.shadowBias = 0.0f;
+    if (!_finite(g_visuals.shadowSlopeBias)) g_visuals.shadowSlopeBias = 0.0f;
+    if (!_finite(g_visuals.shadowRadius)) g_visuals.shadowRadius = 10.0f;
+    if (!_finite(g_visuals.mipBias)) g_visuals.mipBias = 0.0f;
+    if (!_finite(g_visuals.sharpen)) g_visuals.sharpen = 0.0f;
+    if (!_finite(g_visuals.specularAAStrength)) g_visuals.specularAAStrength = 0.5f;
+    if (!_finite(g_visuals.specularAAVariance)) g_visuals.specularAAVariance = 64.0f;
+    if (!_finite(g_visuals.shadowPCSSScale)) g_visuals.shadowPCSSScale = (float)EE_PCSS_DEFAULT_SCALE;
+    if (!_finite(g_visuals.shadowPCSSMinRadius)) g_visuals.shadowPCSSMinRadius = (float)EE_PCSS_DEFAULT_MIN_RADIUS;
+    if (!_finite(g_visuals.shadowPCSSMaxRadius)) g_visuals.shadowPCSSMaxRadius = (float)EE_PCSS_DEFAULT_MAX_RADIUS;
+    if (!_finite(g_visuals.shadowPCSSSearchRadius)) g_visuals.shadowPCSSSearchRadius = (float)EE_PCSS_DEFAULT_SEARCH_RADIUS;
+    if (!_finite(g_visuals.gtaoStrength)) g_visuals.gtaoStrength = 1.0f;
+    if (!_finite(g_visuals.gtaoRadius)) g_visuals.gtaoRadius = 120.0f;
+    if (!_finite(g_visuals.gtaoBias)) g_visuals.gtaoBias = 4.0f;
+    if (!_finite(g_visuals.gtaoFadeStart)) g_visuals.gtaoFadeStart = 2500.0f;
+    if (!_finite(g_visuals.gtaoFadeEnd)) g_visuals.gtaoFadeEnd = 6000.0f;
+    if (g_visuals.gtaoFadeEnd < g_visuals.gtaoFadeStart + 100.0f)
+        g_visuals.gtaoFadeEnd = g_visuals.gtaoFadeStart + 100.0f;
+    if (g_visuals.gtaoFadeEnd > 20000.0f) g_visuals.gtaoFadeEnd = 20000.0f;
+    WIN32_FILE_ATTRIBUTE_DATA after;
+    if (!GetFileAttributesExA(g_visualsIniPath.c_str(),
+                              GetFileExInfoStandard, &after) ||
+        after.ftLastWriteTime.dwLowDateTime !=
+            before.ftLastWriteTime.dwLowDateTime ||
+        after.ftLastWriteTime.dwHighDateTime !=
+            before.ftLastWriteTime.dwHighDateTime ||
+        after.nFileSizeLow != before.nFileSizeLow) {
+        /* The file changed under us: keep the previous values and retry. */
+        g_visuals = saved;
+        cachedValid = false;
+        return;
+    }
+    if (readRenderScale) {
+        renderScaleRead = true;
+    }
+    if (g_visuals.modelLodBias != oldModelLodBias) {
+        UpdateStaticModelLodBias(oldModelLodBias, g_visuals.modelLodBias);
+    }
+    cachedWrite = before.ftLastWriteTime;
+    cachedSize = before.nFileSizeLow;
+    cachedValid = true;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -3329,6 +3378,21 @@ void PollInGameMotionBlur() {
             GetPrivateProfileIntA("Display", "MotionBlurSynced", 0,
                                   g_iniPath.c_str()) != 0;
         if (!synced) {
+            /* If the marker cannot be persisted, do not hijack the player's
+               in-game choice on every launch. */
+            const bool markerWritable = !g_iniPath.empty() &&
+                WritePrivateProfileStringA("Display", "MotionBlurSynced", "1",
+                                           g_iniPath.c_str()) != FALSE;
+            if (!markerWritable) {
+                static bool loggedSyncFail = false;
+                if (!loggedSyncFail) {
+                    loggedSyncFail = true;
+                    Log(EE_LEVEL_WARN, "display: first-run motion-blur sync "
+                        "skipped: display.ini is not writable");
+                }
+                lastValue = normalized;
+                return;
+            }
             bool liveForced = false;
             if (normalized != 0) {
                 *(int*)(g_mainBase + kRvaEngineMotionBlur) = 0;
@@ -3336,14 +3400,13 @@ void PollInGameMotionBlur() {
                 liveForced = true;
             }
             if (WriteUserIniMotionBlur(false)) {
-                if (!g_iniPath.empty()) {
-                    WritePrivateProfileStringA("Display", "MotionBlurSynced",
-                                               "1", g_iniPath.c_str());
-                }
                 Log(EE_LEVEL_INFO,
                     "display: first run - motion blur aligned to the in-game "
                     "OFF default%s",
                     liveForced ? " (live switch forced off)" : "");
+            } else if (!g_iniPath.empty()) {
+                WritePrivateProfileStringA("Display", "MotionBlurSynced", "0",
+                                           g_iniPath.c_str());
             }
         }
         lastValue = normalized;
@@ -5371,7 +5434,7 @@ const char* kDefaultIni =
     "FoliageUncull=1\r\n"
     "; 1 = keep Massive LOD buildings in their high-detail form at all distances (default); 0 = stock distance swaps.\r\n"
     "MassiveLodHighDetail=1\r\n"
-    "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
+    "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = disable the D3D10 hook layer (stock D3D10 HUD; also turns off the D3D10 visual stack, MSAA cap and F10 panel).\r\n"
     "D3D10HudFix=1\r\n"
     "; Native D3D10 MSAA sample cap: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock; also in the F10 Visuals tab under Supersampling (next launch).\r\n"
     "D3D10MaxMsaa=1\r\n"
@@ -5536,10 +5599,15 @@ void LoadSettings(const std::string& path) {
 
     g_settings.enabled = GetPrivateProfileIntA("Display", "Enabled", 1, ini) != 0;
     g_settings.autoResolution = GetPrivateProfileIntA("Display", "AutoResolution", 1, ini) != 0;
-    g_settings.width = (unsigned)GetPrivateProfileIntA("Display", "Width", 0, ini);
-    g_settings.height = (unsigned)GetPrivateProfileIntA("Display", "Height", 0, ini);
-    g_settings.refreshHz = (unsigned)GetPrivateProfileIntA("Display", "RefreshHz", 0, ini);
+    const int cfgWidth = GetPrivateProfileIntA("Display", "Width", 0, ini);
+    const int cfgHeight = GetPrivateProfileIntA("Display", "Height", 0, ini);
+    const int cfgRefresh = GetPrivateProfileIntA("Display", "RefreshHz", 0, ini);
+    g_settings.width = (unsigned)(cfgWidth < 0 ? 0 : (cfgWidth > 16384 ? 0 : cfgWidth));
+    g_settings.height = (unsigned)(cfgHeight < 0 ? 0 : (cfgHeight > 16384 ? 0 : cfgHeight));
+    g_settings.refreshHz = (unsigned)(cfgRefresh < 0 ? 0 : (cfgRefresh > 1000 ? 0 : cfgRefresh));
     g_settings.fullscreen = GetPrivateProfileIntA("Display", "Fullscreen", -1, ini);
+    if (g_settings.fullscreen < -1) g_settings.fullscreen = -1;
+    if (g_settings.fullscreen > 1) g_settings.fullscreen = 1;
     g_settings.borderless =
         GetPrivateProfileIntA("Display", "Borderless", 0, ini) != 0;
     g_settings.borderlessFallback =
@@ -5558,7 +5626,8 @@ void LoadSettings(const std::string& path) {
     GetPrivateProfileStringA("Display", "BaseFov", "65", fovBuffer,
                              (DWORD)sizeof(fovBuffer), ini);
     g_settings.baseFov = (float)atof(fovBuffer);
-    if (g_settings.baseFov < 10.0f || g_settings.baseFov > 170.0f) {
+    if (!_finite(g_settings.baseFov) || g_settings.baseFov < 10.0f ||
+        g_settings.baseFov > 170.0f) {
         g_settings.baseFov = 65.0f;
     }
     g_settings.fovStrength =
@@ -5572,13 +5641,14 @@ void LoadSettings(const std::string& path) {
     GetPrivateProfileStringA("Display", "FovFixed", "0", fovBuffer,
                              (DWORD)sizeof(fovBuffer), ini);
     g_settings.fovFixed = (float)atof(fovBuffer);
-    if (g_settings.fovFixed < 0.0f) {
+    if (!_finite(g_settings.fovFixed) || g_settings.fovFixed < 0.0f ||
+        g_settings.fovFixed > 170.0f) {
         g_settings.fovFixed = 0.0f;
     }
     GetPrivateProfileStringA("Display", "FovMax", "90", fovBuffer,
                              (DWORD)sizeof(fovBuffer), ini);
     g_settings.fovMax = (float)atof(fovBuffer);
-    if (g_settings.fovMax < 30.0f) {
+    if (!_finite(g_settings.fovMax) || g_settings.fovMax < 30.0f) {
         g_settings.fovMax = 30.0f;
     }
     if (g_settings.fovMax > 170.0f) {
@@ -5710,7 +5780,7 @@ void LogSettings() {
     Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: %s",
         g_settings.d3d10HudFix
             ? "enabled (LDR overlay keeps the HUD out of the HDR tonemap; D3D10HudFix=1)"
-            : "disabled (stock D3D10 HUD path; D3D10HudFix=0)");
+            : "disabled (stock D3D10 HUD path; D3D10HudFix=0 disables the whole D3D10 hook layer)");
     if (!g_settings.d3d10HudFix && g_settings.d3d10MaxMsaa != 0 &&
         g_settings.d3d10MaxMsaa != 1) {
         Log(EE_LEVEL_WARN, "display: D3D10MaxMsaa=%d is inactive while "

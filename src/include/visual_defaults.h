@@ -4,6 +4,7 @@
 #pragma once
 
 #include <windows.h>
+#include <float.h>
 #include <stdlib.h>
 
 #define EE_PCSS_DEFAULT_ENABLED       1
@@ -38,7 +39,14 @@ inline float EEReadIniFloat(const char* ini, const char* key,
     char buffer[32] = { 0 };
     GetPrivateProfileStringA("Visuals", key, fallback, buffer, sizeof(buffer),
                              ini);
-    float value = (float)atof(buffer);
+    const float def = (float)atof(fallback);
+    char* end = NULL;
+    const double parsed = strtod(buffer, &end);
+    float value = (end != buffer && _finite((float)parsed))
+        ? (float)parsed : def;
+    if (!_finite(value)) {
+        value = def;
+    }
     if (value < low) {
         value = low;
     }

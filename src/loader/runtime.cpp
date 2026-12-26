@@ -421,6 +421,13 @@ void ApplyD3D10Renderer() {
     std::string text;
     bool seededFromGameDefault = false;
     if (!ReadWholeFile(config, text)) {
+        if (GetFileAttributesA(config.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            /* Existing but unreadable (locked, oversized, empty): never
+               replace the player's config with a seeded default. */
+            EE_LOG_WARN("d3d10: could not read %s - leaving it untouched",
+                        config.c_str());
+            return;
+        }
         const std::string gameDefault = GameMonkeyEngineIniPath();
         if (gameDefault.empty() || !ReadWholeFile(gameDefault, text)) {
             EE_LOG_WARN("d3d10: could not read %s", config.c_str());
@@ -441,6 +448,7 @@ void ApplyD3D10Renderer() {
     bool enabled = false;
     bool changed = false;
     size_t insertAt = std::string::npos;
+    bool insertNeedsNewline = false;
     std::string lineEnding = "\r\n";
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -465,6 +473,7 @@ void ApplyD3D10Renderer() {
                           sizeof(kSection) - 1) == 0;
             if (inSystemSettings && insertAt == std::string::npos) {
                 insertAt = (eol < text.size()) ? eol + 1 : text.size();
+                insertNeedsNewline = (eol == text.size());
                 if (eol > pos && text[eol - 1] == '\r') {
                     lineEnding = "\r\n";
                 } else if (eol < text.size()) {
@@ -514,7 +523,13 @@ void ApplyD3D10Renderer() {
             text += "True";
             text += lineEnding;
         } else {
-            const std::string line = std::string(kKey) + "True" + lineEnding;
+            std::string line;
+            if (insertNeedsNewline) {
+                line += lineEnding;
+            }
+            line += kKey;
+            line += "True";
+            line += lineEnding;
             text.insert(insertAt, line);
         }
         changed = true;
@@ -597,6 +612,7 @@ void ApplyD3D10MsaaSampleFloor(const std::string& dataDir) {
     unsigned current = 0;
     bool changed = false;
     size_t insertAt = std::string::npos;
+    bool insertNeedsNewline = false;
     std::string lineEnding = "\r\n";
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -621,6 +637,7 @@ void ApplyD3D10MsaaSampleFloor(const std::string& dataDir) {
                           sizeof(kSection) - 1) == 0;
             if (inSystemSettings && insertAt == std::string::npos) {
                 insertAt = (eol < text.size()) ? eol + 1 : text.size();
+                insertNeedsNewline = (eol == text.size());
                 if (eol > pos && text[eol - 1] == '\r') {
                     lineEnding = "\r\n";
                 } else if (eol < text.size()) {
@@ -676,7 +693,13 @@ void ApplyD3D10MsaaSampleFloor(const std::string& dataDir) {
             text += line;
             text += lineEnding;
         } else {
-            text.insert(insertAt, std::string(line) + lineEnding);
+            std::string inserted;
+            if (insertNeedsNewline) {
+                inserted += lineEnding;
+            }
+            inserted += line;
+            inserted += lineEnding;
+            text.insert(insertAt, inserted);
         }
         changed = true;
     }
@@ -847,14 +870,21 @@ void ApplyAutoIconScale(const std::string& dataDir) {
     char current[16] = { 0 };
     GetPrivateProfileStringA("HUD", "OverlayIconScale", "", current,
                              (DWORD)sizeof(current), hudIni.c_str());
+    if (current[0] != 0) {
+        /* Respect the player's F10 command-icon choice; only seed the
+           default when the key is missing. */
+        return;
+    }
     char text[16];
     _snprintf_s(text, sizeof(text), _TRUNCATE, "%u", scale);
-    if (_stricmp(current, text) != 0) {
-        WritePrivateProfileStringA("HUD", "OverlayIconScale", text,
-                                   hudIni.c_str());
-        EE_LOG_INFO("display: auto icon scale %u%% for %ux%u", scale, width,
-                    height);
+    if (!WritePrivateProfileStringA("HUD", "OverlayIconScale", text,
+                                    hudIni.c_str())) {
+        EE_LOG_WARN("display: auto icon scale: could not write %s",
+                    hudIni.c_str());
+        return;
     }
+    EE_LOG_INFO("display: auto icon scale %u%% for %ux%u", scale, width,
+                height);
 }
 
 Settings LoadSettings(const std::string& iniPath) {
@@ -1770,6 +1800,9 @@ void StartRuntime(HMODULE self) {
     HANDLE thread = CreateThread(NULL, 0, InitThread, (LPVOID)self, 0, NULL);
     if (thread) {
         CloseHandle(thread);
+    } else {
+        EE_LOG_ERROR("loader: could not start the init thread (error %lu)",
+                     (unsigned long)GetLastError());
     }
 }
 

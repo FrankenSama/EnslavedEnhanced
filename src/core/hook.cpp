@@ -325,7 +325,28 @@ void* PatchDelayIat(uintptr_t moduleBase, const char* importedDll,
     if ((void*)slot->u1.Function != replacement) {
         return nullptr;
     }
-    return next ? next : real;
+    /* Before the delay-load helper runs, the slot points at a thunk inside
+       this module. Calling that thunk makes the CRT resolve the import and
+       write the real function back into the slot, which would silently remove
+       this hook (and any earlier hook in the chain). Return the resolved
+       function in that case; a slot that already points outside the module
+       is either the resolved import or another plugin's detour and can be
+       chained to directly. */
+    if (!next) {
+        return real;
+    }
+    const uintptr_t mainBase = (uintptr_t)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS32* nt =
+        mainBase ? pe::NtHeaders(mainBase) : nullptr;
+    if (nt) {
+        const uintptr_t address = (uintptr_t)next;
+        const uintptr_t imageEnd =
+            mainBase + (uintptr_t)nt->OptionalHeader.SizeOfImage;
+        if (address >= mainBase && address < imageEnd) {
+            return real;
+        }
+    }
+    return next;
 }
 
 void* ReadIat(uintptr_t moduleBase, const char* importedDll,

@@ -286,6 +286,7 @@ float g_menuFrameWorldOffset = 0.0f;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 HWND g_d3d10SwapWindow = NULL;
+ID3D10Device* g_d3d10LiveDevice = NULL;   /* device that created the live swap chain */
 unsigned g_d3d10SwapWidth = 0;
 unsigned g_d3d10SwapHeight = 0;
 unsigned g_d3d10SwapCount = 0;
@@ -734,6 +735,7 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
             entry->engineTargetWidth = width;
             entry->engineTargetHeight = height;
             entry->engineTargetSampleDesc = sampleDesc;
+            bool sceneDepthMatches = false;
             /* Remember the full-size scene depth DSV for the GTAO pre-clear
                snapshot. The 1920x1080 scene-capture view uses a smaller DSV
                and must not replace the main one. */
@@ -742,7 +744,9 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
                 UINT dh = 0;
                 DXGI_SAMPLE_DESC dsd = { 1, 0 };
                 if (DescribeD3D10DSV(depthStencil, &dw, &dh, &dsd) &&
-                    dw == width && dh == height) {
+                    dw == width && dh == height &&
+                    dsd.Count == sampleDesc.Count) {
+                    sceneDepthMatches = true;
                     const UINT64 area = (UINT64)dw * (UINT64)dh;
                     const UINT64 current =
                         (UINT64)entry->mainSceneDepthWidth *
@@ -760,7 +764,10 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
                     }
                 }
             }
-            if (entry->engineRtv) {
+            /* Only the scene pass (full-size HDR target bound together with a
+               matching-size depth buffer) is the GTAO target. Post-processing
+               HDR targets are bound without depth and must not replace it. */
+            if (sceneDepthMatches && entry->engineRtv) {
                 ID3D10Resource* rtvResource = NULL;
                 entry->engineRtv->GetResource(&rtvResource);
                 if (rtvResource) {
@@ -2325,15 +2332,27 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
     return g_realD3D10Present(swapChain, interval, flags);
 }
 
-void ReleaseD3D10SwapChainReferences() {
+void ReleaseD3D10SwapChainReferences(IDXGISwapChain* swapChain) {
     ReleaseD3D10PostAATargets();
     ReleaseD3D10GTAOAll();
+    /* The engine creates and releases a probe D3D10 device before the real
+       one; entries keep raw device pointers and are never removed. Only the
+       device that owns this swap chain is known to be alive, so restrict the
+       calls into the device to that one (a stale probe device must not be
+       called after it was released). */
+    ID3D10Device* liveDevice = NULL;
+    if (swapChain &&
+        FAILED(swapChain->GetDevice(__uuidof(ID3D10Device),
+                                    (void**)&liveDevice))) {
+        liveDevice = NULL;
+    }
     for (int i = 0; i < g_d3d10DeviceCount; ++i) {
         D3D10DeviceEntry* entry = &g_d3d10Devices[i];
         if (!entry->device) {
             continue;
         }
-        if (entry->inHudBlendRedirect) {
+        const bool live = entry->device == liveDevice;
+        if (live && entry->inHudBlendRedirect) {
             EndD3D10HudBlendRedirect(entry);
         }
         entry->redirectMode = 0;
@@ -2357,9 +2376,12 @@ void ReleaseD3D10SwapChainReferences() {
         entry->mainHdrFormat = DXGI_FORMAT_UNKNOWN;
         entry->overlay.usedThisFrame = false;
         entry->canvasOverlay.usedThisFrame = false;
-        if (entry->omSetRenderTargets) {
+        if (live && entry->omSetRenderTargets) {
             entry->omSetRenderTargets(entry->device, 0, NULL, NULL);
         }
+    }
+    if (liveDevice) {
+        liveDevice->Release();
     }
     g_d3d10InHudRedirect = false;
 }
@@ -2418,7 +2440,7 @@ HRESULT STDMETHODCALLTYPE D3D10ResizeBuffersDetour(
         adjusted = true;
     }
 
-    ReleaseD3D10SwapChainReferences();
+    ReleaseD3D10SwapChainReferences(swapChain);
     g_inD3D10InternalCall = true;
     HRESULT hr = g_realD3D10ResizeBuffers(swapChain, newCount, newWidth,
                                           newHeight, newFormat, flags);
@@ -2545,6 +2567,12 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
         }
     }
     if (SUCCEEDED(result) && swapChain && *swapChain) {
+        ID3D10Device* liveDev = NULL;
+        if (device && SUCCEEDED(device->QueryInterface(
+                __uuidof(ID3D10Device), (void**)&liveDev)) && liveDev) {
+            g_d3d10LiveDevice = liveDev;
+            liveDev->Release();
+        }
         UpdateD3D10TenBitState(*swapChain, "swap chain creation");
         void** vtable = *(void***)*swapChain;
         if (vtable[kVtable10Present] != (void*)&D3D10PresentDetour) {
@@ -2971,6 +2999,10 @@ void STDMETHODCALLTYPE D3D10PSSetSamplersDetour(
     if (!real) {
         return;
     }
+    if (g_inD3D10InternalCall) {
+        real(device, startSlot, numSamplers, samplers);
+        return;
+    }
     if (!samplers || numSamplers == 0 ||
         numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT ||
         startSlot >= D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT ||
@@ -3012,6 +3044,10 @@ void STDMETHODCALLTYPE D3D10VSSetSamplersDetour(
     if (!real) {
         return;
     }
+    if (g_inD3D10InternalCall) {
+        real(device, startSlot, numSamplers, samplers);
+        return;
+    }
     if (!samplers || numSamplers == 0 ||
         numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
         real(device, startSlot, numSamplers, samplers);
@@ -3035,6 +3071,10 @@ void STDMETHODCALLTYPE D3D10GSSetSamplersDetour(
     GSSetSamplers10Fn real = (entry && entry->gsSetSamplers)
         ? entry->gsSetSamplers : g_realD3D10GSSetSamplers;
     if (!real) {
+        return;
+    }
+    if (g_inD3D10InternalCall) {
+        real(device, startSlot, numSamplers, samplers);
         return;
     }
     if (!samplers || numSamplers == 0 ||
@@ -3122,20 +3162,64 @@ void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
 void UpdateD3D10LiveMipBias() {
     unsigned rebuilt = 0;
     bool anyDevice = false;
+    const UINT kSlots = D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT;
     for (int d = 0; d < g_d3d10DeviceCount; ++d) {
         D3D10DeviceEntry* devEntry = &g_d3d10Devices[d];
         if (!devEntry->device) {
             continue;
         }
+        if (g_d3d10LiveDevice && devEntry->device != g_d3d10LiveDevice) {
+            continue;   /* probe / retired device: never call into it */
+        }
+        ID3D10Device* device = devEntry->device;
+        bool anyTracked = false;
+        for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
+            const D3D10TrackedSampler& t = g_d3d10TrackedSamplers[i];
+            if (t.device == device &&
+                fabsf(t.appliedBias - g_visuals.mipBias) >= 0.0001f) {
+                anyTracked = true;
+                break;
+            }
+        }
+        if (!anyTracked) {
+            continue;
+        }
+        /* Map every bound sampler/tracked engine sampler to its tracked
+           entry before ResolveD3D10Sampler evicts the old replacement from
+           the pointer hash. On the second and later bias changes the bound
+           object is the previous replacement, not the original sampler. */
+        ID3D10SamplerState* psBound[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        ID3D10SamplerState* vsBound[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        ID3D10SamplerState* gsBound[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        ZeroMemory(psBound, sizeof(psBound));
+        ZeroMemory(vsBound, sizeof(vsBound));
+        ZeroMemory(gsBound, sizeof(gsBound));
+        device->PSGetSamplers(0, kSlots, psBound);
+        device->VSGetSamplers(0, kSlots, vsBound);
+        device->GSGetSamplers(0, kSlots, gsBound);
+        D3D10TrackedSampler* psMap[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        D3D10TrackedSampler* vsMap[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        D3D10TrackedSampler* gsMap[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        D3D10TrackedSampler* engineMap[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        for (UINT i = 0; i < kSlots; ++i) {
+            psMap[i] = psBound[i]
+                ? FindD3D10TrackedSampler(device, psBound[i]) : NULL;
+            vsMap[i] = vsBound[i]
+                ? FindD3D10TrackedSampler(device, vsBound[i]) : NULL;
+            gsMap[i] = gsBound[i]
+                ? FindD3D10TrackedSampler(device, gsBound[i]) : NULL;
+            engineMap[i] = devEntry->psEngineSamplers[i]
+                ? FindD3D10TrackedSampler(device,
+                                          devEntry->psEngineSamplers[i]) : NULL;
+        }
         unsigned deviceRebuilt = 0;
         for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
             D3D10TrackedSampler& tracked = g_d3d10TrackedSamplers[i];
-            if (tracked.device != devEntry->device) {
+            if (tracked.device != device) {
                 continue;
             }
             bool made = false;
-            ResolveD3D10Sampler(devEntry->device, devEntry, tracked.original,
-                                &made);
+            ResolveD3D10Sampler(device, devEntry, tracked.original, &made);
             if (made) {
                 ++deviceRebuilt;
             }
@@ -3143,9 +3227,50 @@ void UpdateD3D10LiveMipBias() {
         if (deviceRebuilt > 0) {
             anyDevice = true;
             rebuilt += deviceRebuilt;
-            RebindD3D10SamplerStage(devEntry, true, false, false);
-            RebindD3D10SamplerStage(devEntry, false, true, false);
-            RebindD3D10SamplerStage(devEntry, false, false, true);
+            for (UINT i = 0; i < kSlots; ++i) {
+                if (engineMap[i] && engineMap[i]->current) {
+                    SetD3D10EngineSampler(devEntry, i, engineMap[i]->current);
+                }
+            }
+            ID3D10SamplerState* out[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+            PSSetSamplers10Fn realPS = devEntry->psSetSamplers
+                ? devEntry->psSetSamplers : g_realD3D10PSSetSamplers;
+            if (realPS) {
+                for (UINT i = 0; i < kSlots; ++i) {
+                    out[i] = psBound[i];
+                    if (psMap[i] && psMap[i]->current) {
+                        out[i] = psMap[i]->current;
+                    }
+                }
+                realPS(device, 0, kSlots, out);
+            }
+            VSSetSamplers10Fn realVS = devEntry->vsSetSamplers
+                ? devEntry->vsSetSamplers : g_realD3D10VSSetSamplers;
+            if (realVS) {
+                for (UINT i = 0; i < kSlots; ++i) {
+                    out[i] = vsBound[i];
+                    if (vsMap[i] && vsMap[i]->current) {
+                        out[i] = vsMap[i]->current;
+                    }
+                }
+                realVS(device, 0, kSlots, out);
+            }
+            GSSetSamplers10Fn realGS = devEntry->gsSetSamplers
+                ? devEntry->gsSetSamplers : g_realD3D10GSSetSamplers;
+            if (realGS) {
+                for (UINT i = 0; i < kSlots; ++i) {
+                    out[i] = gsBound[i];
+                    if (gsMap[i] && gsMap[i]->current) {
+                        out[i] = gsMap[i]->current;
+                    }
+                }
+                realGS(device, 0, kSlots, out);
+            }
+        }
+        for (UINT i = 0; i < kSlots; ++i) {
+            if (psBound[i]) psBound[i]->Release();
+            if (vsBound[i]) vsBound[i]->Release();
+            if (gsBound[i]) gsBound[i]->Release();
         }
     }
     if (anyDevice && rebuilt > 0) {
@@ -3749,26 +3874,40 @@ bool WantsD3D10Renderer() {
 
 void InstallD3D10HudFix() {
     const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
-    hook::PatchDelayIat(mainModule, "d3d10.dll", "D3D10CreateDevice",
-                        (void*)&D3D10CreateDeviceDetour);
-    HMODULE d3d10 = GetModuleHandleA("d3d10.dll");
-    if (!d3d10) {
-        d3d10 = LoadLibraryA("d3d10.dll");
+    void* previousDevice = hook::PatchDelayIat(
+        mainModule, "d3d10.dll", "D3D10CreateDevice",
+        (void*)&D3D10CreateDeviceDetour);
+    void* previousFactory = hook::PatchDelayIat(
+        mainModule, "dxgi.dll", "CreateDXGIFactory",
+        (void*)&CreateDXGIFactory10Detour);
+    g_realD3D10CreateDevice = (D3D10CreateDeviceFn)previousDevice;
+    g_realD3D10CreateFactory = (CreateDXGIFactoryFn)previousFactory;
+    if (!g_realD3D10CreateDevice) {
+        HMODULE d3d10 = GetModuleHandleA("d3d10.dll");
+        if (!d3d10) {
+            d3d10 = LoadLibraryA("d3d10.dll");
+        }
+        g_realD3D10CreateDevice = (D3D10CreateDeviceFn)(d3d10
+            ? GetProcAddress(d3d10, "D3D10CreateDevice") : NULL);
     }
-    g_realD3D10CreateDevice = (D3D10CreateDeviceFn)(d3d10
-        ? GetProcAddress(d3d10, "D3D10CreateDevice") : NULL);
-    hook::PatchDelayIat(mainModule, "dxgi.dll", "CreateDXGIFactory",
-                        (void*)&CreateDXGIFactory10Detour);
-    HMODULE dxgi = GetModuleHandleA("dxgi.dll");
-    if (!dxgi) {
-        dxgi = LoadLibraryA("dxgi.dll");
+    if (!g_realD3D10CreateFactory) {
+        HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+        if (!dxgi) {
+            dxgi = LoadLibraryA("dxgi.dll");
+        }
+        g_realD3D10CreateFactory = (CreateDXGIFactoryFn)(dxgi
+            ? GetProcAddress(dxgi, "CreateDXGIFactory") : NULL);
     }
-    g_realD3D10CreateFactory = (CreateDXGIFactoryFn)(dxgi
-        ? GetProcAddress(dxgi, "CreateDXGIFactory") : NULL);
     if (!g_realD3D10CreateDevice || !g_realD3D10CreateFactory) {
         Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: could not resolve the D3D10 "
             "or DXGI entry points - the stock D3D10 HUD path is left untouched");
         return;
+    }
+    if (!previousDevice || !previousFactory) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: delay-import hook missing "
+            "(%s%s); D3D10 features may not arm",
+            previousDevice ? "" : "D3D10CreateDevice ",
+            previousFactory ? "" : "CreateDXGIFactory");
     }
     Log(EE_LEVEL_INFO, "display: D3D10 HUD fix armed (AllowD3D10 / -d3d10): "
         "HDR canvas and depth-tested UI/hologram passes redirected to an LDR "

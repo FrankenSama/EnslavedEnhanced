@@ -199,6 +199,23 @@ void BeginTimerResolution() {
     }
 }
 
+void EndTimerResolution() {
+    if (!g_highResTimer) {
+        return;
+    }
+    HMODULE winmm = GetModuleHandleA("winmm.dll");
+    if (winmm) {
+        typedef UINT (WINAPI *TimeEndPeriodFn)(UINT);
+        TimeEndPeriodFn end =
+            (TimeEndPeriodFn)GetProcAddress(winmm, "timeEndPeriod");
+        if (end) {
+            end(1);
+        }
+    }
+    g_highResTimer = false;
+    Log(EE_LEVEL_INFO, "framecap: 1 ms timer released");
+}
+
 void SetCap(unsigned fps, const char* reason) {
     const bool on = fps != 0;
     if (g_capOn == on && g_capFps == fps) {
@@ -218,6 +235,8 @@ void SetCap(unsigned fps, const char* reason) {
 void ApplyCapState() {
     if ((g_settings.lockFps || g_guardArmed) && !g_highResTimer) {
         BeginTimerResolution();
+    } else if (!g_settings.lockFps && !g_guardArmed && g_highResTimer) {
+        EndTimerResolution();
     }
     if (g_guardArmed) {
         SetCap(g_settings.guardFps, "softlock guard");
@@ -248,14 +267,6 @@ void LimitFrame() {
         return;
     }
     g_nextFrame.QuadPart += interval;
-    if (g_nextFrame.QuadPart < now.QuadPart) {
-        g_nextFrame = now;   /* behind: do not try to catch up */
-    }
-
-    /* Front-edge active wait, the RTSS "active wait" shape: sleep the bulk,
-       then spin the last slice so the Present call lands on the target edge.
-       The spin window is capped at 3 ms and at half the frame interval, so a
-       high target cannot burn a core. */
     const LONGLONG oneMillisecond = g_frequency.QuadPart / 1000;
     const bool entryLate = now.QuadPart > g_nextFrame.QuadPart;
     if (entryLate) {
@@ -267,6 +278,14 @@ void LimitFrame() {
             }
         }
     }
+    if (g_nextFrame.QuadPart < now.QuadPart) {
+        g_nextFrame = now;   /* behind: do not try to catch up */
+    }
+
+    /* Front-edge active wait, the RTSS "active wait" shape: sleep the bulk,
+       then spin the last slice so the Present call lands on the target edge.
+       The spin window is capped at 3 ms and at half the frame interval, so a
+       high target cannot burn a core. */
     LONGLONG spin = interval / 2;
     if (spin > oneMillisecond * 3) {
         spin = oneMillisecond * 3;
@@ -277,11 +296,7 @@ void LimitFrame() {
     while (now.QuadPart < g_nextFrame.QuadPart) {
         const LONGLONG remaining = g_nextFrame.QuadPart - now.QuadPart;
         if (remaining > spin) {
-            if (g_highResTimer) {
-                Sleep(1);
-            } else {
-                SwitchToThread();
-            }
+            Sleep(1);
         } else {
             YieldProcessor();
         }
@@ -491,20 +506,21 @@ void PollManualSettings() {
     static DWORD cachedSize = 0;
     static bool haveCache = false;
     WIN32_FILE_ATTRIBUTE_DATA info;
-    if (GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard,
-                             &info)) {
-        if (haveCache &&
-            cachedWrite.dwLowDateTime ==
-                info.ftLastWriteTime.dwLowDateTime &&
-            cachedWrite.dwHighDateTime ==
-                info.ftLastWriteTime.dwHighDateTime &&
-            cachedSize == info.nFileSizeLow) {
-            return;
-        }
-        cachedWrite = info.ftLastWriteTime;
-        cachedSize = info.nFileSizeLow;
-        haveCache = true;
+    if (!GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard,
+                              &info)) {
+        return;   /* missing/locked: keep the current settings */
     }
+    if (haveCache &&
+        cachedWrite.dwLowDateTime ==
+            info.ftLastWriteTime.dwLowDateTime &&
+        cachedWrite.dwHighDateTime ==
+            info.ftLastWriteTime.dwHighDateTime &&
+        cachedSize == info.nFileSizeLow) {
+        return;
+    }
+    cachedWrite = info.ftLastWriteTime;
+    cachedSize = info.nFileSizeLow;
+    haveCache = true;
 
     const bool lock = GetPrivateProfileIntA("Cap", "LockFps", 0,
                                            g_iniPath.c_str()) != 0;
@@ -847,11 +863,10 @@ void LoadSettings(const std::string& path) {
     if (g_settings.disarmFovDelta > 90.0f) {
         g_settings.disarmFovDelta = 90.0f;
     }
-    g_settings.disarmCameraDelta = (unsigned)GetPrivateProfileIntA(
+    const int disarmCamera = (int)GetPrivateProfileIntA(
         "Softlock", "DisarmCameraDelta", 500, ini);
-    if (g_settings.disarmCameraDelta > 100000u) {
-        g_settings.disarmCameraDelta = 100000u;
-    }
+    g_settings.disarmCameraDelta = (unsigned)(disarmCamera < 0 ? 0 :
+        (disarmCamera > 100000 ? 100000 : disarmCamera));
 
     g_settings.guardFps = (unsigned)GetPrivateProfileIntA(
         "Softlock", "GuardFps", 60, ini);
@@ -928,15 +943,20 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
 
     const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
 
+    const bool d3d10Renderer = WantsD3D10RendererForFrameCap();
     g_realDirect3DCreate9 = (Direct3DCreate9Fn)hook::PatchIat(
         mainModule, "d3d9.dll", "Direct3DCreate9",
         (void*)&Direct3DCreate9Detour);
     if (!g_realDirect3DCreate9) {
-        Log(EE_LEVEL_ERROR, "framecap: Direct3DCreate9 is not in the import "
-            "table; the cap cannot work");
-        return 0;
+        if (!d3d10Renderer) {
+            Log(EE_LEVEL_ERROR, "framecap: Direct3DCreate9 is not in the import "
+                "table; the cap cannot work");
+            return 0;
+        }
+        Log(EE_LEVEL_WARN, "framecap: Direct3DCreate9 not in the import table "
+            "(D3D10 renderer selected; continuing with the D3D10 Present hook)");
     }
-    if (WantsD3D10RendererForFrameCap()) {
+    if (d3d10Renderer) {
         g_realCreateFactory10 = (CreateDXGIFactoryFn)hook::PatchDelayIat(
             mainModule, "dxgi.dll", "CreateDXGIFactory",
             (void*)&CreateDXGIFactoryDetour);

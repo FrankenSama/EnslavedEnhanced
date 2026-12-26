@@ -130,6 +130,7 @@ const char* kDefaultIni =
     "Language=auto\r\n";
 
 float g_uiScale = 1.0f;
+bool g_pendingUiScale = false;
 float g_autoScale = 1.0f;
 unsigned g_panelWindowWidth = 0;
 unsigned g_panelWindowHeight = 0;
@@ -203,7 +204,7 @@ void LoadSettings(const std::string& path) {
     g_settings.toggleKey = (keyValid && keyValue > 0 && keyValue <= 0xFF)
                                ? (int)keyValue
                                : VK_F10;
-    if (keyStart[0] && (!keyValid || g_settings.toggleKey != VK_F10)) {
+    if (keyStart[0] && (!keyValid || keyValue <= 0 || keyValue > 0xFF)) {
         Log(EE_LEVEL_WARN, "hudgui: ToggleKey \"%s\" is not a virtual-key code "
             "(1-255, decimal or 0x..); using F10", keyText);
     }
@@ -1803,7 +1804,12 @@ void DrawVisualsPage() {
         g_visualValues.saturation = 1.05f;
         g_visualValues.msaa = 0;
         g_visualValues.renderScale = 100;
+        g_visualValues.postAA = 0;
         g_visualValues.bloomEnabled = 1;
+        g_visualValues.bloomThreshold = 1.15f;
+        g_visualValues.bloomKnee = 0.8f;
+        g_visualValues.bloomKaris = 1.0f;
+        g_visualValues.bloomStrength = 1.0f;
         g_visualValues.mipBias = 0.0f;
         g_visualValues.modelLodBias = 0;
         g_visualValues.shadowPCSS = EE_PCSS_DEFAULT_ENABLED;
@@ -1834,7 +1840,7 @@ void DrawPanelPage() {
         char text[16];
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", scale);
         WritePrivateProfileStringA("Panel", "UiScale", text, g_iniPath.c_str());
-        RecomputeUiScale();
+        g_pendingUiScale = true;
     }
     Hint(Tr("100% = the same panel size at every resolution; the layout scales with the render height."));
 
@@ -2884,6 +2890,9 @@ void RenderImGui10(IDXGISwapChain* swapChain, ImDrawData* draw_data) {
     if (savedVpCount == 0) {
         savedVpCount = 1;
     }
+    if (savedVpCount > 1) {
+        savedVpCount = 1;   /* RSGetViewports only filled one slot */
+    }
     g_device10->RSSetViewports(savedVpCount, &savedVp);
     if (savedScissorCount == 0) {
         savedScissorCount = 1;
@@ -3303,7 +3312,9 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         return;
     }
 
-    const bool down = (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
+    const bool foreground = !g_window || GetForegroundWindow() == g_window;
+    const bool down = foreground &&
+        (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
     if (down && !g_keyWasDown) {
         ApplyPanelOpen(!g_open);
     }
@@ -3406,7 +3417,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
             Log(EE_LEVEL_INFO, "hudgui: gamepad %s",
                 padActive ? "detected" : "not available");
         }
-        const bool padCombo = padActive &&
+        const bool padCombo = foreground && padActive &&
             ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
             ImGui::IsKeyDown(ImGuiKey_GamepadR3);
         if (padCombo && !g_padToggleHeld) {
@@ -3417,6 +3428,10 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
 
     const bool wasOpen = g_open;
     DrawPanel();
+    if (g_pendingUiScale) {
+        g_pendingUiScale = false;
+        RecomputeUiScale();
+    }
     if (wasOpen && !g_open) {
         /* Closed with the title-bar X, not the F10 key: flush and put
            the system cursor back. */
@@ -3606,9 +3621,11 @@ bool WantsD3D10Panel() {
         return false;
     }
     char path[MAX_PATH];
-    sprintf_s(path, sizeof(path),
-              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
-              documents);
+    if (_snprintf_s(path, sizeof(path), _TRUNCATE,
+                    "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+                    documents) < 0) {
+        return false;
+    }
     char value[32] = { 0 };
     GetPrivateProfileStringA("SystemSettings", "AllowD3D10", "", value,
                              sizeof(value), path);

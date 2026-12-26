@@ -482,6 +482,10 @@ void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
     if (!real) {
         return;
     }
+    if (g_inD3D10InternalCall) {
+        real(device, shader);
+        return;
+    }
     real(device, shader);
     if (!entry) {
         return;

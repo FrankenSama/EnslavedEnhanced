@@ -470,9 +470,10 @@ void RunD3D10PostAA(IDXGISwapChain* swapChain) {
     device->PSSetShaderResources(0, 1, &s.sceneSrv);
     device->Draw(3, 0);
 
-    /* Pass 2: blending weights -> blendTex (edgesTex + area/search LUTs). */
+    /* Pass 2: blending weights -> blendTex (edgesTex + area/search LUTs).
+       The weight shader has no discard and overwrites every pixel, so the
+       old blendTex content does not need a full-res clear. */
     device->OMSetRenderTargets(1, &s.blendRtv, NULL);
-    device->ClearRenderTargetView(s.blendRtv, clear);
     device->PSSetShader(s.weightPs);
     device->PSSetShaderResources(1, 1, &s.edgesSrv);
     device->PSSetShaderResources(3, 1, &s.areaSrv);
