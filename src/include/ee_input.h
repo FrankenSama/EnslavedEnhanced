@@ -37,6 +37,9 @@ extern "C" {
 #define EE_INPUT_UI_MENU_MOUSE_ON   0x0080u /* [MenuMouse] Enabled=1 */
 #define EE_INPUT_UI_FOREGROUND      0x0100u /* game window is foreground */
 #define EE_INPUT_UI_BLOCKED         0x0200u /* panel/photo capture owns input */
+#define EE_INPUT_UI_CINEMATIC       0x0400u /* PlayerController.bCinematicMode */
+#define EE_INPUT_UI_DEBUG_MODE1     0x0800u /* free debug camera controller active */
+#define EE_INPUT_UI_DEBUG_MODE2     0x1000u /* static debug camera active */
 
 typedef void (__cdecl *EEInputSetBlockFn)(unsigned source, int enabled);
 typedef unsigned (__cdecl *EEInputGetBlockFn)(void);
@@ -46,6 +49,13 @@ typedef unsigned (__cdecl *EEInputGetUiStateFn)(void);
 typedef void (__cdecl *EEInputReloadSettingsFn)(void);
 typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
+typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
+typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
+                                                int hideDebugHud);
+typedef unsigned (__cdecl *EEInputPhotoGetStateFn)(void);
+
+#define EE_INPUT_PHOTO_STATE_FROZEN      0x0001u
+#define EE_INPUT_PHOTO_STATE_DEBUG_ACTIVE 0x0002u
 
 #ifdef __cplusplus
 }

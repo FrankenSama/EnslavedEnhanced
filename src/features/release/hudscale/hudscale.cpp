@@ -3532,9 +3532,12 @@ bool IsCentreReticle(void* canvas, float x, float y, float w, float h) {
     return dx > -0.06f && dx < 0.06f && dy > -0.06f && dy < 0.06f;
 }
 
+unsigned g_lastHudTileTick = 0;
+
 void __fastcall TileDetour(void* canvas, void* edx, void* material,
                            float x, float y, float w, float h,
                            float u, float v, float ul, float vl) {
+    g_lastHudTileTick = GetTickCount();
     if (g_hideUi) {
         return;
     }
@@ -6459,6 +6462,10 @@ extern "C" __declspec(dllexport) int __cdecl EESetSubtitleFont(int which) {
 
 extern "C" __declspec(dllexport) unsigned __cdecl EELastHudUpdateTick(void) {
     return g_lastHudUpdateTick;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl EELastHudTileTick(void) {
+    return g_lastHudTileTick;
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEGetHideUi(void) {

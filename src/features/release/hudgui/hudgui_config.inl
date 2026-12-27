@@ -218,6 +218,7 @@ void ReloadAllConfigValues() {
     LoadFrameValues();
     LoadVisualValues();
     LoadInputValues();
+    LoadPhotoValues();
 }
 
 /* ---- profiles ------------------------------------------------------------- */

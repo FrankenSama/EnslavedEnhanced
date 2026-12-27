@@ -34,8 +34,10 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <knownfolders.h>
 #include <float.h>
 #include <winhttp.h>
+#include <wincodec.h>
 #include <d3d9.h>
 #include <d3d10.h>
 #include <dxgi.h>
@@ -62,6 +64,9 @@
 #include "loader/version.h"
 
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg,
                                                             WPARAM wParam,
@@ -76,6 +81,7 @@ std::string g_displayIniPath;
 std::string g_visualsIniPath;
 std::string g_framecapIniPath;
 std::string g_inputIniPath;
+std::string g_photoIniPath;
 std::string g_logFolder;
 std::string g_logPath;
 
@@ -86,6 +92,9 @@ EEInputGetUiStateFn g_inputGetUiState = NULL;
 EEInputReloadSettingsFn g_inputReloadSettings = NULL;
 EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
 EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
+EEInputPhotoSetActiveFn g_inputPhotoSetActive = NULL;
+EEInputPhotoConfigureFn g_inputPhotoConfigure = NULL;
+EEInputPhotoGetStateFn g_inputPhotoGetState = NULL;
 
 /* Panel-only translations (English source strings are lookup keys). */
 #include "hudgui_i18n.inl"
@@ -94,6 +103,28 @@ typedef int (__cdecl *SubtitleFontGetFn)(void);
 typedef int (__cdecl *SubtitleFontSetFn)(int);
 SubtitleFontGetFn g_subtitleFontGet = NULL;
 SubtitleFontSetFn g_subtitleFontSet = NULL;
+
+typedef unsigned (__cdecl *HudTileTickFn)(void);
+typedef int (__cdecl *HideUiGetFn)(void);
+typedef void (__cdecl *HideUiSetFn)(int);
+HudTileTickFn g_hudTileTick = NULL;
+HideUiGetFn g_hudGetHideUi = NULL;
+HideUiSetFn g_hudSetHideUi = NULL;
+bool g_hudScaleLookedUp = false;
+
+void ResolveHudScale() {
+    if (g_hudScaleLookedUp) {
+        return;
+    }
+    HMODULE hud = GetModuleHandleA("hudscale.asi");
+    if (!hud) {
+        return;
+    }
+    g_hudScaleLookedUp = true;
+    g_hudTileTick = (HudTileTickFn)GetProcAddress(hud, "EELastHudTileTick");
+    g_hudGetHideUi = (HideUiGetFn)GetProcAddress(hud, "EEGetHideUi");
+    g_hudSetHideUi = (HideUiSetFn)GetProcAddress(hud, "EESetHideUi");
+}
 
 void ResolveSubtitleFont() {
     if (g_subtitleFontGet) {
@@ -487,6 +518,97 @@ bool FlushInputValues(bool force) {
     if (ok) {
         g_inputWritten = g_inputValues;
         ReloadInputHub();
+    }
+    return ok;
+}
+
+/* ---- Photo Mode values (plugins\photo.ini, [Photo]) ----------------------- */
+struct PhotoValues {
+    int enabled;
+    int grid;        /* 0 off, 1 rule of thirds, 2 golden ratio */
+    int fov;         /* degrees */
+    int moveSpeed;   /* percent of the debug camera's default speed */
+};
+
+PhotoValues g_photoValues;
+PhotoValues g_photoWritten;
+extern bool g_photoActive;
+void PhotoApplyHubConfiguration();
+
+const char* kPhotoIniDefaults =
+    "; Enslaved Enhanced - Photo Mode settings\r\n"
+    "[Photo]\r\n"
+    "; 1 = Photo Mode hotkey (P / View+Back+R3) active. It only changes\r\n"
+    "; anything while Photo Mode is toggled on in gameplay.\r\n"
+    "Enabled=1\r\n"
+    "; Framing grid: 0 = off, 1 = rule of thirds, 2 = golden ratio.\r\n"
+    "Grid=0\r\n"
+    "; Field of view in degrees (30-110); 65 is the active gameplay FOV.\r\n"
+    "Fov=65\r\n"
+    "; Debug camera movement speed percent (100 = game default).\r\n"
+    "MoveSpeed=100\r\n";
+
+void LoadPhotoValues() {
+    const char* ini = g_photoIniPath.empty() ? NULL : g_photoIniPath.c_str();
+    g_photoValues.enabled =
+        GetPrivateProfileIntA("Photo", "Enabled", 1, ini) != 0 ? 1 : 0;
+    g_photoValues.grid = GetPrivateProfileIntA("Photo", "Grid", 0, ini);
+    if (g_photoValues.grid < 0) g_photoValues.grid = 0;
+    if (g_photoValues.grid > 2) g_photoValues.grid = 2;
+    g_photoValues.fov = GetPrivateProfileIntA("Photo", "Fov", 65, ini);
+    if (g_photoValues.fov < 30) g_photoValues.fov = 30;
+    if (g_photoValues.fov > 110) g_photoValues.fov = 110;
+    g_photoValues.moveSpeed =
+        GetPrivateProfileIntA("Photo", "MoveSpeed", 100, ini);
+    if (g_photoValues.moveSpeed < 25) g_photoValues.moveSpeed = 25;
+    if (g_photoValues.moveSpeed > 400) g_photoValues.moveSpeed = 400;
+    g_photoWritten = g_photoValues;
+}
+
+void ApplyPhotoSettingsToHub() {
+    ResolveInputHub();
+    if (g_inputPhotoConfigure) {
+        g_inputPhotoConfigure((float)g_photoValues.fov,
+                              (float)g_photoValues.moveSpeed, 1);
+    }
+}
+
+DWORD g_lastPhotoFlush = 0;
+bool g_photoFlushFailed = false;
+
+bool FlushPhotoValues(bool force) {
+    if (memcmp(&g_photoValues, &g_photoWritten, sizeof(g_photoValues)) == 0) {
+        return true;
+    }
+    const DWORD now = GetTickCount();
+    if (!force && now - g_lastPhotoFlush < 120) {
+        return false;
+    }
+    if (force && g_photoFlushFailed && now - g_lastPhotoFlush < 1000) {
+        return false;
+    }
+    g_lastPhotoFlush = now;
+    bool ok = true;
+    if (g_photoValues.enabled != g_photoWritten.enabled) {
+        ok &= WriteIniInt("Photo", "Enabled", g_photoValues.enabled,
+                          g_photoIniPath, "photo.ini");
+    }
+    if (g_photoValues.grid != g_photoWritten.grid) {
+        ok &= WriteIniInt("Photo", "Grid", g_photoValues.grid,
+                          g_photoIniPath, "photo.ini");
+    }
+    if (g_photoValues.fov != g_photoWritten.fov) {
+        ok &= WriteIniInt("Photo", "Fov", g_photoValues.fov,
+                          g_photoIniPath, "photo.ini");
+    }
+    if (g_photoValues.moveSpeed != g_photoWritten.moveSpeed) {
+        ok &= WriteIniInt("Photo", "MoveSpeed", g_photoValues.moveSpeed,
+                          g_photoIniPath, "photo.ini");
+    }
+    g_photoFlushFailed = !ok;
+    if (ok) {
+        g_photoWritten = g_photoValues;
+        ApplyPhotoSettingsToHub();
     }
     return ok;
 }
@@ -1041,7 +1163,8 @@ bool g_inputHubWarned = false;
 
 void ResolveInputHub() {
     if (g_inputSetBlock && g_inputGetRawState && g_inputGetUiState &&
-        g_inputReloadSettings && g_inputInjectDebugCam && g_inputTakePhotoChord) {
+        g_inputReloadSettings && g_inputInjectDebugCam && g_inputTakePhotoChord &&
+        g_inputPhotoSetActive && g_inputPhotoConfigure && g_inputPhotoGetState) {
         return;
     }
     const DWORD now = GetTickCount();
@@ -1077,6 +1200,18 @@ void ResolveInputHub() {
     if (!g_inputTakePhotoChord) {
         g_inputTakePhotoChord = (EEInputTakePhotoChordFn)GetProcAddress(
             hub, "EEInputTakePhotoChord");
+    }
+    if (!g_inputPhotoSetActive) {
+        g_inputPhotoSetActive = (EEInputPhotoSetActiveFn)GetProcAddress(
+            hub, "EEInputPhotoSetActive");
+    }
+    if (!g_inputPhotoConfigure) {
+        g_inputPhotoConfigure = (EEInputPhotoConfigureFn)GetProcAddress(
+            hub, "EEInputPhotoConfigure");
+    }
+    if (!g_inputPhotoGetState) {
+        g_inputPhotoGetState = (EEInputPhotoGetStateFn)GetProcAddress(
+            hub, "EEInputPhotoGetState");
     }
     if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
         g_inputHubWarned = true;
@@ -2287,13 +2422,53 @@ void DrawControlsPage() {
             "controller untouched."));
 }
 
+void DrawPhotoPage() {
+    const float s = g_uiScale;
+    Hint(Tr("Photo Mode freezes the game, opens the built-in debug camera and "
+            "hides the HUD for clean captures."));
+
+    SectionHeader(Tr("Photo Mode"));
+    bool photoEnabled = g_photoValues.enabled != 0;
+    if (RowCheckbox(Tr("Enable Photo Mode (P / View+Back+R3)"), &photoEnabled,
+                    "live")) {
+        g_photoValues.enabled = photoEnabled ? 1 : 0;
+    }
+    Hint(Tr("In Photo Mode: WASD/QE move, mouse or right stick looks, Shift "
+            "moves faster, Enter captures, G cycles the grid, [ ] adjusts FOV, "
+            "1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
+
+    SectionHeader(Tr("Framing"));
+    int gridChoice = g_photoValues.grid;
+    const char* grids[] = { Tr("Off"), Tr("Rule of thirds"),
+                            Tr("Golden ratio") };
+    if (RowCombo(Tr("Framing grid"), &gridChoice, grids, 3, "live")) {
+        g_photoValues.grid = gridChoice;
+    }
+    RowSliderInt(Tr("Field of view (degrees)"), &g_photoValues.fov, 30, 110,
+                 "%d", "live");
+    if (BlueButton(Tr("Reset FOV to gameplay FOV (65 degrees)"))) {
+        g_photoValues.fov = 65;
+        PhotoApplyHubConfiguration();
+    }
+    Hint(Tr("Captures are saved as PNG in Pictures\\Enslaved Enhanced without "
+            "the grid or overlay."));
+
+    SectionHeader(Tr("Camera"));
+    RowSliderInt(Tr("Movement speed %"), &g_photoValues.moveSpeed, 25, 400,
+                 "%d%%", "live");
+    if (g_photoActive) {
+        Notice(Tr("Photo Mode is active."), ImVec4(0.62f, 0.90f, 0.66f, 1.0f));
+    }
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+}
+
 void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
     const char* const categories[] = { Tr("HUD"), Tr("Display"),
                                        Tr("Visuals"), Tr("Controls"),
-                                       Tr("Panel") };
+                                       Tr("Photo"), Tr("Panel") };
     const int categoryCount =
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
@@ -2565,6 +2740,9 @@ void DrawMainPanel() {
             case 3:
                 DrawControlsPage();
                 break;
+            case 4:
+                DrawPhotoPage();
+                break;
             default:
                 DrawPanelPage();
                 break;
@@ -2616,6 +2794,7 @@ void DrawPanel() {
     FlushVisualValues(!g_open);
     FlushFrameValues(!g_open);
     FlushInputValues(!g_open);
+    FlushPhotoValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -2687,6 +2866,7 @@ void ApplyPanelOpen(bool open) {
         FlushVisualValues(true);
         FlushFrameValues(true);
         FlushInputValues(true);
+        FlushPhotoValues(true);
     }
     g_open = open;
     SetPanelInputBlock(open);
@@ -2699,6 +2879,7 @@ void ApplyPanelOpen(bool open) {
         LoadFrameValues();
         LoadVisualValues();
         LoadInputValues();
+        LoadPhotoValues();
         g_focusContentFirst = true;
         g_focusShowCursor = true;
         /* ImGui's Win32 backend samples the cursor only until its first
@@ -3578,6 +3759,401 @@ IDirect3D9* WINAPI Direct3DCreate9Detour(UINT sdkVersion) {
     return d3d;
 }
 
+/* ---- Photo Mode (Wave 1) --------------------------------------------------
+   P / View+Back+R3 enters the game's own debug camera through the shared input
+   hub, freezes the world (TimeDilation 0), sets FOV/speed, hides the debug HUD
+   and draws only our framing grid + help over the frame. Enter captures the
+   clean D3D10 backbuffer (before our overlay is drawn) as a PNG under
+   Pictures\Enslaved Enhanced. */
+bool g_photoActive = false;
+DWORD g_photoEnterTick = 0;
+char g_photoStatus[512] = "";
+DWORD g_photoStatusTick = 0;
+bool g_photoPWasDown = false;
+bool g_photoEnterWasDown = false;
+bool g_photoGWasDown = false;
+bool g_photoBracketLWasDown = false;
+bool g_photoBracketRWasDown = false;
+bool g_photoRWasDown = false;
+bool g_photoNumWasDown[4] = { false, false, false, false };
+
+bool KeyPressedEdge(int vk, bool* wasDown) {
+    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool pressed = down && !*wasDown;
+    *wasDown = down;
+    return pressed;
+}
+
+void PhotoSetStatus(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    _vsnprintf_s(g_photoStatus, sizeof(g_photoStatus), _TRUNCATE, fmt, args);
+    va_end(args);
+    g_photoStatusTick = GetTickCount();
+}
+
+void PhotoApplyHubConfiguration() {
+    ResolveInputHub();
+    if (g_inputPhotoConfigure) {
+        g_inputPhotoConfigure((float)g_photoValues.fov,
+                              (float)g_photoValues.moveSpeed, 1);
+    }
+}
+
+bool g_photoHidGameUi = false;
+bool g_photoPrevHideUi = false;
+
+void EnterPhotoMode() {
+    if (g_photoActive) return;
+    ResolveInputHub();
+    ResolveHudScale();
+    if (!g_inputPhotoSetActive || !g_inputInjectDebugCam) {
+        return;
+    }
+    const unsigned uiState = g_inputGetUiState ? g_inputGetUiState() : 0;
+    const bool menuOpen = (uiState & EE_INPUT_UI_RENDER_CURSOR) != 0;
+    const bool cinematic = (uiState & EE_INPUT_UI_CINEMATIC) != 0;
+    const bool foreground = (uiState & EE_INPUT_UI_FOREGROUND) != 0;
+    const bool debugCamActive =
+        (uiState & (EE_INPUT_UI_DEBUG_MODE1 | EE_INPUT_UI_DEBUG_MODE2)) != 0;
+    bool gameplayHudLive = true;
+    if (g_hudTileTick) {
+        const unsigned tick = g_hudTileTick();
+        gameplayHudLive = tick != 0 && GetTickCount() - tick < 1000;
+    }
+    if (!foreground || menuOpen || cinematic || debugCamActive ||
+        !gameplayHudLive) {
+        Log(EE_LEVEL_INFO, "photo: ignored (foreground=%d menu=%d cinematic=%d "
+            "debugCam=%d hudLive=%d)", foreground ? 1 : 0, menuOpen ? 1 : 0,
+            cinematic ? 1 : 0, debugCamActive ? 1 : 0, gameplayHudLive ? 1 : 0);
+        return;
+    }
+    g_photoActive = true;
+    g_photoEnterTick = GetTickCount();
+    g_photoStatus[0] = '\0';
+    if (g_hudSetHideUi && (!g_hudGetHideUi || !g_hudGetHideUi())) {
+        g_photoPrevHideUi = false;
+        g_hudSetHideUi(1);
+        g_photoHidGameUi = true;
+    }
+    PhotoApplyHubConfiguration();
+    g_inputPhotoSetActive(1);
+    g_inputInjectDebugCam();
+    Log(EE_LEVEL_INFO, "photo: Photo Mode on (FOV %d, speed %d%%, grid %d)",
+        g_photoValues.fov, g_photoValues.moveSpeed, g_photoValues.grid);
+}
+
+void ExitPhotoMode(bool automatic) {
+    if (!g_photoActive) return;
+    g_photoActive = false;
+    g_photoStatus[0] = '\0';
+    ResolveInputHub();
+    ResolveHudScale();
+    if (g_hudSetHideUi && g_photoHidGameUi) {
+        g_hudSetHideUi(g_photoPrevHideUi ? 1 : 0);
+        g_photoHidGameUi = false;
+    }
+    if (g_inputPhotoSetActive) {
+        g_inputPhotoSetActive(0);
+    }
+    if (!automatic && g_inputInjectDebugCam) {
+        g_inputInjectDebugCam();
+    }
+    Log(EE_LEVEL_INFO, "photo: Photo Mode off%s", automatic ? " (debug camera closed)" : "");
+}
+
+int PhotoFocalFromFov(int fovDegrees) {
+    const double half = (double)fovDegrees * 3.14159265358979323846 / 360.0;
+    const double t = tan(half);
+    if (t < 1e-6) return 0;
+    return (int)(18.0 / t + 0.5);
+}
+
+bool SavePhotoPng10(IDXGISwapChain* swapChain, const std::wstring& path) {
+    if (!swapChain || !g_device10) {
+        return false;
+    }
+    ID3D10Texture2D* back = NULL;
+    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
+                                    (void**)&back)) || !back) {
+        return false;
+    }
+    D3D10_TEXTURE2D_DESC desc;
+    back->GetDesc(&desc);
+    D3D10_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D10_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    stagingDesc.ArraySize = 1;
+    stagingDesc.MipLevels = 1;
+    stagingDesc.SampleDesc.Count = 1;
+    stagingDesc.SampleDesc.Quality = 0;
+    ID3D10Texture2D* staging = NULL;
+    if (FAILED(g_device10->CreateTexture2D(&stagingDesc, NULL, &staging)) ||
+        !staging) {
+        back->Release();
+        return false;
+    }
+    g_device10->CopyResource(staging, back);
+    back->Release();
+    D3D10_MAPPED_TEXTURE2D mapped;
+    ZeroMemory(&mapped, sizeof(mapped));
+    if (FAILED(staging->Map(0, D3D10_MAP_READ, 0, &mapped))) {
+        staging->Release();
+        return false;
+    }
+    const unsigned width = desc.Width;
+    const unsigned height = desc.Height;
+    const size_t rowBytes = (size_t)width * 3;
+    unsigned char* bgr = (unsigned char*)malloc(rowBytes * (size_t)height);
+    bool ok = false;
+    if (bgr) {
+        const bool srcBgra =
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        const bool srcRgba =
+            desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+            desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (srcBgra || srcRgba) {
+            for (unsigned y = 0; y < height; ++y) {
+                const unsigned char* src =
+                    (const unsigned char*)mapped.pData + (size_t)y * mapped.RowPitch;
+                unsigned char* dst = bgr + (size_t)y * rowBytes;
+                for (unsigned x = 0; x < width; ++x) {
+                    if (srcBgra) {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                    } else {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                    }
+                    src += 4;
+                    dst += 3;
+                }
+            }
+            static bool comInitialised = false;
+            if (!comInitialised) {
+                HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+                if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+                    comInitialised = true;
+                }
+            }
+            IWICImagingFactory* factory = NULL;
+            if (comInitialised &&
+                SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, NULL,
+                                           CLSCTX_INPROC_SERVER,
+                                           IID_IWICImagingFactory,
+                                           (void**)&factory)) && factory) {
+                IWICStream* stream = NULL;
+                IWICBitmapEncoder* encoder = NULL;
+                IWICBitmapFrameEncode* frame = NULL;
+                if (SUCCEEDED(factory->CreateStream(&stream)) && stream &&
+                    SUCCEEDED(stream->InitializeFromFilename(path.c_str(),
+                                                             GENERIC_WRITE)) &&
+                    SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng,
+                                                     NULL, &encoder)) &&
+                    encoder && SUCCEEDED(encoder->Initialize(
+                        stream, WICBitmapEncoderNoCache)) &&
+                    SUCCEEDED(encoder->CreateNewFrame(&frame, NULL)) && frame &&
+                    SUCCEEDED(frame->Initialize(NULL)) &&
+                    SUCCEEDED(frame->SetSize(width, height))) {
+                    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+                    if (SUCCEEDED(frame->SetPixelFormat(&format)) &&
+                        IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) &&
+                        SUCCEEDED(frame->WritePixels(
+                            height, (UINT)rowBytes,
+                            (UINT)(rowBytes * (size_t)height), bgr)) &&
+                        SUCCEEDED(frame->Commit()) &&
+                        SUCCEEDED(encoder->Commit())) {
+                        ok = true;
+                    }
+                }
+                if (frame) frame->Release();
+                if (encoder) encoder->Release();
+                if (stream) stream->Release();
+                factory->Release();
+            }
+        }
+        free(bgr);
+    }
+    staging->Unmap(0);
+    staging->Release();
+    return ok;
+}
+
+std::wstring PhotoPicturesFolder() {
+    PWSTR pictures = NULL;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, NULL, &pictures)) ||
+        !pictures) {
+        if (pictures) CoTaskMemFree(pictures);
+        return std::wstring();
+    }
+    std::wstring folder(pictures);
+    CoTaskMemFree(pictures);
+    folder += L"\\Enslaved Enhanced";
+    CreateDirectoryW(folder.c_str(), NULL);
+    return folder;
+}
+
+void TakePhotoCapture(IDXGISwapChain* swapChain10) {
+    char status[512];
+    if (!swapChain10 || !g_device10) {
+        _snprintf_s(status, sizeof(status), _TRUNCATE,
+                    "Capture failed: D3D10 backbuffer unavailable");
+        PhotoSetStatus("%s", status);
+        Log(EE_LEVEL_WARN, "photo: %s", status);
+        return;
+    }
+    const std::wstring folder = PhotoPicturesFolder();
+    if (folder.empty()) {
+        PhotoSetStatus("Capture failed: Pictures folder unavailable");
+        Log(EE_LEVEL_WARN, "photo: Pictures folder unavailable");
+        return;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t baseName[128];
+    _snwprintf_s(baseName, _countof(baseName), _TRUNCATE,
+                 L"Enslaved Enhanced %04u-%02u-%02u %02u-%02u-%02u",
+                 (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                 (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    std::wstring path = folder + L"\\" + baseName + L".png";
+    for (int index = 2; index < 100; ++index) {
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            break;
+        }
+        wchar_t suffix[16];
+        _snwprintf_s(suffix, _countof(suffix), _TRUNCATE, L" (%d)", index);
+        path = folder + L"\\" + baseName + suffix + L".png";
+    }
+    if (SavePhotoPng10(swapChain10, path)) {
+        char utf8[1024] = { 0 };
+        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8,
+                            (int)sizeof(utf8), NULL, NULL);
+        const wchar_t* leaf = wcsrchr(path.c_str(), L'\\');
+        leaf = leaf ? leaf + 1 : path.c_str();
+        char leafUtf8[256] = { 0 };
+        WideCharToMultiByte(CP_UTF8, 0, leaf, -1, leafUtf8,
+                            (int)sizeof(leafUtf8), NULL, NULL);
+        PhotoSetStatus("Saved %s", leafUtf8);
+        Log(EE_LEVEL_INFO, "photo: saved %s", utf8);
+    } else {
+        PhotoSetStatus("Capture failed: could not write PNG");
+        Log(EE_LEVEL_WARN, "photo: could not write PNG in %ls", folder.c_str());
+    }
+}
+
+void DrawPhotoOverlay() {
+    if (!g_photoActive) return;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (!dl) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    const float W = io.DisplaySize.x;
+    const float H = io.DisplaySize.y;
+    if (g_photoValues.grid == 1 || g_photoValues.grid == 2) {
+        const float f1 = g_photoValues.grid == 1 ? 1.0f / 3.0f : 0.381966f;
+        const float f2 = g_photoValues.grid == 1 ? 2.0f / 3.0f : 0.618034f;
+        const float thick = (H / 1080.0f) * 2.0f;
+        const float shadow = thick * 2.0f;
+        const ImU32 shadowCol = IM_COL32(0, 0, 0, 120);
+        const ImU32 lineCol = IM_COL32(255, 255, 255, 120);
+        const float xs[2] = { W * f1, W * f2 };
+        const float ys[2] = { H * f1, H * f2 };
+        for (int i = 0; i < 2; ++i) {
+            dl->AddLine(ImVec2(xs[i] + shadow * 0.5f, 0.0f),
+                        ImVec2(xs[i] + shadow * 0.5f, H), shadowCol, shadow);
+            dl->AddLine(ImVec2(xs[i], 0.0f), ImVec2(xs[i], H), lineCol, thick);
+            dl->AddLine(ImVec2(0.0f, ys[i] + shadow * 0.5f),
+                        ImVec2(W, ys[i] + shadow * 0.5f), shadowCol, shadow);
+            dl->AddLine(ImVec2(0.0f, ys[i]), ImVec2(W, ys[i]), lineCol, thick);
+        }
+    }
+    const float uiScale = g_autoScale > 0.1f ? g_autoScale : 1.0f;
+    const char* gridName = g_photoValues.grid == 1 ? "Thirds" :
+                           (g_photoValues.grid == 2 ? "Golden" : "Off");
+    char info[256];
+    _snprintf_s(info, sizeof(info), _TRUNCATE,
+                "PHOTO MODE   FOV %d deg (~%d mm)   grid: %s   speed %d%%",
+                g_photoValues.fov, PhotoFocalFromFov(g_photoValues.fov),
+                gridName, g_photoValues.moveSpeed);
+    const ImVec2 infoPos(24.0f * uiScale, 24.0f * uiScale);
+    const ImVec2 infoSize = ImGui::CalcTextSize(info);
+    dl->AddRectFilled(ImVec2(infoPos.x - 10.0f * uiScale, infoPos.y - 6.0f * uiScale),
+                      ImVec2(infoPos.x + infoSize.x + 10.0f * uiScale,
+                             infoPos.y + infoSize.y + 6.0f * uiScale),
+                      IM_COL32(0, 0, 0, 150), 4.0f * uiScale);
+    dl->AddText(infoPos, IM_COL32(248, 250, 252, 255), info);
+    const char* help =
+        "WASD/QE move | Mouse/right stick look | Shift faster | Enter capture | "
+        "G grid | [ ] FOV | 1-4 24/35/50/85 mm | R reset FOV | P exit";
+    const ImVec2 helpSize = ImGui::CalcTextSize(help);
+    const ImVec2 helpPos((W - helpSize.x) * 0.5f, H - 34.0f * uiScale);
+    dl->AddRectFilled(ImVec2(helpPos.x - 10.0f * uiScale, helpPos.y - 5.0f * uiScale),
+                      ImVec2(helpPos.x + helpSize.x + 10.0f * uiScale,
+                             helpPos.y + helpSize.y + 5.0f * uiScale),
+                      IM_COL32(0, 0, 0, 130), 4.0f * uiScale);
+    dl->AddText(helpPos, IM_COL32(220, 228, 240, 230), help);
+    if (g_photoStatus[0] && GetTickCount() - g_photoStatusTick < 3500) {
+        const ImVec2 statusSize = ImGui::CalcTextSize(g_photoStatus);
+        const ImVec2 statusPos((W - statusSize.x) * 0.5f, H - 82.0f * uiScale);
+        dl->AddRectFilled(
+            ImVec2(statusPos.x - 10.0f * uiScale, statusPos.y - 5.0f * uiScale),
+            ImVec2(statusPos.x + statusSize.x + 10.0f * uiScale,
+                   statusPos.y + statusSize.y + 5.0f * uiScale),
+            IM_COL32(0, 0, 0, 160), 4.0f * uiScale);
+        dl->AddText(statusPos, IM_COL32(190, 240, 190, 255), g_photoStatus);
+    }
+}
+
+void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
+    if (!g_photoActive || g_open) return;
+    bool changed = false;
+    if (KeyPressedEdge(VK_RETURN, &g_photoEnterWasDown)) {
+        TakePhotoCapture(swapChain10);
+    }
+    if (KeyPressedEdge('G', &g_photoGWasDown)) {
+        g_photoValues.grid = (g_photoValues.grid + 1) % 3;
+        changed = true;
+    }
+    if (KeyPressedEdge(VK_OEM_4, &g_photoBracketLWasDown)) {
+        if (g_photoValues.fov > 30) {
+            g_photoValues.fov -= 2;
+            if (g_photoValues.fov < 30) g_photoValues.fov = 30;
+            changed = true;
+        }
+    }
+    if (KeyPressedEdge(VK_OEM_6, &g_photoBracketRWasDown)) {
+        if (g_photoValues.fov < 110) {
+            g_photoValues.fov += 2;
+            if (g_photoValues.fov > 110) g_photoValues.fov = 110;
+            changed = true;
+        }
+    }
+    if (KeyPressedEdge('R', &g_photoRWasDown)) {
+        if (g_photoValues.fov != 65) {
+            g_photoValues.fov = 65;
+            changed = true;
+        }
+    }
+    static const int kPresetFov[4] = { 74, 54, 40, 24 }; /* 24/35/50/85 mm */
+    const int presetKeys[4] = { '1', '2', '3', '4' };
+    for (int i = 0; i < 4; ++i) {
+        if (KeyPressedEdge(presetKeys[i], &g_photoNumWasDown[i])) {
+            if (g_photoValues.fov != kPresetFov[i]) {
+                g_photoValues.fov = kPresetFov[i];
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        PhotoApplyHubConfiguration();
+        FlushPhotoValues(true);
+    }
+}
+
 void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     if (!g_settings.enabled) {
         return;
@@ -3610,15 +4186,45 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     }
     g_keyWasDown = down;
 
+    /* Photo Mode toggle (P or View/Back+R3) and in-photo hotkeys. The hub
+       consumes the gamepad chord and exposes it as a counter. */
+    ResolveInputHub();
+    bool photoToggleRequest = false;
+    const bool photoP = KeyPressedEdge('P', &g_photoPWasDown);
+    if (!g_open && foreground && g_photoValues.enabled && photoP &&
+        !GetAsyncKeyState(VK_CONTROL) && !GetAsyncKeyState(VK_MENU)) {
+        photoToggleRequest = true;
+    }
+    if (g_inputTakePhotoChord) {
+        const unsigned chord = g_inputTakePhotoChord();
+        if (chord && !g_open && foreground && g_photoValues.enabled) {
+            photoToggleRequest = true;
+        }
+    }
+    if (photoToggleRequest) {
+        if (g_photoActive) {
+            ExitPhotoMode(false);
+        } else {
+            EnterPhotoMode();
+        }
+    }
+    if (g_photoActive && g_inputPhotoGetState &&
+        GetTickCount() - g_photoEnterTick > 2000 &&
+        !(g_inputPhotoGetState() & EE_INPUT_PHOTO_STATE_DEBUG_ACTIVE)) {
+        ExitPhotoMode(true);
+    }
+    if (g_photoActive && foreground) {
+        HandlePhotoHotkeys(swapChain10);
+    }
+
     /* Menu-in-menus cursor overlay (Wave 1): shown while the game's UI is in
        keyboard/mouse mode and expects a cursor, outside gameplay. The panel,
        when open, draws its own cursor instead. */
-    ResolveInputHub();
     const unsigned uiState = g_inputGetUiState ? g_inputGetUiState() : 0;
     const bool mouseIsUiDevice =
         (uiState & EE_INPUT_UI_HOTSWAP_MOUSE) ||
         !(uiState & EE_INPUT_UI_PAD_CONNECTED);
-    const bool menuCursor = !g_open &&
+    const bool menuCursor = !g_open && !g_photoActive &&
         (uiState & EE_INPUT_UI_MENU_MOUSE_ON) &&
         (uiState & EE_INPUT_UI_FOREGROUND) &&
         !(uiState & EE_INPUT_UI_BLOCKED) &&
@@ -3629,12 +4235,13 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
        frame, font atlas upload and full-screen overlay pass entirely. The
        keyboard toggle above and a direct XInput poll cover opening; once open
        the normal ImGui path takes over. */
-    if (!g_open && !g_settings.statsAlways && !menuCursor) {
+    if (!g_open && !g_settings.statsAlways && !menuCursor && !g_photoActive) {
         if (g_hudFlushFailed) FlushHudValues(true);
         if (g_displayFlushFailed) FlushDisplayValues(true);
         if (g_visualFlushFailed) FlushVisualValues(true);
         if (g_frameFlushFailed) FlushFrameValues(true);
         if (g_inputFlushFailed) FlushInputValues(true);
+        if (g_photoFlushFailed) FlushPhotoValues(true);
         bool padCombo = false;
         if (foreground) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
@@ -3789,6 +4396,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         FlushVisualValues(true);
         FlushFrameValues(true);
         FlushInputValues(true);
+        FlushPhotoValues(true);
         SetCursorVisible(true);
     }
     ImVec2 menuCursorPos(0.0f, 0.0f);
@@ -3827,6 +4435,9 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         } else if (menuCursor && haveMenuCursorPos) {
             AddPanelCursor10(menuCursorPos, menuCursorScale);
         }
+    }
+    if (g_photoActive) {
+        DrawPhotoOverlay();
     }
     ImGui::Render();
 
@@ -4030,6 +4641,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_visualsIniPath = directory.empty() ? std::string() : directory + "\\visuals.ini";
     g_framecapIniPath = directory.empty() ? std::string() : directory + "\\framecap.ini";
     g_inputIniPath = directory.empty() ? std::string() : directory + "\\input.ini";
+    g_photoIniPath = directory.empty() ? std::string() : directory + "\\photo.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
         g_logFolder = (slash == std::string::npos) ? directory
@@ -4039,6 +4651,18 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     LoadFrameValues();
     LoadVisualValues();
     LoadInputValues();
+    if (!g_photoIniPath.empty() &&
+        GetFileAttributesA(g_photoIniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE file = CreateFileA(g_photoIniPath.c_str(), GENERIC_WRITE, 0, NULL,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, kPhotoIniDefaults, (DWORD)strlen(kPhotoIniDefaults),
+                      &written, NULL);
+            CloseHandle(file);
+        }
+    }
+    LoadPhotoValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 

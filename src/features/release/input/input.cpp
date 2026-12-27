@@ -305,12 +305,15 @@ struct UiLookup {
     void* mkInputClass;
     void* uiSceneClientClass;
     void* gameViewportClass;
+    void* playerControllerClass;
     void* mkInput;
     void* uiSceneClient;
     void* gameViewport;
+    void* playerController;
     int usingGamepadOff, usingGamepadMask;
     int renderCursorOff, renderCursorMask;
     int displayingCursorOff, displayingCursorMask;
+    int cinematicOff, cinematicMask;
 };
 
 UiLookup g_ui = { 0 };
@@ -388,6 +391,8 @@ void* FindInstanceOf(void* classObject) {
     return NULL;
 }
 
+int DebugCameraModeFromCache();
+
 bool InstanceValid(void* obj, void* classObject) {
     if (!obj || !classObject) return false;
     void* cls = *(void* const*)((const unsigned char*)obj + 0x30);
@@ -440,6 +445,16 @@ void UpdateUiStateCache(DWORD now) {
                              &g_ui.displayingCursorOff, &g_ui.displayingCursorMask);
             }
         }
+        if (!g_ui.playerControllerClass) {
+            g_ui.playerControllerClass = FindClassObject("MKPlayerController_Monkey");
+            if (!g_ui.playerControllerClass) {
+                g_ui.playerControllerClass = FindClassObject("MKPlayerController");
+            }
+            if (g_ui.playerControllerClass) {
+                FindProperty(g_ui.playerControllerClass, "bCinematicMode",
+                             &g_ui.cinematicOff, &g_ui.cinematicMask);
+            }
+        }
         if (!InstanceValid(g_ui.mkInput, g_ui.mkInputClass)) {
             g_ui.mkInput = FindInstanceOf(g_ui.mkInputClass);
         }
@@ -449,6 +464,16 @@ void UpdateUiStateCache(DWORD now) {
         if (!InstanceValid(g_ui.gameViewport, g_ui.gameViewportClass)) {
             g_ui.gameViewport = FindInstanceOf(g_ui.gameViewportClass);
         }
+        if (!InstanceValid(g_ui.playerController, g_ui.playerControllerClass)) {
+            g_ui.playerController = FindInstanceOf(g_ui.playerControllerClass);
+        }
+        if (ReadBoolProperty(g_ui.playerController, g_ui.cinematicOff,
+                             g_ui.cinematicMask)) {
+            bits |= EE_INPUT_UI_CINEMATIC;
+        }
+        const int debugMode = DebugCameraModeFromCache();
+        if (debugMode == 1) bits |= EE_INPUT_UI_DEBUG_MODE1;
+        if (debugMode == 2) bits |= EE_INPUT_UI_DEBUG_MODE2;
         if (ReadBoolProperty(g_ui.mkInput, g_ui.usingGamepadOff,
                              g_ui.usingGamepadMask)) {
             bits |= EE_INPUT_UI_USING_GAMEPAD;
@@ -465,6 +490,7 @@ void UpdateUiStateCache(DWORD now) {
         g_ui.mkInput = NULL;
         g_ui.uiSceneClient = NULL;
         g_ui.gameViewport = NULL;
+        g_ui.playerController = NULL;
     }
     InterlockedExchange(&g_uiStateBits, bits);
 }
@@ -481,9 +507,431 @@ bool g_backR3ChordHeld = false;
 volatile LONG g_photoChordCount = 0;
 bool g_debugInjectRequested = false;
 DWORD g_debugInjectStart = 0;
+int g_debugInjectChords = 1;
 
 void RequestDebugCameraToggle() {
     g_debugInjectRequested = true;
+}
+
+/* ---- Photo Mode game-thread bridge ---------------------------------------
+   hudgui owns the Photo Mode state, overlay and PNG capture. It asks the hub
+   to freeze the world (TimeDilation 0), set the debug camera FOV / movement
+   speed and hide the debug camera's helper HUD once the injected debug-camera
+   chord has finished. Everything is applied and restored on the game thread
+   from this XInput poll (the engine keeps polling XInput while time-dilated,
+   including in the debug camera). */
+volatile LONG g_photoActive = 0;
+float g_photoWantFov = 65.0f;
+float g_photoWantSpeed = 1.0f;
+int g_photoHideDebugHud = 1;
+volatile LONG g_photoStateBits = 0;
+
+struct PhotoGameObjects {
+    void* worldInfoClass;
+    void* worldInfo;
+    int tdOff;
+    void* debugCamClass;
+    void* debugCam;
+    int activeOff, activeMask;
+    int fovOff, desiredFovOff, speedOff, showHudOff, showHudMask;
+    void* cam;
+    void* camClass;
+    int camFovOff;
+    void* hud;
+    void* hudClass;
+    int hiddenOff, hiddenMask;
+    int drawDebugHudOff, drawDebugHudMask;
+    int frustumOff;
+    int origControllerOff;
+    void* cameraControllerClass;
+    void* cameraController;
+    int staticDebugCameraOff;
+};
+
+int DebugCameraModeFromCache();
+
+PhotoGameObjects g_photoGame = { 0 };
+bool g_photoApplied = false;
+bool g_photoFrozen = false;
+float g_photoOrigFov = 0.0f;
+float g_photoOrigDesiredFov = 0.0f;
+float g_photoOrigCamFov = 0.0f;
+bool g_photoOrigCamFovValid = false;
+float g_photoOrigSpeed = 0.0f;
+float g_photoOrigTimeDilation = 1.0f;
+unsigned g_photoOrigShowHudDword = 0;
+bool g_photoOrigShowHudValid = false;
+unsigned g_photoOrigHudHiddenDword = 0;
+bool g_photoOrigHudHiddenValid = false;
+unsigned g_photoOrigDrawDebugHudDword = 0;
+bool g_photoOrigDrawDebugHudValid = false;
+float g_photoAppliedFov = -1.0f;
+float g_photoAppliedSpeed = -1.0f;
+
+/* The debug camera attaches its DrawFrustumComponent while it is active and
+   the scene proxy draws a magenta 4:3 wireframe frame from its own transform
+   and frustum parameters (the component's transform is only copied to the
+   proxy when the camera is enabled, so poking the component does nothing).
+   Moving the proxy's LocalToWorld translation far away relocates the whole
+   wireframe out of view for clean Photo Mode frames; the original translation
+   is restored before the debug camera is toggled off. UE3 layout for this
+   build: UPrimitiveComponent::SceneInfo at +0x54, FPrimitiveSceneInfo::Proxy
+   at +0x04, proxy back-reference to its SceneInfo at +0x10, proxy
+   LocalToWorld at +0x20 (translation in the last matrix row, +0x50) and the
+   proxy frustum angle/aspect/start/end at +0xA8/+0xAC/+0xB0/+0xB4. */
+void* g_photoFrustumProxy = NULL;
+void* g_photoFrustumSceneInfo = NULL;
+float g_photoOrigFrustumTranslation[3] = { 0.0f, 0.0f, 0.0f };
+bool g_photoFrustumHidden = false;
+
+void HidePhotoFrustum() {
+    if (!g_photoGame.debugCam || g_photoGame.frustumOff <= 0) return;
+    unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+    unsigned char* comp = *(unsigned char**)(dbg + g_photoGame.frustumOff);
+    if (!comp) return;
+    unsigned char* sceneInfo = *(unsigned char**)(comp + 84);
+    if (!sceneInfo) return;
+    unsigned char* proxy = *(unsigned char**)(sceneInfo + 4);
+    if (!proxy) return;
+    if (*(void**)(proxy + 0x10) != (void*)sceneInfo) return;
+    const float angle = *(float*)(proxy + 0xA8);
+    const float aspect = *(float*)(proxy + 0xAC);
+    const float start = *(float*)(proxy + 0xB0);
+    const float end = *(float*)(proxy + 0xB4);
+    if (!(angle > 0.0f && angle <= 180.0f) ||
+        !(aspect > 0.01f && aspect < 16.0f) ||
+        !(start >= 0.0f && start < 1000000.0f) ||
+        !(end > 0.0f && end < 1000000.0f)) {
+        return;
+    }
+    float* matrix = (float*)(proxy + 0x20);
+    if (!g_photoFrustumHidden || g_photoFrustumProxy != proxy) {
+        g_photoFrustumProxy = proxy;
+        g_photoFrustumSceneInfo = sceneInfo;
+        g_photoOrigFrustumTranslation[0] = matrix[12];
+        g_photoOrigFrustumTranslation[1] = matrix[13];
+        g_photoOrigFrustumTranslation[2] = matrix[14];
+        g_photoFrustumHidden = true;
+    }
+    matrix[12] = 1000000.0f;
+    matrix[13] = 1000000.0f;
+    matrix[14] = 1000000.0f;
+}
+
+void RestorePhotoFrustum() {
+    if (!g_photoFrustumHidden) return;
+    __try {
+        if (g_photoFrustumProxy && g_photoFrustumSceneInfo &&
+            *(void**)((unsigned char*)g_photoFrustumSceneInfo + 4) ==
+                g_photoFrustumProxy &&
+            *(void**)((unsigned char*)g_photoFrustumProxy + 0x10) ==
+                g_photoFrustumSceneInfo) {
+            float* matrix = (float*)((unsigned char*)g_photoFrustumProxy + 0x20);
+            matrix[12] = g_photoOrigFrustumTranslation[0];
+            matrix[13] = g_photoOrigFrustumTranslation[1];
+            matrix[14] = g_photoOrigFrustumTranslation[2];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    g_photoFrustumHidden = false;
+    g_photoFrustumProxy = NULL;
+    g_photoFrustumSceneInfo = NULL;
+}
+
+void* FindInstanceOfExact(void* classObject) {
+    if (!classObject) return NULL;
+    ObjectArrayView view = { 0, 0 };
+    if (!ReadObjectArray(&view)) return NULL;
+    for (unsigned i = 0; i < view.count; ++i) {
+        void* obj = view.data[i];
+        if (!obj) continue;
+        if (*(void* const*)((const unsigned char*)obj + 0x30) != classObject) continue;
+        char name[128];
+        if (!ReadObjectName(obj, name, sizeof(name))) continue;
+        if (strncmp(name, "Default__", 9) == 0) continue;
+        if (strcmp(name, "Class") == 0) continue;
+        return obj;
+    }
+    return NULL;
+}
+
+bool ObjectClassIs(void* obj, void* classObject) {
+    if (!obj || !classObject) return false;
+    return *(void* const*)((const unsigned char*)obj + 0x30) == classObject;
+}
+
+void ReadObjectPointer(unsigned char* obj, int offset, void** out) {
+    *out = offset > 0 ? *(void**)(obj + offset) : NULL;
+}
+
+void ApplyPhotoState(DWORD now) {
+    (void)now;
+    const bool active = g_photoActive != 0;
+    LONG stateBits = 0;
+    __try {
+        if (!g_photoGame.worldInfoClass) {
+            g_photoGame.worldInfoClass = FindClassObject("WorldInfo");
+            if (g_photoGame.worldInfoClass) {
+                FindProperty(g_photoGame.worldInfoClass, "TimeDilation",
+                             &g_photoGame.tdOff, NULL);
+            }
+        }
+        if (g_photoGame.worldInfoClass &&
+            !ObjectClassIs(g_photoGame.worldInfo, g_photoGame.worldInfoClass)) {
+            g_photoGame.worldInfo = FindInstanceOfExact(g_photoGame.worldInfoClass);
+        }
+        if (!g_photoGame.debugCamClass) {
+            g_photoGame.debugCamClass = FindClassObject("MKCam_DebugCamController");
+            if (g_photoGame.debugCamClass) {
+                FindProperty(g_photoGame.debugCamClass, "m_bIsActive",
+                             &g_photoGame.activeOff, &g_photoGame.activeMask);
+                FindProperty(g_photoGame.debugCamClass, "FOVAngle",
+                             &g_photoGame.fovOff, NULL);
+                FindProperty(g_photoGame.debugCamClass, "DesiredFOV",
+                             &g_photoGame.desiredFovOff, NULL);
+                FindProperty(g_photoGame.debugCamClass, "SpectatorCameraSpeed",
+                             &g_photoGame.speedOff, NULL);
+                FindProperty(g_photoGame.debugCamClass, "bShowHUD",
+                             &g_photoGame.showHudOff, &g_photoGame.showHudMask);
+                FindProperty(g_photoGame.debugCamClass, "m_OriginalController",
+                             &g_photoGame.origControllerOff, NULL);
+                FindProperty(g_photoGame.debugCamClass, "m_DrawFrustum",
+                             &g_photoGame.frustumOff, NULL);
+            }
+        }
+        if (!g_photoGame.cameraControllerClass) {
+            g_photoGame.cameraControllerClass =
+                FindClassObject("MKCam_CameraController");
+            if (g_photoGame.cameraControllerClass) {
+                FindProperty(g_photoGame.cameraControllerClass,
+                             "m_staticDebugCamera",
+                             &g_photoGame.staticDebugCameraOff, NULL);
+            }
+        }
+        if (g_photoGame.cameraControllerClass &&
+            !ObjectClassIs(g_photoGame.cameraController,
+                           g_photoGame.cameraControllerClass)) {
+            g_photoGame.cameraController =
+                FindInstanceOfExact(g_photoGame.cameraControllerClass);
+        }
+        if (g_photoGame.debugCamClass &&
+            !ObjectClassIs(g_photoGame.debugCam, g_photoGame.debugCamClass)) {
+            g_photoGame.debugCam = FindInstanceOfExact(g_photoGame.debugCamClass);
+            g_photoGame.cam = NULL;
+            g_photoGame.camClass = NULL;
+            g_photoGame.camFovOff = 0;
+            g_photoGame.hud = NULL;
+            g_photoGame.hudClass = NULL;
+            g_photoGame.hiddenOff = 0;
+            g_photoGame.hiddenMask = 0;
+            g_photoGame.drawDebugHudOff = 0;
+            g_photoGame.drawDebugHudMask = 0;
+        }
+        bool debugActive = false;
+        if (g_photoGame.debugCam) {
+            unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+            debugActive = ReadBoolProperty(dbg, g_photoGame.activeOff,
+                                           g_photoGame.activeMask);
+            if (!g_photoGame.camClass) {
+                int camOff = 0;
+                FindProperty(g_photoGame.debugCamClass, "PlayerCamera", &camOff, NULL);
+                void* cam = NULL;
+                ReadObjectPointer(dbg, camOff, &cam);
+                g_photoGame.cam = cam;
+                if (cam) {
+                    g_photoGame.camClass =
+                        *(void* const*)((const unsigned char*)cam + 0x30);
+                    FindProperty(g_photoGame.camClass, "FOVAngle",
+                                 &g_photoGame.camFovOff, NULL);
+                }
+            }
+            if (!g_photoGame.hudClass) {
+                int hudOff = 0;
+                FindProperty(g_photoGame.debugCamClass, "myHUD", &hudOff, NULL);
+                void* hud = NULL;
+                ReadObjectPointer(dbg, hudOff, &hud);
+                g_photoGame.hud = hud;
+                if (hud) {
+                    g_photoGame.hudClass =
+                        *(void* const*)((const unsigned char*)hud + 0x30);
+                    FindProperty(g_photoGame.hudClass, "bHidden",
+                                 &g_photoGame.hiddenOff, &g_photoGame.hiddenMask);
+                    FindProperty(g_photoGame.hudClass, "bDrawDebugHUD",
+                                 &g_photoGame.drawDebugHudOff,
+                                 &g_photoGame.drawDebugHudMask);
+                }
+            }
+        }
+        if (debugActive) stateBits |= EE_INPUT_PHOTO_STATE_DEBUG_ACTIVE;
+
+        if (active) {
+            if (debugActive && !g_photoApplied && g_debugInjectStart == 0) {
+                unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+                g_photoOrigFov = g_photoGame.fovOff > 0 ?
+                    *(float*)(dbg + g_photoGame.fovOff) : 0.0f;
+                g_photoOrigDesiredFov = g_photoGame.desiredFovOff > 0 ?
+                    *(float*)(dbg + g_photoGame.desiredFovOff) : 0.0f;
+                g_photoOrigCamFovValid = false;
+                if (g_photoGame.cam && g_photoGame.camFovOff > 0) {
+                    g_photoOrigCamFov =
+                        *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff);
+                    g_photoOrigCamFovValid = true;
+                }
+                g_photoOrigSpeed = g_photoGame.speedOff > 0 ?
+                    *(float*)(dbg + g_photoGame.speedOff) : 0.0f;
+                g_photoOrigShowHudValid = false;
+                if (g_photoGame.showHudOff > 0 && g_photoGame.showHudMask != 0) {
+                    g_photoOrigShowHudDword =
+                        *(unsigned*)(dbg + g_photoGame.showHudOff);
+                    g_photoOrigShowHudValid = true;
+                }
+                g_photoOrigHudHiddenValid = false;
+                if (g_photoGame.hud && g_photoGame.hiddenOff > 0 &&
+                    g_photoGame.hiddenMask != 0) {
+                    unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                    g_photoOrigHudHiddenDword =
+                        *(unsigned*)(hud + g_photoGame.hiddenOff);
+                    g_photoOrigHudHiddenValid = true;
+                }
+                g_photoOrigDrawDebugHudValid = false;
+                if (g_photoGame.hud && g_photoGame.drawDebugHudOff > 0 &&
+                    g_photoGame.drawDebugHudMask != 0) {
+                    unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                    g_photoOrigDrawDebugHudDword =
+                        *(unsigned*)(hud + g_photoGame.drawDebugHudOff);
+                    g_photoOrigDrawDebugHudValid = true;
+                }
+                g_photoOrigTimeDilation = 1.0f;
+                if (g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
+                    g_photoOrigTimeDilation =
+                        *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff);
+                }
+                g_photoAppliedFov = -1.0f;
+                g_photoAppliedSpeed = -1.0f;
+                g_photoApplied = true;
+            }
+            if (g_photoApplied) {
+                unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+                if (g_photoGame.fovOff > 0 && g_photoAppliedFov != g_photoWantFov) {
+                    *(float*)(dbg + g_photoGame.fovOff) = g_photoWantFov;
+                    if (g_photoGame.desiredFovOff > 0) {
+                        *(float*)(dbg + g_photoGame.desiredFovOff) = g_photoWantFov;
+                    }
+                    if (g_photoGame.cam && g_photoGame.camFovOff > 0) {
+                        *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff) =
+                            g_photoWantFov;
+                    }
+                    g_photoAppliedFov = g_photoWantFov;
+                }
+                if (g_photoGame.speedOff > 0 && g_photoAppliedSpeed != g_photoWantSpeed) {
+                    *(float*)(dbg + g_photoGame.speedOff) =
+                        g_photoOrigSpeed * g_photoWantSpeed;
+                    g_photoAppliedSpeed = g_photoWantSpeed;
+                }
+                if (g_photoHideDebugHud) {
+                    if (g_photoGame.showHudOff > 0 && g_photoGame.showHudMask != 0) {
+                        unsigned* field = (unsigned*)(dbg + g_photoGame.showHudOff);
+                        *field &= ~(unsigned)g_photoGame.showHudMask;
+                    }
+                    if (g_photoGame.hud && g_photoGame.hiddenOff > 0 &&
+                        g_photoGame.hiddenMask != 0) {
+                        unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                        unsigned* field = (unsigned*)(hud + g_photoGame.hiddenOff);
+                        *field |= (unsigned)g_photoGame.hiddenMask;
+                    }
+                    if (g_photoGame.hud && g_photoGame.drawDebugHudOff > 0 &&
+                        g_photoGame.drawDebugHudMask != 0) {
+                        unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                        unsigned* field = (unsigned*)(hud + g_photoGame.drawDebugHudOff);
+                        *field &= ~(unsigned)g_photoGame.drawDebugHudMask;
+                    }
+                }
+                HidePhotoFrustum();
+                if (g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
+                    *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) = 0.0f;
+                    g_photoFrozen = true;
+                    stateBits |= EE_INPUT_PHOTO_STATE_FROZEN;
+                }
+            }
+            if (!debugActive && g_photoFrozen) {
+                /* Debug camera was left by some other path: never stay frozen. */
+                if (g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
+                    *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) =
+                        g_photoOrigTimeDilation;
+                }
+                g_photoFrozen = false;
+                RestorePhotoFrustum();
+            }
+        } else {
+            if (g_photoFrozen && g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
+                *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) =
+                    g_photoOrigTimeDilation;
+            }
+            g_photoFrozen = false;
+            RestorePhotoFrustum();
+            if (g_photoApplied && g_photoGame.debugCam) {
+                unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+                if (g_photoGame.fovOff > 0) {
+                    *(float*)(dbg + g_photoGame.fovOff) = g_photoOrigFov;
+                }
+                if (g_photoGame.desiredFovOff > 0) {
+                    *(float*)(dbg + g_photoGame.desiredFovOff) = g_photoOrigDesiredFov;
+                }
+                if (g_photoOrigCamFovValid && g_photoGame.cam &&
+                    g_photoGame.camFovOff > 0) {
+                    *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff) =
+                        g_photoOrigCamFov;
+                }
+                if (g_photoGame.speedOff > 0) {
+                    *(float*)(dbg + g_photoGame.speedOff) = g_photoOrigSpeed;
+                }
+                if (g_photoOrigShowHudValid) {
+                    *(unsigned*)(dbg + g_photoGame.showHudOff) = g_photoOrigShowHudDword;
+                }
+                if (g_photoOrigHudHiddenValid && g_photoGame.hud) {
+                    unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                    *(unsigned*)(hud + g_photoGame.hiddenOff) = g_photoOrigHudHiddenDword;
+                }
+                if (g_photoOrigDrawDebugHudValid && g_photoGame.hud) {
+                    unsigned char* hud = (unsigned char*)g_photoGame.hud;
+                    *(unsigned*)(hud + g_photoGame.drawDebugHudOff) =
+                        g_photoOrigDrawDebugHudDword;
+                }
+            }
+            g_photoApplied = false;
+            g_photoAppliedFov = -1.0f;
+            g_photoAppliedSpeed = -1.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_photoGame.worldInfo = NULL;
+        g_photoGame.debugCam = NULL;
+        g_photoGame.cam = NULL;
+        g_photoGame.hud = NULL;
+        if (g_photoFrozen && g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
+            /* leave world unfrozen if anything went wrong */
+            g_photoFrozen = false;
+        }
+    }
+    InterlockedExchange(&g_photoStateBits, stateBits);
+}
+
+int DebugCameraModeFromCache() {
+    int mode = 0;
+    __try {
+        if (g_photoGame.cameraController &&
+            g_photoGame.staticDebugCameraOff > 0 &&
+            *(void**)((unsigned char*)g_photoGame.cameraController +
+                      g_photoGame.staticDebugCameraOff) != NULL) {
+            mode = 2;
+        } else if (g_photoGame.debugCam && g_photoGame.origControllerOff > 0 &&
+                   *(void**)((unsigned char*)g_photoGame.debugCam +
+                             g_photoGame.origControllerOff) != NULL) {
+            mode = 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        mode = 0;
+    }
+    return mode;
 }
 
 DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
@@ -495,6 +943,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         g_lastSettingsLoad = now;
         LoadSettings();
     }
+    ApplyPhotoState(now);
 
     DWORD result = g_realGetState(userIndex, state);
     if (userIndex == 0) {
@@ -552,9 +1001,15 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     }
     bool reportDisconnected = (g_active == ActiveKeyboard);
 
-    /* Chords are driven by the real device state only. */
+    /* Chords are driven by the real device state only.
+       The built-in debug camera cycles off -> free camera (mode 1) -> static
+       camera (mode 2) -> off. We keep it to a true mode 0 <-> mode 1 toggle:
+       when mode 1 is active, two chord pulses are sent back-to-back so the
+       static mode 2 is skipped on the way out. */
     bool debugInjectActive = false;
     if (userIndex == 0 && g_debugInjectRequested) {
+        const int mode = DebugCameraModeFromCache();
+        g_debugInjectChords = (mode == 1) ? 2 : 1;
         g_debugInjectStart = now ? now : 1;
         g_debugInjectRequested = false;
     }
@@ -563,11 +1018,13 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             (realButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
             (realButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
         if (lbRb && !g_lbRbChordHeld) {
+            const int mode = DebugCameraModeFromCache();
+            g_debugInjectChords = (mode == 1) ? 2 : 1;
             g_debugInjectStart = now ? now : 1;
         }
         g_lbRbChordHeld = lbRb;
         if (g_debugInjectStart) {
-            if (now - g_debugInjectStart < 350) {
+            if (now - g_debugInjectStart < (DWORD)g_debugInjectChords * 320) {
                 debugInjectActive = true;
             } else {
                 g_debugInjectStart = 0;
@@ -583,25 +1040,41 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     }
 
     if (debugInjectActive && state) {
-        /* Feed the game's own debug-camera chord: L3 first, then L3 + R3.
-           If no pad is physically connected, report a temporary connected
-           state for these few frames so the pad bindings still run. */
+        /* Feed the game's own debug-camera chord: L3 first, then L3 + R3,
+           then release before the next pulse. If no pad is physically
+           connected, report a temporary connected state for these frames. */
         static DWORD syntheticPacket = 0;
         if (result != ERROR_SUCCESS) {
             memset(state, 0, sizeof(XINPUT_STATE));
             result = ERROR_SUCCESS;
+        }
+        const DWORD elapsed = now - g_debugInjectStart;
+        const DWORD within = elapsed % 320;
+        WORD injectButtons = 0;
+        if (within < 90) {
+            injectButtons = XINPUT_GAMEPAD_LEFT_THUMB;
+        } else if (within < 180) {
+            injectButtons = (WORD)(XINPUT_GAMEPAD_LEFT_THUMB |
+                                   XINPUT_GAMEPAD_RIGHT_THUMB);
         }
         WORD buttons = state->Gamepad.wButtons;
         buttons &= (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB |
                            XINPUT_GAMEPAD_RIGHT_THUMB |
                            XINPUT_GAMEPAD_LEFT_SHOULDER |
                            XINPUT_GAMEPAD_RIGHT_SHOULDER);
-        buttons |= XINPUT_GAMEPAD_LEFT_THUMB;
-        if (now - g_debugInjectStart >= 90) {
-            buttons |= XINPUT_GAMEPAD_RIGHT_THUMB;
-        }
+        buttons |= injectButtons;
         state->Gamepad.wButtons = buttons;
         state->dwPacketNumber = (DWORD)InterlockedIncrement(&syntheticPacket);
+        UpdateUiStateCache(now);
+        return ERROR_SUCCESS;
+    }
+
+    /* Keep a neutral pad visible to the game while Photo Mode owns the debug
+       camera: NTCam_DebugInput only keeps polling gamepad bindings when a pad
+       is connected, and the exit chord is injected through them. */
+    if (userIndex == 0 && g_photoActive && state && result != ERROR_SUCCESS) {
+        memset(state, 0, sizeof(XINPUT_STATE));
+        state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
         UpdateUiStateCache(now);
         return ERROR_SUCCESS;
     }
@@ -831,6 +1304,26 @@ extern "C" __declspec(dllexport) void __cdecl EEInputInjectDebugCamToggle(void) 
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoChord(void) {
     return (unsigned)InterlockedExchange(&g_photoChordCount, 0);
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputPhotoSetActive(int active) {
+    InterlockedExchange(&g_photoActive, active ? 1 : 0);
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputPhotoConfigure(
+    float fovDegrees, float speedPercent, int hideDebugHud) {
+    if (fovDegrees < 20.0f) fovDegrees = 20.0f;
+    if (fovDegrees > 120.0f) fovDegrees = 120.0f;
+    float speed = speedPercent / 100.0f;
+    if (speed < 0.1f) speed = 0.1f;
+    if (speed > 5.0f) speed = 5.0f;
+    g_photoWantFov = fovDegrees;
+    g_photoWantSpeed = speed;
+    g_photoHideDebugHud = hideDebugHud ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl EEInputPhotoGetState(void) {
+    return (unsigned)InterlockedCompareExchange(&g_photoStateBits, 0, 0);
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
