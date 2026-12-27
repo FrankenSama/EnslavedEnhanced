@@ -129,25 +129,16 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
 
 ## Notes and known limitations
 
-- The DXVK edition needs a Vulkan-capable GPU and driver. The bundled DXVK 3.2 x32 files
-  (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) and `dxvk.conf` sit beside `Enslaved.exe`; delete
-  those four plus `dinput8.dll` and `EnslavedEnhanced\` to return to stock.
-- ReShade is not bundled or required. If a global ReShade Vulkan layer is installed for other
-  games, set Enslaved's Steam launch options to `cmd /c "set DISABLE_VK_LAYER_reshade_1=1 && %command%"`
-  to keep that layer out of this game.
-- Every optional visual feature has a live off switch (F10 > Visuals; `visuals.ini`). At 4K the
-  largest GPU costs measured in Chapter 3 were shadow-mask denoise (~7 FPS), GTAO (~6-7 FPS),
-  Post-AA SMAA (~4-6 FPS), PCSS (~1-2 FPS) and Bloom (~1-1.5 FPS); material lighting presets,
-  Specular AA, MipBias and ModelLodBias measured ~0-1 FPS. On faster GPUs the per-effect cost in
-  milliseconds is what matters, so turn off what you do not need.
-- The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
-  `display.ini` instead.
-- **Texture LOD bias**: 0 = the game's default. Negative values sharpen textures (-1 Recommended), but strong negative values (-2/-3) can shimmer or look grainy on distant textures during camera motion; SMAA softens some of it and SSAA reduces it further at a cost, while MSAA does not change texture aliasing.
-- A live resolution change is not supported. Save the setting and restart: this engine build
-  crashes inside its own live-resize path with a world loaded.
-- At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay stretched; at 16:10 the main-menu capture keeps the 16:9-tuned framing and can read slightly narrower.
-- The Chapter 13 frame-cap guard is verified through the next two checkpoints.
-- The DXVK-only features above (MSAA above 1x, SMAA 1x, GTAO, PCSS, Classic/Enhanced material lighting dropdowns, the D3D10/DXVK visual stack and reversed-Z) are not part of the 0.5.1 DX9 package.
+- **Vulkan required (DXVK edition):** you need a Vulkan-capable GPU and driver. The bundled DXVK 3.2 x32 files (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) and `dxvk.conf` sit next to `Enslaved.exe`; delete those four plus `dinput8.dll` and `EnslavedEnhanced\` to return to the stock game.
+- **ReShade is optional:** it is not bundled or required. If you use a global ReShade Vulkan layer for other games, keep it out of Enslaved with the Steam launch option `cmd /c "set DISABLE_VK_LAYER_reshade_1=1 && %command%"`.
+- **Performance at 4K:** every optional visual effect can be switched off live in F10 -> Visuals (or `visuals.ini`). At 4K in Chapter 3 the biggest costs measured were shadow-mask denoise (~7 FPS), GTAO (~6-7 FPS), SMAA (~4-6 FPS), PCSS (~1-2 FPS) and Bloom (~1-1.5 FPS); material lighting presets, Specular AA, Texture LOD bias and Model LOD bias cost about 0-1 FPS. On faster GPUs the per-effect cost in milliseconds matters more than these frame-rate numbers, so turn off what you do not need. MSAA 2x/4x/8x and SSAA above 100% add their own cost and VRAM use.
+- **Resolution is a next-launch setting:** the game's own RESOLUTION menu is inert while the patch is installed; use F10 -> Display or `display.ini` instead. Live resolution changes are not supported because this engine build crashes in its own live-resize path with a world loaded; save and restart.
+- **Texture LOD bias:** 0 is the game's default. Negative values sharpen textures and -1 is a good starting point, but stronger values (-2 or -3) can make distant textures shimmer or look grainy during camera movement. SMAA softens this a little and SSAA reduces it further at a cost; MSAA does not change texture aliasing.
+- **10-bit output:** under DXVK, 10-bit SDR output works in windowed/borderless mode only (the desktop window surface remains 8-bit). Steam's F12 screenshot may fail while a 10-bit backbuffer is active; set `TenBitOutput=0` in `display.ini` and restart if you need it.
+- **Reversed-Z (opt-in, experimental):** set `D3D10ReversedDepth=1` under `[Display]` in `display.ini` to reduce Z-fighting in close camera zooms with a 32-bit float depth buffer (default `0` = stock depth; applies on the next launch; requires `D3D10HudFix=1`). It has been validated on the Chapter 5 cutscene/overlook (MSAA 1x and 4x), GTAO and the menu; other chapters are not yet re-validated with it enabled, and there is no F10 control.
+- **Aspect ratios:** at 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay stretched. At 16:10 the main-menu capture keeps its 16:9-tuned framing and can look slightly narrower.
+- **Chapter 13 guard:** the frame-cap guard is verified through the next two checkpoints.
+- **Legacy DX9 edition:** the DXVK-only features (MSAA above 1x, SMAA 1x, GTAO, PCSS, Classic/Enhanced material lighting, the D3D10/DXVK visual stack and reversed-Z) are not part of the 0.5.1 DX9 package.
 
 ## Credits and licence
 
