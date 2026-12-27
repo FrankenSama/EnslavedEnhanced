@@ -93,6 +93,9 @@ EEInputReloadSettingsFn g_inputReloadSettings = NULL;
 EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
 EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
 EEInputTakePhotoWheelFn g_inputTakePhotoWheel = NULL;
+EEInputTakePhotoPadFovFn g_inputPhotoPadFov = NULL;
+EEInputTakePhotoPadPresetFn g_inputPhotoPadPreset = NULL;
+EEInputTakePhotoPadFlagsFn g_inputPhotoPadFlags = NULL;
 EEInputPhotoGameplayFovFn g_inputPhotoGameplayFov = NULL;
 EEInputPhotoSetActiveFn g_inputPhotoSetActive = NULL;
 EEInputPhotoConfigureFn g_inputPhotoConfigure = NULL;
@@ -1207,6 +1210,18 @@ void ResolveInputHub() {
     if (!g_inputTakePhotoWheel) {
         g_inputTakePhotoWheel = (EEInputTakePhotoWheelFn)GetProcAddress(
             hub, "EEInputTakePhotoWheel");
+    }
+    if (!g_inputPhotoPadFov) {
+        g_inputPhotoPadFov = (EEInputTakePhotoPadFovFn)GetProcAddress(
+            hub, "EEInputTakePhotoPadFov");
+    }
+    if (!g_inputPhotoPadPreset) {
+        g_inputPhotoPadPreset = (EEInputTakePhotoPadPresetFn)GetProcAddress(
+            hub, "EEInputTakePhotoPadPreset");
+    }
+    if (!g_inputPhotoPadFlags) {
+        g_inputPhotoPadFlags = (EEInputTakePhotoPadFlagsFn)GetProcAddress(
+            hub, "EEInputTakePhotoPadFlags");
     }
     if (!g_inputPhotoGameplayFov) {
         g_inputPhotoGameplayFov = (EEInputPhotoGameplayFovFn)GetProcAddress(
@@ -2458,6 +2473,9 @@ void DrawPhotoPage() {
     Hint(Tr("In Photo Mode: WASD/QE move, mouse or right stick looks, Shift "
             "moves faster, Enter captures, G cycles the grid, mouse wheel or "
             "[ ] adjusts FOV, 1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
+    Hint(Tr("Gamepad: D-pad up/down adjusts FOV (hold X for fine steps), "
+            "D-pad left/right cycles 24/35/50/85 mm, B resets FOV, Y moves "
+            "faster, A captures, RB cycles the grid."));
 
     SectionHeader(Tr("Framing"));
     int gridChoice = g_photoValues.grid;
@@ -4111,16 +4129,24 @@ void DrawPhotoOverlay() {
     const char* help =
         "WASD/QE move | Mouse/right stick look | Shift faster | Enter capture | "
         "G grid | Wheel / [ ] FOV | 1-4 24/35/50/85 mm | R reset FOV | P exit";
-    const ImVec2 helpSize = ImGui::CalcTextSize(help);
-    const ImVec2 helpPos((W - helpSize.x) * 0.5f, H - 34.0f * uiScale);
-    dl->AddRectFilled(ImVec2(helpPos.x - 10.0f * uiScale, helpPos.y - 5.0f * uiScale),
-                      ImVec2(helpPos.x + helpSize.x + 10.0f * uiScale,
-                             helpPos.y + helpSize.y + 5.0f * uiScale),
-                      IM_COL32(0, 0, 0, 130), 4.0f * uiScale);
-    dl->AddText(helpPos, IM_COL32(220, 228, 240, 230), help);
+    const char* padHelp =
+        "Pad: L-stick move | R-stick look | LT/RT down/up | D-pad up/down FOV "
+        "(X fine) | D-pad left/right mm | B reset FOV | Y faster | A capture | "
+        "RB grid";
+    const char* lines[2] = { padHelp, help };
+    const float lineY[2] = { H - 66.0f * uiScale, H - 34.0f * uiScale };
+    for (int i = 0; i < 2; ++i) {
+        const ImVec2 sz = ImGui::CalcTextSize(lines[i]);
+        const ImVec2 pos((W - sz.x) * 0.5f, lineY[i]);
+        dl->AddRectFilled(ImVec2(pos.x - 10.0f * uiScale, pos.y - 5.0f * uiScale),
+                          ImVec2(pos.x + sz.x + 10.0f * uiScale,
+                                 pos.y + sz.y + 5.0f * uiScale),
+                          IM_COL32(0, 0, 0, 130), 4.0f * uiScale);
+        dl->AddText(pos, IM_COL32(220, 228, 240, 230), lines[i]);
+    }
     if (g_photoStatus[0] && GetTickCount() - g_photoStatusTick < 3500) {
         const ImVec2 statusSize = ImGui::CalcTextSize(g_photoStatus);
-        const ImVec2 statusPos((W - statusSize.x) * 0.5f, H - 82.0f * uiScale);
+        const ImVec2 statusPos((W - statusSize.x) * 0.5f, H - 104.0f * uiScale);
         dl->AddRectFilled(
             ImVec2(statusPos.x - 10.0f * uiScale, statusPos.y - 5.0f * uiScale),
             ImVec2(statusPos.x + statusSize.x + 10.0f * uiScale,
@@ -4166,6 +4192,61 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
                 g_photoValues.fov = next < 30 ? 30 : (next > 110 ? 110 : next);
                 changed = true;
             }
+        }
+    }
+    /* Gamepad mapping from the hub (Unreal Engine Unlocker style):
+       D-pad up/down = FOV steps (hold repeats; X = fine), D-pad left/right
+       = focal-length presets, B = reset FOV, A = capture, RB = grid. */
+    if (g_inputPhotoPadFov) {
+        const int delta = g_inputPhotoPadFov();
+        if (delta != 0) {
+            int next = g_photoValues.fov + delta;
+            if (next < 30) next = 30;
+            if (next > 110) next = 110;
+            if (next != g_photoValues.fov) {
+                g_photoValues.fov = next;
+                changed = true;
+            }
+        }
+    }
+    if (g_inputPhotoPadPreset) {
+        const int steps = g_inputPhotoPadPreset();
+        if (steps != 0) {
+            static const int kCycleFov[4] = { 74, 54, 40, 24 }; /* 24/35/50/85 mm */
+            int index = 0;
+            int best = 1000;
+            for (int i = 0; i < 4; ++i) {
+                int d = kCycleFov[i] - g_photoValues.fov;
+                if (d < 0) d = -d;
+                if (d == 0) { index = i; break; }
+                if (d < best) { best = d; index = i; }
+            }
+            int count = steps % 4;
+            index = (index + count + 4 * 4) % 4;
+            const int next = kCycleFov[index];
+            if (next != g_photoValues.fov) {
+                g_photoValues.fov = next;
+                PhotoSetStatus("%d mm  FOV %d deg",
+                               PhotoFocalFromFov(next), next);
+                changed = true;
+            }
+        }
+    }
+    if (g_inputPhotoPadFlags) {
+        const unsigned flags = g_inputPhotoPadFlags();
+        if (flags & EE_PHOTO_PAD_FLAG_RESET) {
+            const int gameplayFov = PhotoGameplayFov();
+            if (g_photoValues.fov != gameplayFov) {
+                g_photoValues.fov = gameplayFov;
+                changed = true;
+            }
+        }
+        if (flags & EE_PHOTO_PAD_FLAG_GRID) {
+            g_photoValues.grid = (g_photoValues.grid + 1) % 3;
+            changed = true;
+        }
+        if (flags & EE_PHOTO_PAD_FLAG_CAPTURE) {
+            TakePhotoCapture(swapChain10);
         }
     }
     if (KeyPressedEdge('R', &g_photoRWasDown)) {

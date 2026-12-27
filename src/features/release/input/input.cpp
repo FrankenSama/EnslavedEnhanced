@@ -506,6 +506,29 @@ void UpdateUiStateCache(DWORD now) {
 bool g_lbRbChordHeld = false;
 bool g_backR3ChordHeld = false;
 volatile LONG g_photoChordCount = 0;
+
+/* ---- Photo Mode gamepad mapping (Unreal Engine Unlocker style) -----------
+   While Photo Mode is active the hub reads the real pad and the risky
+   buttons the game's debug camera would see (A pickup/drop, X move pawn to
+   camera, Y fracture test, LB/RB move Trip/Pigsy to camera, B MoreSpeed,
+   D-pad movement) are hidden from the game:
+     D-pad up/down    FOV zoom in/out, hold repeats (X held = 1 degree fine
+                      steps instead of 2 degree steps)
+     D-pad left/right focal-length presets (24/35/50/85 mm cycle)
+     B                reset FOV to the live gameplay FOV
+     X (hold)         fine FOV modifier
+     Y (hold)         speed boost (fed to the game as synthetic B, the debug
+                      camera's MoreSpeed binding)
+     A                capture photo
+     RB               cycle framing grid
+   hudgui polls the counters through EEInputTakePhotoPadFov/Preset/Flags. */
+volatile LONG g_photoPadFovDelta = 0;
+volatile LONG g_photoPadPreset = 0;
+volatile LONG g_photoPadFlags = 0;
+WORD g_photoPadPrevButtons = 0;
+WORD g_photoPadDirHeld = 0;   /* 1 = up, 2 = down */
+DWORD g_photoPadNextTick = 0;
+bool g_photoPadWasActive = false;
 bool g_debugInjectRequested = false;
 DWORD g_debugInjectStart = 0;
 int g_debugInjectChords = 1;
@@ -1098,6 +1121,64 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         return result;
     }
 
+    /* Photo Mode gamepad mapping (hub side; see the notes at the counters). */
+    if (userIndex == 0) {
+        if (g_photoActive && realConnected && state) {
+            const WORD b = realButtons;
+            if (!g_photoPadWasActive) {
+                /* Entering with a button held: no edge events on this poll. */
+                g_photoPadPrevButtons = b;
+                g_photoPadDirHeld = (b & XINPUT_GAMEPAD_DPAD_UP) ? 1 :
+                    ((b & XINPUT_GAMEPAD_DPAD_DOWN) ? 2 : 0);
+                g_photoPadNextTick = now + 320;
+            }
+            const WORD pressed = (WORD)(b & ~g_photoPadPrevButtons);
+            const bool fine = (b & XINPUT_GAMEPAD_X) != 0;
+            const int dir = (b & XINPUT_GAMEPAD_DPAD_UP) ? 1 :
+                ((b & XINPUT_GAMEPAD_DPAD_DOWN) ? 2 : 0);
+            const LONG step = fine ? 1 : 2;
+            if (dir != 0) {
+                bool emit = false;
+                if ((WORD)dir != g_photoPadDirHeld) {
+                    g_photoPadDirHeld = (WORD)dir;
+                    emit = true;
+                    g_photoPadNextTick = now + 320;
+                } else if ((LONG)(now - g_photoPadNextTick) >= 0) {
+                    emit = true;
+                    g_photoPadNextTick = now + (fine ? 140u : 80u);
+                }
+                if (emit) {
+                    /* D-pad up = zoom in (lower FOV), down = zoom out. */
+                    InterlockedExchangeAdd(&g_photoPadFovDelta,
+                                           dir == 1 ? -step : step);
+                }
+            } else {
+                g_photoPadDirHeld = 0;
+            }
+            if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) {
+                InterlockedExchangeAdd(&g_photoPadPreset, -1);
+            }
+            if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) {
+                InterlockedExchangeAdd(&g_photoPadPreset, 1);
+            }
+            LONG flags = 0;
+            if (pressed & XINPUT_GAMEPAD_B) flags |= EE_PHOTO_PAD_FLAG_RESET;
+            if (pressed & XINPUT_GAMEPAD_A) flags |= EE_PHOTO_PAD_FLAG_CAPTURE;
+            if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
+                flags |= EE_PHOTO_PAD_FLAG_GRID;
+            }
+            if (flags) {
+                InterlockedExchangeAdd(&g_photoPadFlags, flags);
+            }
+            g_photoPadPrevButtons = b;
+            g_photoPadWasActive = true;
+        } else if (!g_photoActive) {
+            g_photoPadWasActive = false;
+            g_photoPadPrevButtons = 0;
+            g_photoPadDirHeld = 0;
+        }
+    }
+
     UpdateUiStateCache(now);
     if (!g_settings.menuMouseEnabled) {
         g_active = ActiveUnknown;
@@ -1148,7 +1229,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         g_debugInjectRequested = false;
     }
     if (userIndex == 0) {
-        const bool lbRb = realConnected &&
+        /* While Photo Mode is active LB/RB are hidden from the game and drive
+           photo actions (RB = grid), so the debug-camera chord is off. */
+        const bool lbRb = !g_photoActive && realConnected &&
             (realButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
             (realButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
         if (lbRb && !g_lbRbChordHeld) {
@@ -1232,6 +1315,24 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
                the game does not run the R3 cloud action. */
             buttons &= (WORD)~(XINPUT_GAMEPAD_BACK |
                                XINPUT_GAMEPAD_RIGHT_THUMB);
+        }
+        if (g_photoActive) {
+            /* Photo Mode owns these buttons: hide the game's debug-camera
+               utilities (A pickup/drop, X move pawn to camera, Y fracture
+               test, LB/RB move Trip/Pigsy to camera, B MoreSpeed, D-pad
+               movement) and feed Y-held in as B (speed boost), matching the
+               Unreal Engine Unlocker-style mapping. */
+            buttons &= (WORD)~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B |
+                               XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                               XINPUT_GAMEPAD_DPAD_UP |
+                               XINPUT_GAMEPAD_DPAD_DOWN |
+                               XINPUT_GAMEPAD_DPAD_LEFT |
+                               XINPUT_GAMEPAD_DPAD_RIGHT |
+                               XINPUT_GAMEPAD_LEFT_SHOULDER |
+                               XINPUT_GAMEPAD_RIGHT_SHOULDER);
+            if (realButtons & XINPUT_GAMEPAD_Y) {
+                buttons |= XINPUT_GAMEPAD_B;
+            }
         }
         state->Gamepad.wButtons = buttons;
     }
@@ -1503,6 +1604,18 @@ extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoChord(void) {
 
 extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoWheel(void) {
     return (int)InterlockedExchange(&g_photoWheelDelta, 0);
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoPadFov(void) {
+    return (int)InterlockedExchange(&g_photoPadFovDelta, 0);
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoPadPreset(void) {
+    return (int)InterlockedExchange(&g_photoPadPreset, 0);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoPadFlags(void) {
+    return (unsigned)InterlockedExchange(&g_photoPadFlags, 0);
 }
 
 extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetGameplayFov(void) {

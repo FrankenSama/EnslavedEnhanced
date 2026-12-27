@@ -50,7 +50,14 @@ typedef void (__cdecl *EEInputReloadSettingsFn)(void);
 typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
 typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
+typedef int (__cdecl *EEInputTakePhotoPadFovFn)(void);
+typedef int (__cdecl *EEInputTakePhotoPadPresetFn)(void);
+typedef unsigned (__cdecl *EEInputTakePhotoPadFlagsFn)(void);
 typedef float (__cdecl *EEInputPhotoGameplayFovFn)(void);
+
+#define EE_PHOTO_PAD_FLAG_RESET   0x0001u
+#define EE_PHOTO_PAD_FLAG_CAPTURE 0x0002u
+#define EE_PHOTO_PAD_FLAG_GRID    0x0004u
 typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
 typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
                                                 int hideDebugHud);
