@@ -517,6 +517,9 @@ void DrawProfileSection() {
                 }
             }
         }
+        if (profileCount % 2 != 0) {
+            ImGui::NewLine();
+        }
     }
     Hint(Tr("Loads the profile's settings; your current INI files are backed up first. Display changes apply on the next launch."));
     if (BlueButton(Tr("Open profiles folder"))) {
@@ -551,16 +554,22 @@ void DrawBackupSection() {
             char safety[64];
             const int backed = CreateConfigBackupImpl("pre-restore-", NULL,
                                                       safety, sizeof(safety));
-            const int restored = RestoreConfigBackup(latest);
-            if (restored < 0 || backed < 0) {
-                SetConfigStatus(false, Tr("Could not restore %s."),
-                                latest.c_str());
+            if (backed < 0) {
+                /* Never overwrite the live INIs without a safety copy. */
+                SetConfigStatus(false, "%s",
+                                Tr("Could not back up the settings. Check that EnslavedEnhanced is writable."));
             } else {
-                ReloadAllConfigValues();
-                SetConfigStatus(true, Tr("Restored %d files from %s. Restart the game to apply them."),
-                                restored, latest.c_str());
-                Log(EE_LEVEL_INFO, "hudgui: restored %d config files from %s "
-                    "(safety backup %s)", restored, latest.c_str(), safety);
+                const int restored = RestoreConfigBackup(latest);
+                if (restored < 0) {
+                    SetConfigStatus(false, Tr("Could not restore %s."),
+                                    latest.c_str());
+                } else {
+                    ReloadAllConfigValues();
+                    SetConfigStatus(true, Tr("Restored %d files from %s. Restart the game to apply them."),
+                                    restored, latest.c_str());
+                    Log(EE_LEVEL_INFO, "hudgui: restored %d config files from %s "
+                        "(safety backup %s)", restored, latest.c_str(), safety);
+                }
             }
         }
     }
