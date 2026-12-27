@@ -1,6 +1,6 @@
 # Enslaved: Odyssey to the West - Enhanced
 
-Quality-of-life plugin for **Enslaved: Odyssey to the West**
+Quality-of-life mod for **Enslaved: Odyssey to the West** that fixes technical shortcomings and refines visual features
 
 ## Two editions
 
