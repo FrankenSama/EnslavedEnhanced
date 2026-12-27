@@ -1731,6 +1731,76 @@ bool ApplyMenuCaptureProjectionPatch(uintptr_t base) {
 }
 
 /* ---------------------------------------------------------------------------
+   safe mode (Phase 3)
+   ---------------------------------------------------------------------------
+   A troubleshooting bypass for the whole mod. When any of these is present
+   the loader logs the reason and returns before touching engine config files
+   or loading plugins:
+     - -eesafe or --eesafe on the command line (Steam launch options)
+     - EE_SAFE_MODE=1 (also true/yes/on) in the environment
+     - safe-mode.flag next to Enslaved.exe, or inside EnslavedEnhanced\
+   The loader still writes its log; no INI is created or rewritten. */
+bool CommandLineHasSafeToken(const char* token) {
+    const char* commandLine = GetCommandLineA();
+    if (!commandLine || !token || !token[0]) {
+        return false;
+    }
+    const size_t len = strlen(token);
+    const char* p = commandLine;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '"') {
+            ++p;
+        }
+        const char* start = p;
+        while (*p && *p != ' ' && *p != '\t') {
+            ++p;
+        }
+        size_t tokenLen = (size_t)(p - start);
+        if (tokenLen > 0 && start[tokenLen - 1] == '"') {
+            --tokenLen;
+        }
+        if (tokenLen == len && _strnicmp(start, token, len) == 0) {
+            return true;
+        }
+        if (!*p) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool EnvFlagEnabled(const char* name) {
+    char value[16] = { 0 };
+    const DWORD length = GetEnvironmentVariableA(name, value,
+                                                (DWORD)sizeof(value));
+    if (length == 0 || length >= sizeof(value)) {
+        return false;
+    }
+    return _stricmp(value, "1") == 0 || _stricmp(value, "true") == 0 ||
+           _stricmp(value, "yes") == 0 || _stricmp(value, "on") == 0;
+}
+
+const char* SafeModeReason(const std::string& root,
+                           const std::string& dataDir) {
+    std::string flag = dataDir + "\\safe-mode.flag";
+    if (GetFileAttributesA(flag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return "safe-mode.flag in EnslavedEnhanced";
+    }
+    flag = root + "\\safe-mode.flag";
+    if (GetFileAttributesA(flag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return "safe-mode.flag next to Enslaved.exe";
+    }
+    if (CommandLineHasSafeToken("-eesafe") ||
+        CommandLineHasSafeToken("--eesafe")) {
+        return "-eesafe launch option";
+    }
+    if (EnvFlagEnabled("EE_SAFE_MODE")) {
+        return "EE_SAFE_MODE environment variable";
+    }
+    return NULL;
+}
+
+/* ---------------------------------------------------------------------------
    startup
    --------------------------------------------------------------------------- */
 DWORD WINAPI InitThread(LPVOID parameter) {
@@ -1749,6 +1819,15 @@ DWORD WINAPI InitThread(LPVOID parameter) {
     }
 
     LogBanner(root, dllPath, dataDir);
+
+    const char* safeReason = SafeModeReason(root, dataDir);
+    if (safeReason) {
+        EE_LOG_INFO("safe mode: active (%s) - plugins and engine config "
+                    "rewrites are skipped; the game runs without mod features",
+                    safeReason);
+        return 0;
+    }
+
     WriteDefaultIniIfMissing(iniPath);
 
     const Settings settings = LoadSettings(iniPath);

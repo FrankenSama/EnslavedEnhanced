@@ -57,6 +57,7 @@
 
 #include "core/hook.h"
 #include "include/eeloader_api.h"
+#include "include/ee_input.h"
 #include "include/visual_defaults.h"
 #include "loader/version.h"
 
@@ -951,32 +952,82 @@ BOOL WINAPI ClipCursorDetour(const RECT* rect) {
     return g_realClipCursor ? g_realClipCursor(rect) : FALSE;
 }
 
-/* The game reads its controller through XInput (ordinal 2 of XINPUT1_3.dll),
-   not DirectInput, so the DirectInput neutering above does not cover it. Feed
-   the game a neutral controller while the panel is open: ImGui polls its own
-   XInput handle (xinput1_4) and still sees the real pad. Also hide the L3+R3
-   panel chord from the game on the frame it opens, so clicking both sticks
-   cannot trigger an action underneath the panel. */
+/* The shared input hub (input.asi, Phase 3) owns the XInputGetState and
+   DirectInput detours. While the panel is open it feeds the game a neutral
+   controller and empty DirectInput state; ImGui polls its own xinput1_4
+   handle and still sees the real pad. The hub also hides the LB+RB panel
+   chord from the game when the panel opens, while L3+R3 passes through as the
+   debug camera chord. Resolved lazily because plugin load order puts hudgui
+   before input.asi. */
 typedef DWORD (WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
-XInputGetStateFn g_realXInputGetState = NULL;
-DWORD g_fakeXInputPacket = 0;
+XInputGetStateFn g_fallbackXInputGetState = NULL;
+EEInputSetBlockFn g_inputSetBlock = NULL;
+EEInputGetRawStateFn g_inputGetRawState = NULL;
+DWORD g_inputHubLastLookup = 0;
+bool g_inputHubLookedUp = false;
+bool g_inputHubWarned = false;
 
-DWORD WINAPI XInputGetStateDetour(DWORD index, XINPUT_STATE* state) {
-    if (!g_realXInputGetState) {
-        return ERROR_DEVICE_NOT_CONNECTED;
+void ResolveInputHub() {
+    if (g_inputSetBlock && g_inputGetRawState) {
+        return;
     }
-    const DWORD result = g_realXInputGetState(index, state);
-    if (result == ERROR_SUCCESS && state) {
-        if (g_open) {
-            memset(&state->Gamepad, 0, sizeof(state->Gamepad));
-            state->dwPacketNumber = ++g_fakeXInputPacket;
-        } else if ((state->Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB) &&
-                   (state->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
-            state->Gamepad.wButtons &=
-                (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB);
+    const DWORD now = GetTickCount();
+    if (g_inputHubLookedUp && now - g_inputHubLastLookup < 1000) {
+        return;
+    }
+    g_inputHubLastLookup = now;
+    g_inputHubLookedUp = true;
+    HMODULE hub = GetModuleHandleA("input.asi");
+    if (!hub) {
+        return;
+    }
+    if (!g_inputSetBlock) {
+        g_inputSetBlock =
+            (EEInputSetBlockFn)GetProcAddress(hub, "EEInputSetBlock");
+    }
+    if (!g_inputGetRawState) {
+        g_inputGetRawState =
+            (EEInputGetRawStateFn)GetProcAddress(hub, "EEInputGetRawState");
+    }
+    if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
+        g_inputHubWarned = true;
+        Log(EE_LEVEL_INFO, "hudgui: using the shared input hub (input.asi)");
+    }
+}
+
+void SetPanelInputBlock(bool blocked) {
+    ResolveInputHub();
+    if (g_inputSetBlock) {
+        g_inputSetBlock(EE_INPUT_BLOCK_PANEL, blocked ? 1 : 0);
+    } else if (blocked) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            Log(EE_LEVEL_WARN, "hudgui: input.asi is not loaded - the game may "
+                "keep receiving input while the panel is open");
         }
     }
-    return result;
+}
+
+DWORD PollRawPad(DWORD index, XINPUT_STATE* state) {
+    ResolveInputHub();
+    if (g_inputGetRawState && state) {
+        return g_inputGetRawState(index, state);
+    }
+    /* Fallback only: read the real pad through xinput1_4 (ImGui's own DLL). */
+    if (!g_fallbackXInputGetState) {
+        HMODULE xinput = GetModuleHandleA("xinput1_4.dll");
+        if (!xinput) {
+            xinput = LoadLibraryA("xinput1_4.dll");
+        }
+        if (xinput) {
+            g_fallbackXInputGetState =
+                (XInputGetStateFn)GetProcAddress(xinput, "XInputGetState");
+        }
+    }
+    return g_fallbackXInputGetState
+               ? g_fallbackXInputGetState(index, state)
+               : ERROR_DEVICE_NOT_CONNECTED;
 }
 
 /* ImGui 1.92+ scales text with `style.FontScaleMain`; the font itself is added
@@ -2025,8 +2076,19 @@ void DrawVisualsPage() {
 /* GitHub release update check and its Panel-tab section. */
 #include "hudgui_update.inl"
 
+/* Phase 3: preset profiles and config backups (Panel page). */
+#include "hudgui_config.inl"
+
 void DrawPanelPage() {
     const float s = g_uiScale;
+    {
+        char versionLine[96];
+        _snprintf_s(versionLine, sizeof(versionLine), _TRUNCATE, "%s %s%s",
+                    EE_PRODUCT_NAME, EE_VERSION,
+                    g_backend == kPanelBackendDx10 ? " - DXVK edition" : "");
+        ImGui::TextColored(kDimTextColor, "%s", versionLine);
+        ImGui::Separator();
+    }
     SectionHeader(Tr("Panel"));
     int scale = (int)g_settings.uiScale;
     if (RowSliderInt(Tr("Panel size %"), &scale, 60, 300, "%d%%", "live")) {
@@ -2086,6 +2148,9 @@ void DrawPanelPage() {
     }
     Hint(Tr("The panel language only; the game's own text and subtitles are not changed."));
 
+    DrawProfileSection();
+    DrawBackupSection();
+
     DrawUpdateSection();
 
     SectionHeader(Tr("Troubleshooting"));
@@ -2099,7 +2164,7 @@ void DrawPanelPage() {
     }
     Hint(Tr("Attach EnslavedEnhanced.log and its .previous.log."));
     Hint(Tr("F10 opens and closes this panel; Esc, B or Start closes it. "
-            "Hold L3+R3 to open or close it with a gamepad."));
+            "Hold LB+RB to open or close it with a gamepad."));
     Hint(Tr("Gamepad: D-pad or left stick moves, A toggles buttons or tweaks "
             "sliders, left/right adjusts, LB/RB switches page."));
     Hint(Tr("On a slider: A starts adjusting with left/right (hold LB/RB for "
@@ -2178,12 +2243,16 @@ void DrawMainPanel() {
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
                                         ImGuiPopupFlags_AnyPopupLevel);
         if (padNav && canSwitchPage) {
-            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
+            /* LB+RB is the panel open/close chord; a single bumper switches
+               pages only while the other one is up. */
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) &&
+                !ImGui::IsKeyDown(ImGuiKey_GamepadR1)) {
                 activeCategory = (activeCategory + categoryCount - 1) % categoryCount;
                 g_focusContentFirst = true;
                 g_focusShowCursor = true;
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) {
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) &&
+                !ImGui::IsKeyDown(ImGuiKey_GamepadL1)) {
                 activeCategory = (activeCategory + 1) % categoryCount;
                 g_focusContentFirst = true;
                 g_focusShowCursor = true;
@@ -2501,6 +2570,7 @@ void ApplyPanelOpen(bool open) {
         FlushFrameValues(true);
     }
     g_open = open;
+    SetPanelInputBlock(open);
     SetCursorVisible(!open);
     Log(EE_LEVEL_INFO, "hudgui: panel %s", open ? "opened" : "closed");
     if (open) {
@@ -3301,133 +3371,7 @@ void InitialiseImGui10(HWND window, ID3D10Device* device) {
         g_settings.toggleKey, g_settings.uiScale, g_hudIniPath.c_str());
 }
 
-/* ---- DirectInput, so the game stops receiving input while the panel is open -- */
-typedef HRESULT (STDMETHODCALLTYPE *GetDeviceStateFn)(IDirectInputDevice8A*, DWORD, LPVOID);
-typedef HRESULT (STDMETHODCALLTYPE *GetDeviceDataFn)(IDirectInputDevice8A*, DWORD,
-                                                     DIDEVICEOBJECTDATA*, DWORD*, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE *CreateInputDeviceFn)(IDirectInput8A*, REFGUID,
-                                                         IDirectInputDevice8A**,
-                                                         LPUNKNOWN);
-
-GetDeviceStateFn    g_realGetDeviceState = NULL;
-GetDeviceDataFn     g_realGetDeviceData = NULL;
-CreateInputDeviceFn g_realCreateInputDevice = NULL;
-
-/* Describes each device the first time the game polls it. GetDeviceInfo is not
-   reliable immediately after CreateDevice, but it is by the first poll - and a
-   device that is created but never polled is exactly what this is looking for. */
-struct PolledDevice {
-    IDirectInputDevice8A* device;
-};
-PolledDevice g_polled[16];
-unsigned g_polledCount = 0;
-
-/* The state buffer size identifies the device without relying on
-   GetDeviceInfo: 256 = keyboard, 20 = mouse, 272 = joystick. GetCapabilities
-   gives the official type when the device is initialised. */
-void NoteDevicePoll(IDirectInputDevice8A* device, DWORD stateSize) {
-    for (unsigned i = 0; i < g_polledCount; ++i) {
-        if (g_polled[i].device == device) {
-            return;
-        }
-    }
-    if (g_polledCount >= 16) {
-        return;
-    }
-    g_polled[g_polledCount++].device = device;
-
-    DIDEVCAPS caps;
-    ZeroMemory(&caps, sizeof(caps));
-    caps.dwSize = sizeof(caps);
-    if (SUCCEEDED(device->GetCapabilities(&caps))) {
-        const DWORD type = GET_DIDEVICE_TYPE(caps.dwDevType);
-        Log(EE_LEVEL_INFO, "hudgui: DirectInput device %08X type %u, state size "
-            "%u", (unsigned)(uintptr_t)device, type, (unsigned)stateSize);
-        if (type == DI8DEVTYPE_MOUSE) {
-            Log(EE_LEVEL_INFO, "hudgui: the game is polling the mouse device");
-        }
-        return;
-    }
-
-    Log(EE_LEVEL_INFO, "hudgui: DirectInput device %08X polled, state size %u "
-        "(capabilities unavailable)", (unsigned)(uintptr_t)device,
-        (unsigned)stateSize);
-    if (stateSize == 20) {
-        Log(EE_LEVEL_INFO, "hudgui: the game is polling the mouse device");
-    }
-}
-
-typedef HRESULT (WINAPI *DirectInput8CreateFn)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
-DirectInput8CreateFn g_realDirectInput8Create = NULL;
-
-HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self, DWORD size,
-                                               LPVOID data) {
-    if (!g_realGetDeviceState) {
-        return DIERR_NOTINITIALIZED;
-    }
-    NoteDevicePoll(self, size);
-    HRESULT result = g_realGetDeviceState(self, size, data);
-    if (g_open && SUCCEEDED(result) && data) {
-        memset(data, 0, size);   /* nothing pressed, camera still */
-    }
-    return result;
-}
-
-HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self, DWORD size,
-                                              DIDEVICEOBJECTDATA* data, DWORD* count,
-                                              DWORD flags) {
-    if (!g_realGetDeviceData) {
-        return DIERR_NOTINITIALIZED;
-    }
-    NoteDevicePoll(self, 0);
-    HRESULT result = g_realGetDeviceData(self, size, data, count, flags);
-    if (g_open && SUCCEEDED(result) && count) {
-        *count = 0;
-    }
-    return result;
-}
-
-HRESULT STDMETHODCALLTYPE CreateInputDeviceDetour(IDirectInput8A* self, REFGUID guid,
-                                                  IDirectInputDevice8A** device,
-                                                  LPUNKNOWN outer) {
-    if (!g_realCreateInputDevice) {
-        return DIERR_NOTINITIALIZED;
-    }
-    HRESULT result = g_realCreateInputDevice(self, guid, device, outer);
-    if (SUCCEEDED(result) && device && *device) {
-        void** vtable = *(void***)(*device);
-        if (vtable) {
-            if (!g_realGetDeviceState) {
-                g_realGetDeviceState = (GetDeviceStateFn)hook::PatchVtable(
-                    vtable, 9, (void*)&GetDeviceStateDetour);
-            }
-            if (!g_realGetDeviceData) {
-                g_realGetDeviceData = (GetDeviceDataFn)hook::PatchVtable(
-                    vtable, 10, (void*)&GetDeviceDataDetour);
-            }
-            Log(EE_LEVEL_INFO, "hudgui: DirectInput device %08X wrapped (state %p, "
-                "data %p)", (unsigned)(uintptr_t)*device,
-                (void*)g_realGetDeviceState, (void*)g_realGetDeviceData);
-        }
-    }
-    return result;
-}
-
-HRESULT WINAPI DirectInput8CreateDetour(HINSTANCE instance, DWORD version, REFIID iid,
-                                        LPVOID* out, LPUNKNOWN outer) {
-    if (!g_realDirectInput8Create) {
-        return DIERR_NOTINITIALIZED;
-    }
-    HRESULT result = g_realDirectInput8Create(instance, version, iid, out, outer);
-    if (SUCCEEDED(result) && out && *out) {
-        void** vtable = *(void***)(*out);
-        if (vtable && !g_realCreateInputDevice) {
-            g_realCreateInputDevice = (CreateInputDeviceFn)hook::PatchVtable(
-                vtable, 3, (void*)&CreateInputDeviceDetour);
-        }
-    }
-    return result;
-}
+/* DirectInput blocking moved to the shared input hub (input.asi, Phase 3). */
 
 /* ---- Direct3D ------------------------------------------------------------- */
 typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
@@ -3557,7 +3501,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         if (g_visualFlushFailed) FlushVisualValues(true);
         if (g_frameFlushFailed) FlushFrameValues(true);
         bool padCombo = false;
-        if (foreground && g_realXInputGetState) {
+        if (foreground) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
                  ++index) {
                 /* Polling an empty slot is slow, so look again only every
@@ -3569,14 +3513,14 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 }
                 XINPUT_STATE state;
                 ZeroMemory(&state, sizeof(state));
-                if (g_realXInputGetState(index, &state) != ERROR_SUCCESS) {
+                if (PollRawPad(index, &state) != ERROR_SUCCESS) {
                     emptySince[index] = now ? now : 1;
                     continue;
                 }
                 emptySince[index] = 0;
                 const WORD buttons = state.Gamepad.wButtons;
-                if ((buttons & XINPUT_GAMEPAD_LEFT_THUMB) &&
-                    (buttons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+                if ((buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
+                    (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
                     padCombo = true;
                 }
             }
@@ -3688,8 +3632,8 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 padActive ? "detected" : "not available");
         }
         const bool padCombo = foreground && padActive &&
-            ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
-            ImGui::IsKeyDown(ImGuiKey_GamepadR3);
+            ImGui::IsKeyDown(ImGuiKey_GamepadL1) &&
+            ImGui::IsKeyDown(ImGuiKey_GamepadR1);
         if (padCombo && !g_padToggleHeld) {
             ApplyPanelOpen(!g_open);
         }
@@ -3948,23 +3892,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             "warp/clip imports");
     }
 
-    g_realDirectInput8Create = (DirectInput8CreateFn)hook::PatchIat(
-        mainModule, "dinput8.dll", "DirectInput8Create",
-        (void*)&DirectInput8CreateDetour);
-    if (!g_realDirectInput8Create) {
-        Log(EE_LEVEL_WARN, "hudgui: DirectInput8Create is not in the import table "
-            "- the game will keep reading input while the panel is open");
-    }
-
-    /* XInput is imported by ordinal from XINPUT1_3.dll (2 = XInputGetState).
-       Block it for the game while the panel is open; ImGui has its own
-       xinput1_4 handle and keeps reading the real controller. */
-    g_realXInputGetState = (XInputGetStateFn)hook::PatchIatOrdinal(
-        mainModule, "XINPUT1_3.dll", 2, (void*)&XInputGetStateDetour);
-    if (!g_realXInputGetState) {
-        Log(EE_LEVEL_WARN, "hudgui: XInputGetState is not in the import table "
-            "- the game will keep reading the gamepad while the panel is open");
-    }
+    /* Input capture/blocking and the LB+RB F10 chord are owned by the shared
+       input hub (input.asi); hudgui resolves its exports on first use. */
 
     if (WantsD3D10Panel()) {
         void* previousFactory = hook::PatchDelayIat(
@@ -3996,9 +3925,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                 "- no panel on the D3D10 path");
             return 0;
         }
-        Log(EE_LEVEL_INFO, "hudgui: D3D10 panel armed (AllowD3D10 / -d3d10); "
-            "panel enabled, toggle key %02X, scale %u%%, editing %s",
-            g_settings.toggleKey, g_settings.uiScale, g_hudIniPath.c_str());
+        Log(EE_LEVEL_INFO, "hudgui: D3D10 panel armed (v%s, DXVK edition; "
+            "AllowD3D10 / -d3d10); panel enabled, toggle key %02X, scale %u%%, "
+            "editing %s", EE_VERSION, g_settings.toggleKey, g_settings.uiScale,
+            g_hudIniPath.c_str());
         return 1;
     }
 
