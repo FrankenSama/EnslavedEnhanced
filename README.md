@@ -8,7 +8,7 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 
 | Edition | Version | Renderer | Status |
 |---|---|---|---|
-| **DXVK edition** | **0.8.0** | Native Direct3D 10 -> DXVK 3.2 x32 -> Vulkan | **Recommended** - active development, needs a Vulkan-capable GPU and driver. |
+| **DXVK edition** | **0.8.1** | Native Direct3D 10 -> DXVK 3.2 x32 -> Vulkan | **Recommended** - active development, needs a Vulkan-capable GPU and driver. |
 | **DX9 edition** | 0.5.1 | Native Direct3D 9 (native D3D10 renderer also allowed, with the D3D10 HUD fix) | **Legacy** - zero-dependency fallback, no Vulkan or DXVK required. Stays available on `main`; no longer the focus of new features. |
 
 - **DXVK edition (recommended)** is what new players should install. It runs the game's native Direct3D 10 renderer through bundled, unmodified DXVK 3.2 x32 DLLs to Vulkan.

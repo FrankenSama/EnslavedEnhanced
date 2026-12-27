@@ -2,6 +2,16 @@
 
 All notable changes to Enslaved Enhanced, written for players first: what changed, why it matters, and the technical details worth knowing. Version numbers follow `VERSIONING.md`.
 
+## [0.8.1 - DXVK edition] - 2026-12-27
+
+Documentation and packaging refresh for the DXVK edition. There are no gameplay, rendering or feature changes; the binaries are rebuilt and the package is refreshed so its documentation matches the new player-friendly docs.
+
+### Changed
+- **Player-friendly documentation** - the repository README now introduces both editions up front (DXVK 0.8.1 recommended, DX9 0.5.1 legacy), adds feature comparison GIFs below the 16:9 vs 21:9 comparison, and explains the notes and known limitations in plainer language.
+- **Rewritten changelog and versioning guide** - both were rewritten to explain what changed and why it matters, keeping technical terms only where they help.
+- **Updated package README** - `README.txt` inside the release zip is rewritten in the same clearer style, with organized technical and visual feature lists and the 10-bit output and reversed-Z caveats documented.
+- **Fresh release package** - `EnslavedEnhanced-0.8.1-dxvk.zip` is built from the current source with version `0.8.1`; `EnslavedEnhanced-0.8.0-dxvk.zip` remains available from the 0.8.0 release. The version bump lets the in-game Check for updates button report 0.8.1 correctly.
+
 ## [0.8.0 - DXVK edition] - 2026-12-27
 
 The first public release of the recommended **DXVK edition**. Enslaved now runs through its native **Direct3D 10** renderer on top of **DXVK 3.2** (Vulkan) instead of Direct3D 9, unlocking a deeper D3D10 feature set: native MSAA, SMAA, GTAO, PCSS, expanded material lighting and more. The legacy DX9 edition (0.5.1) remains available on `main`.
