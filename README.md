@@ -78,7 +78,7 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 
 ![Specular AA comparison](assets/specular-aa-compare.gif)
 
-**Motion Blur - off vs on**
+**Motion Blur - vanilla vs enhanced**
 
 ![Motion blur comparison](assets/motion-blur-compare.gif)
 
