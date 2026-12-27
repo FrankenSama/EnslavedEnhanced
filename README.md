@@ -1,7 +1,7 @@
 # Enslaved: Odyssey to the West - Enhanced
 
 Quality-of-life mod for **Enslaved: Odyssey to the West** that fixes technical shortcomings and refines visual features
-(Until I hit 1.0.0, expect some bugs to be present, which you can flag i the issues tab and send me your logs)
+(Until I hit 1.0.0, expect some bugs to be present, which you can flag in the issues tab)
 
 ## Two editions
 
