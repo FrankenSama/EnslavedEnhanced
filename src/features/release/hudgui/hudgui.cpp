@@ -75,8 +75,17 @@ std::string g_hudIniPath;
 std::string g_displayIniPath;
 std::string g_visualsIniPath;
 std::string g_framecapIniPath;
+std::string g_inputIniPath;
 std::string g_logFolder;
 std::string g_logPath;
+
+/* Shared input hub exports, resolved lazily (input.asi loads after hudgui). */
+EEInputSetBlockFn g_inputSetBlock = NULL;
+EEInputGetRawStateFn g_inputGetRawState = NULL;
+EEInputGetUiStateFn g_inputGetUiState = NULL;
+EEInputReloadSettingsFn g_inputReloadSettings = NULL;
+EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
+EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
 
 /* Panel-only translations (English source strings are lookup keys). */
 #include "hudgui_i18n.inl"
@@ -417,6 +426,67 @@ bool FlushHudValues(bool force) {
     g_hudFlushFailed = !ok;
     if (ok) {
         g_written = g_values;
+    }
+    return ok;
+}
+
+/* ---- input hub values (plugins\input.ini, [MenuMouse]) -------------------- */
+void ResolveInputHub();
+
+struct InputValues {
+    int menuMouseEnabled;
+    int menuCursorSize;
+};
+
+InputValues g_inputValues;
+InputValues g_inputWritten;
+
+void LoadInputValues() {
+    const char* ini = g_inputIniPath.empty() ? NULL : g_inputIniPath.c_str();
+    g_inputValues.menuMouseEnabled =
+        GetPrivateProfileIntA("MenuMouse", "Enabled", 0, ini) != 0 ? 1 : 0;
+    g_inputValues.menuCursorSize =
+        GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
+    if (g_inputValues.menuCursorSize < 25) g_inputValues.menuCursorSize = 25;
+    if (g_inputValues.menuCursorSize > 400) g_inputValues.menuCursorSize = 400;
+    g_inputWritten = g_inputValues;
+}
+
+void ReloadInputHub() {
+    ResolveInputHub();
+    if (g_inputReloadSettings) {
+        g_inputReloadSettings();
+    }
+}
+
+DWORD g_lastInputFlush = 0;
+bool g_inputFlushFailed = false;
+
+bool FlushInputValues(bool force) {
+    if (memcmp(&g_inputValues, &g_inputWritten, sizeof(g_inputValues)) == 0) {
+        return true;
+    }
+    const DWORD now = GetTickCount();
+    if (!force && now - g_lastInputFlush < 120) {
+        return false;
+    }
+    if (force && g_inputFlushFailed && now - g_lastInputFlush < 1000) {
+        return false;
+    }
+    g_lastInputFlush = now;
+    bool ok = true;
+    if (g_inputValues.menuMouseEnabled != g_inputWritten.menuMouseEnabled) {
+        ok &= WriteIniInt("MenuMouse", "Enabled", g_inputValues.menuMouseEnabled,
+                          g_inputIniPath, "input.ini");
+    }
+    if (g_inputValues.menuCursorSize != g_inputWritten.menuCursorSize) {
+        ok &= WriteIniInt("MenuMouse", "CursorSize", g_inputValues.menuCursorSize,
+                          g_inputIniPath, "input.ini");
+    }
+    g_inputFlushFailed = !ok;
+    if (ok) {
+        g_inputWritten = g_inputValues;
+        ReloadInputHub();
     }
     return ok;
 }
@@ -959,20 +1029,19 @@ BOOL WINAPI ClipCursorDetour(const RECT* rect) {
 /* The shared input hub (input.asi, Phase 3) owns the XInputGetState and
    DirectInput detours. While the panel is open it feeds the game a neutral
    controller and empty DirectInput state; ImGui polls its own xinput1_4
-   handle and still sees the real pad. The hub also hides the LB+RB panel
-   chord from the game when the panel opens, while L3+R3 passes through as the
-   debug camera chord. Resolved lazily because plugin load order puts hudgui
+   handle and still sees the real pad. The hub also hides the L3+R3 panel chord
+   from the game and synthesises L3+R3 for the LB+RB debug-camera chord.
+   Resolved lazily because plugin load order puts hudgui
    before input.asi. */
 typedef DWORD (WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
 XInputGetStateFn g_fallbackXInputGetState = NULL;
-EEInputSetBlockFn g_inputSetBlock = NULL;
-EEInputGetRawStateFn g_inputGetRawState = NULL;
 DWORD g_inputHubLastLookup = 0;
 bool g_inputHubLookedUp = false;
 bool g_inputHubWarned = false;
 
 void ResolveInputHub() {
-    if (g_inputSetBlock && g_inputGetRawState) {
+    if (g_inputSetBlock && g_inputGetRawState && g_inputGetUiState &&
+        g_inputReloadSettings && g_inputInjectDebugCam && g_inputTakePhotoChord) {
         return;
     }
     const DWORD now = GetTickCount();
@@ -992,6 +1061,22 @@ void ResolveInputHub() {
     if (!g_inputGetRawState) {
         g_inputGetRawState =
             (EEInputGetRawStateFn)GetProcAddress(hub, "EEInputGetRawState");
+    }
+    if (!g_inputGetUiState) {
+        g_inputGetUiState =
+            (EEInputGetUiStateFn)GetProcAddress(hub, "EEInputGetUiState");
+    }
+    if (!g_inputReloadSettings) {
+        g_inputReloadSettings =
+            (EEInputReloadSettingsFn)GetProcAddress(hub, "EEInputReloadSettings");
+    }
+    if (!g_inputInjectDebugCam) {
+        g_inputInjectDebugCam = (EEInputInjectDebugCamToggleFn)GetProcAddress(
+            hub, "EEInputInjectDebugCamToggle");
+    }
+    if (!g_inputTakePhotoChord) {
+        g_inputTakePhotoChord = (EEInputTakePhotoChordFn)GetProcAddress(
+            hub, "EEInputTakePhotoChord");
     }
     if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
         g_inputHubWarned = true;
@@ -2168,7 +2253,7 @@ void DrawPanelPage() {
     }
     Hint(Tr("Attach EnslavedEnhanced.log and its .previous.log."));
     Hint(Tr("F10 opens and closes this panel; Esc, B or Start closes it. "
-            "Hold LB+RB to open or close it with a gamepad."));
+            "Hold L3+R3 to open or close it with a gamepad."));
     Hint(Tr("Gamepad: D-pad or left stick moves, A toggles buttons or tweaks "
             "sliders, left/right adjusts, LB/RB switches page."));
     Hint(Tr("On a slider: A starts adjusting with left/right (hold LB/RB for "
@@ -2178,12 +2263,37 @@ void DrawPanelPage() {
 ImVec2 g_panelPos = ImVec2(0.0f, 0.0f);
 bool g_panelPosInit = false;
 
+void DrawControlsPage() {
+    const float s = g_uiScale;
+    Hint(Tr("Edits input.ini; mouse-in-menus settings apply live."));
+
+    SectionHeader(Tr("Mouse in menus"));
+    bool menuMouse = g_inputValues.menuMouseEnabled != 0;
+    if (RowCheckbox(Tr("Enable mouse in menus (mouse / pad hotswap)"), &menuMouse,
+                    "live")) {
+        g_inputValues.menuMouseEnabled = menuMouse ? 1 : 0;
+    }
+    if (!menuMouse) {
+        Hint(Tr("Off: standard game input - the controller wins in menus while "
+                "connected."));
+    }
+    RowSliderInt(Tr("Menu cursor size %"), &g_inputValues.menuCursorSize, 50, 400,
+                 "%d%%", "live");
+    Hint(Tr("Scales the drawn menu cursor in every window mode (100% = 18 px "
+            "tall at 1080p, 36 px at 4K)."));
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+    Hint(Tr("Moving the mouse switches menus to keyboard/mouse control; the "
+            "first controller button switches back. Gameplay keeps the "
+            "controller untouched."));
+}
+
 void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
     const char* const categories[] = { Tr("HUD"), Tr("Display"),
-                                       Tr("Visuals"), Tr("Panel") };
+                                       Tr("Visuals"), Tr("Controls"),
+                                       Tr("Panel") };
     const int categoryCount =
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
@@ -2247,8 +2357,8 @@ void DrawMainPanel() {
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
                                         ImGuiPopupFlags_AnyPopupLevel);
         if (padNav && canSwitchPage) {
-            /* LB+RB is the panel open/close chord; a single bumper switches
-               pages only while the other one is up. */
+            /* L3+R3 is the panel open/close chord; a single bumper (LB/RB)
+               switches pages only while the other one is up. */
             if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) &&
                 !ImGui::IsKeyDown(ImGuiKey_GamepadR1)) {
                 activeCategory = (activeCategory + categoryCount - 1) % categoryCount;
@@ -2452,6 +2562,9 @@ void DrawMainPanel() {
             case 2:
                 DrawVisualsPage();
                 break;
+            case 3:
+                DrawControlsPage();
+                break;
             default:
                 DrawPanelPage();
                 break;
@@ -2502,6 +2615,7 @@ void DrawPanel() {
     FlushDisplayValues(false);
     FlushVisualValues(!g_open);
     FlushFrameValues(!g_open);
+    FlushInputValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -2572,6 +2686,7 @@ void ApplyPanelOpen(bool open) {
         FlushDisplayValues(true);
         FlushVisualValues(true);
         FlushFrameValues(true);
+        FlushInputValues(true);
     }
     g_open = open;
     SetPanelInputBlock(open);
@@ -2583,6 +2698,7 @@ void ApplyPanelOpen(bool open) {
         LoadDisplayValues();
         LoadFrameValues();
         LoadVisualValues();
+        LoadInputValues();
         g_focusContentFirst = true;
         g_focusShowCursor = true;
         /* ImGui's Win32 backend samples the cursor only until its first
@@ -3494,16 +3610,31 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     }
     g_keyWasDown = down;
 
-    /* Hidden-panel fast path: with the panel closed and the stats box off
-       there is nothing to draw, so skip ImGui's frame, font atlas upload and
-       full-screen overlay pass entirely. The keyboard toggle above and a
-       direct XInput poll cover opening; once open the normal ImGui path takes
-       over. */
-    if (!g_open && !g_settings.statsAlways) {
+    /* Menu-in-menus cursor overlay (Wave 1): shown while the game's UI is in
+       keyboard/mouse mode and expects a cursor, outside gameplay. The panel,
+       when open, draws its own cursor instead. */
+    ResolveInputHub();
+    const unsigned uiState = g_inputGetUiState ? g_inputGetUiState() : 0;
+    const bool mouseIsUiDevice =
+        (uiState & EE_INPUT_UI_HOTSWAP_MOUSE) ||
+        !(uiState & EE_INPUT_UI_PAD_CONNECTED);
+    const bool menuCursor = !g_open &&
+        (uiState & EE_INPUT_UI_MENU_MOUSE_ON) &&
+        (uiState & EE_INPUT_UI_FOREGROUND) &&
+        !(uiState & EE_INPUT_UI_BLOCKED) &&
+        mouseIsUiDevice &&
+        (uiState & EE_INPUT_UI_RENDER_CURSOR);
+    /* Hidden-panel fast path: with the panel closed, the stats box off and no
+       menu cursor overlay to draw, there is nothing to draw, so skip ImGui's
+       frame, font atlas upload and full-screen overlay pass entirely. The
+       keyboard toggle above and a direct XInput poll cover opening; once open
+       the normal ImGui path takes over. */
+    if (!g_open && !g_settings.statsAlways && !menuCursor) {
         if (g_hudFlushFailed) FlushHudValues(true);
         if (g_displayFlushFailed) FlushDisplayValues(true);
         if (g_visualFlushFailed) FlushVisualValues(true);
         if (g_frameFlushFailed) FlushFrameValues(true);
+        if (g_inputFlushFailed) FlushInputValues(true);
         bool padCombo = false;
         if (foreground) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
@@ -3523,8 +3654,8 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 }
                 emptySince[index] = 0;
                 const WORD buttons = state.Gamepad.wButtons;
-                if ((buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
-                    (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
+                if ((buttons & XINPUT_GAMEPAD_LEFT_THUMB) &&
+                    (buttons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
                     padCombo = true;
                 }
             }
@@ -3636,8 +3767,8 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 padActive ? "detected" : "not available");
         }
         const bool padCombo = foreground && padActive &&
-            ImGui::IsKeyDown(ImGuiKey_GamepadL1) &&
-            ImGui::IsKeyDown(ImGuiKey_GamepadR1);
+            ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
+            ImGui::IsKeyDown(ImGuiKey_GamepadR3);
         if (padCombo && !g_padToggleHeld) {
             ApplyPanelOpen(!g_open);
         }
@@ -3657,7 +3788,32 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         FlushDisplayValues(true);
         FlushVisualValues(true);
         FlushFrameValues(true);
+        FlushInputValues(true);
         SetCursorVisible(true);
+    }
+    ImVec2 menuCursorPos(0.0f, 0.0f);
+    float menuCursorScale = 1.0f;
+    bool haveMenuCursorPos = false;
+    if (menuCursor && g_window) {
+        POINT pointer = { 0, 0 };
+        RECT client = { 0, 0, 0, 0 };
+        const ImGuiIO& cursorIo = ImGui::GetIO();
+        if (GetCursorPos(&pointer) && ScreenToClient(g_window, &pointer) &&
+            GetClientRect(g_window, &client)) {
+            const float clientW = (float)(client.right - client.left);
+            const float clientH = (float)(client.bottom - client.top);
+            if (clientW > 0.0f && clientH > 0.0f &&
+                cursorIo.DisplaySize.x > 0.0f && cursorIo.DisplaySize.y > 0.0f) {
+                menuCursorPos.x = (float)pointer.x * cursorIo.DisplaySize.x / clientW;
+                menuCursorPos.y = (float)pointer.y * cursorIo.DisplaySize.y / clientH;
+                haveMenuCursorPos = true;
+            }
+        }
+        menuCursorScale = g_autoScale *
+            ((float)g_inputValues.menuCursorSize / 100.0f);
+        if (menuCursorScale < 0.25f) {
+            menuCursorScale = 0.25f;
+        }
     }
     if (dx10) {
         if (g_open) {
@@ -3668,6 +3824,8 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 mp.y < io.DisplaySize.y + 64.0f) {
                 AddPanelCursor10(mp, g_uiScale > 1.0f ? g_uiScale : 1.0f);
             }
+        } else if (menuCursor && haveMenuCursorPos) {
+            AddPanelCursor10(menuCursorPos, menuCursorScale);
         }
     }
     ImGui::Render();
@@ -3687,6 +3845,8 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
                 DrawPanelCursor(g_device, mp,
                                 g_uiScale > 1.0f ? g_uiScale : 1.0f);
             }
+        } else if (menuCursor && haveMenuCursorPos) {
+            DrawPanelCursor(g_device, menuCursorPos, menuCursorScale);
         }
     }
 }
@@ -3869,6 +4029,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_displayIniPath = directory.empty() ? std::string() : directory + "\\display.ini";
     g_visualsIniPath = directory.empty() ? std::string() : directory + "\\visuals.ini";
     g_framecapIniPath = directory.empty() ? std::string() : directory + "\\framecap.ini";
+    g_inputIniPath = directory.empty() ? std::string() : directory + "\\input.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
         g_logFolder = (slash == std::string::npos) ? directory
@@ -3877,6 +4038,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     }
     LoadFrameValues();
     LoadVisualValues();
+    LoadInputValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 
@@ -3896,7 +4058,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             "warp/clip imports");
     }
 
-    /* Input capture/blocking and the LB+RB F10 chord are owned by the shared
+    /* Input capture/blocking and the L3+R3 F10 chord are owned by the shared
        input hub (input.asi); hudgui resolves its exports on first use. */
 
     if (WantsD3D10Panel()) {

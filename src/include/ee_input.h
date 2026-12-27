@@ -9,6 +9,10 @@
      EEInputSetBlock(source, enabled)  neutralise game input for one source
      EEInputGetBlock()                 current block mask
      EEInputGetRawState(index, state)  real XInput state, ignoring blocks
+     EEInputGetUiState()               UI / hotswap state bits (see below)
+     EEInputReloadSettings()           re-read plugins\input.ini now
+     EEInputInjectDebugCamToggle()     toggle the built-in debug camera (L3+R3)
+     EEInputTakePhotoChord()           consume a View/Back+R3 Photo Mode press
 
    `source` is one bit from EE_INPUT_BLOCK_*; each owner toggles only its own
    bit, so one feature closing can never release another feature's capture.
@@ -23,10 +27,25 @@ extern "C" {
 #define EE_INPUT_BLOCK_PANEL 0x0001u
 #define EE_INPUT_BLOCK_PHOTO 0x0002u
 
+/* EEInputGetUiState() bits (updated by the game-thread XInput poll). */
+#define EE_INPUT_UI_HOTSWAP_MOUSE   0x0001u /* pad reported absent: game in KB/M mode */
+#define EE_INPUT_UI_HOTSWAP_PAD     0x0002u /* pad reported connected / last active */
+#define EE_INPUT_UI_USING_GAMEPAD   0x0004u /* PlayerInput.bUsingGamepad */
+#define EE_INPUT_UI_RENDER_CURSOR   0x0008u /* UISceneClient.bRenderCursor */
+#define EE_INPUT_UI_DISPLAYING_CURSOR 0x0010u /* GameViewportClient.bDisplayingUIMouseCursor */
+#define EE_INPUT_UI_PAD_CONNECTED   0x0020u /* physical XInput slot 0 connected */
+#define EE_INPUT_UI_MENU_MOUSE_ON   0x0080u /* [MenuMouse] Enabled=1 */
+#define EE_INPUT_UI_FOREGROUND      0x0100u /* game window is foreground */
+#define EE_INPUT_UI_BLOCKED         0x0200u /* panel/photo capture owns input */
+
 typedef void (__cdecl *EEInputSetBlockFn)(unsigned source, int enabled);
 typedef unsigned (__cdecl *EEInputGetBlockFn)(void);
 typedef unsigned long (__cdecl *EEInputGetRawStateFn)(unsigned long index,
                                                       void* state);
+typedef unsigned (__cdecl *EEInputGetUiStateFn)(void);
+typedef void (__cdecl *EEInputReloadSettingsFn)(void);
+typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
+typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
 
 #ifdef __cplusplus
 }

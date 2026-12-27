@@ -4,18 +4,28 @@
    The game reads its controller through XInput (ordinal 2 of XINPUT1_3.dll)
    and keyboard/mouse through DirectInput 8. This plugin is the single owner
    of the detours on both: the F10 panel and Photo Mode ask it to neutralise
-   input while they own the device, and later Phase 3 features (hotswap,
-   mouse-in-menus, deadzones, inversion, rebinding) transform the stream here
-   instead of adding more hooks.
+   input while they own the device, and Wave 1 mouse-in-menus lives here too.
 
    While any block is active the game sees a neutral pad (fake packet number)
    and empty DirectInput state/data. ImGui polls its own xinput1_4 handle, so
    the panel keeps reading the real controller.
 
-   The panel chord (LB + RB) is hidden from the game whenever both bumpers are
-   held together so opening the panel cannot trigger an action underneath it.
-   The debug camera chord (L3 + R3) is deliberately NOT touched: it reaches
-   the game again (F10 moved to LB + RB in Phase 3).
+   Chords (Wave 1 swap, 2026-12-27):
+   - F10 panel: L3 + R3 (hidden from the game while both are held).
+   - Debug camera: LB + RB (LB/RB hidden; a synthetic L3 -> L3+R3 press
+     sequence is fed to the game's own chord so the built-in debug camera
+     enters/exits exactly as before).
+   - Photo Mode: View/Back + R3 (hidden from the game; hudgui takes the toggle
+     through EEInputTakePhotoChord). EEInputInjectDebugCamToggle lets Photo
+     Mode toggle the debug camera from any input device.
+
+   Mouse in menus (Wave 1, [MenuMouse] Enabled=0 by default):
+   - hotswap: when the mouse or keyboard is the active device in a menu, the
+     pad is reported absent so the game switches to its keyboard/mouse UI;
+     the first pad input is reported connected in that same call. Gameplay
+     (hudscale's HUD tick updating recently) leaves the pad completely alone.
+   - the menu cursor itself is drawn scaled by hudgui.asi from the UI state
+     bits exported here (EEInputGetUiState).
    --------------------------------------------------------------------------- */
 #include <windows.h>
 #define DIRECTINPUT_VERSION 0x0800
@@ -34,6 +44,8 @@
 namespace {
 
 const EELoaderApi* g_api = NULL;
+uintptr_t g_mainBase = 0;
+std::string g_iniPath;
 
 void Log(int level, const char* format, ...) {
     char buffer[1024];
@@ -49,29 +61,574 @@ void Log(int level, const char* format, ...) {
 /* ---- capture block mask --------------------------------------------------- */
 volatile LONG g_blockMask = 0;
 
-/* ---- XInput --------------------------------------------------------------- */
-typedef DWORD (WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
+/* ---- settings (plugins\input.ini) ---------------------------------------- */
+struct HubSettings {
+    int menuMouseEnabled;
+    int cursorSize;
+    unsigned padIdleMs;
+};
+
+HubSettings g_settings = { 0, 150, 250 };
+DWORD g_lastSettingsLoad = 0;
+int g_loggedSettingsValid = 0;
+
+const char* kDefaultIni =
+    "; Enslaved Enhanced shared input hub settings.\r\n"
+    "[MenuMouse]\r\n"
+    "; 0 = stock input behaviour (controller wins while connected; no menu cursor overlay).\r\n"
+    "; 1 = last device used wins in menus: moving the mouse switches the game to\r\n"
+    ";     keyboard/mouse menus (with a scaled menu cursor in every window mode)\r\n"
+    ";     and a controller button switches back. Gameplay keeps the pad untouched.\r\n"
+    "Enabled=0\r\n"
+    "; Menu cursor height in percent of the 1080p design (100 = 18 px at 1080p,\r\n"
+    "; 36 px at 4K); scales with the render height.\r\n"
+    "CursorSize=150\r\n"
+    "; Controller keeps priority for this many milliseconds after its last input.\r\n"
+    "PadIdleMs=250\r\n"
+    "; Hotswap only acts while a menu is waiting for the mouse, so gameplay always\r\n"
+    "; keeps the controller exactly as the game intends.\r\n";
+
+std::string ModuleDirectory() {
+    HMODULE self = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)&ModuleDirectory, &self) || !self) {
+        return std::string();
+    }
+    char path[MAX_PATH];
+    const DWORD length = GetModuleFileNameA(self, path, (DWORD)sizeof(path));
+    if (length == 0 || length >= sizeof(path)) {
+        return std::string();
+    }
+    const std::string full(path, length);
+    const size_t slash = full.find_last_of("\\/");
+    return (slash == std::string::npos) ? std::string() : full.substr(0, slash);
+}
+
+void WriteDefaultIniIfMissing(const std::string& path) {
+    if (path.empty() || GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(file, kDefaultIni, (DWORD)strlen(kDefaultIni), &written, NULL);
+    CloseHandle(file);
+}
+
+void LoadSettings() {
+    const char* ini = g_iniPath.empty() ? NULL : g_iniPath.c_str();
+    HubSettings next;
+    next.menuMouseEnabled =
+        GetPrivateProfileIntA("MenuMouse", "Enabled", 0, ini) != 0 ? 1 : 0;
+    next.cursorSize =
+        GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
+    if (next.cursorSize < 25) next.cursorSize = 25;
+    if (next.cursorSize > 400) next.cursorSize = 400;
+    next.padIdleMs = (unsigned)GetPrivateProfileIntA("MenuMouse", "PadIdleMs", 250, ini);
+    if (next.padIdleMs > 5000) next.padIdleMs = 5000;
+    const bool changed = !g_loggedSettingsValid ||
+        next.menuMouseEnabled != g_settings.menuMouseEnabled ||
+        next.cursorSize != g_settings.cursorSize ||
+        next.padIdleMs != g_settings.padIdleMs;
+    g_settings = next;
+    if (changed) {
+        g_loggedSettingsValid = 1;
+        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%, pad idle %u ms)",
+            g_settings.menuMouseEnabled ? "on" : "off",
+            g_settings.cursorSize, g_settings.padIdleMs);
+    }
+}
+
+/* ---- foreground game window ---------------------------------------------- */
+HWND g_gameWindow = NULL;
+
+BOOL CALLBACK FindGameWindowProc(HWND window, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(window)) {
+        return TRUE;
+    }
+    char cls[128];
+    if (GetClassNameA(window, cls, (int)sizeof(cls)) > 0 &&
+        strcmp(cls, "LaunchUnrealUWindowsClient") == 0) {
+        *(HWND*)lParam = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND GameWindow() {
+    if (!g_gameWindow || !IsWindow(g_gameWindow)) {
+        HWND found = NULL;
+        EnumWindows(&FindGameWindowProc, (LPARAM)&found);
+        g_gameWindow = found;
+    }
+    return g_gameWindow;
+}
+
+bool GameIsForeground() {
+    const HWND window = GameWindow();
+    return !window || GetForegroundWindow() == window;
+}
+
+/* ---- XInput ---------------------------------------------------------------
+   The layouts match XINPUT_STATE exactly; using them locally keeps this plugin
+   free of a link dependency on xinput.lib. */
+struct GamepadState {
+    WORD  buttons;
+    BYTE  leftTrigger;
+    BYTE  rightTrigger;
+    SHORT leftX, leftY, rightX, rightY;
+};
+struct XInputState {
+    DWORD        packetNumber;
+    GamepadState gamepad;
+};
+
+typedef DWORD (WINAPI *XInputGetStateFn)(DWORD userIndex, void* state);
 XInputGetStateFn g_realGetState = NULL;
 volatile LONG g_fakeXInputPacket = 0;
 
-DWORD WINAPI XInputGetStateDetour(DWORD index, XINPUT_STATE* state) {
+enum ActiveDevice { ActiveUnknown, ActivePad, ActiveKeyboard };
+ActiveDevice g_active = ActiveUnknown;
+DWORD g_lastPadActivity = 0;
+DWORD g_lastKbmActivity = 0;
+DWORD g_lastUiCacheTick = 0;
+bool g_padConnected = false;
+volatile LONG g_uiStateBits = 0;
+
+bool PadIsActive(const XInputState* state) {
+    const GamepadState& p = state->gamepad;
+    if (p.buttons != 0) {
+        return true;
+    }
+    if (p.leftTrigger > 30 || p.rightTrigger > 30) {
+        return true;
+    }
+    const int threshold = 8000;
+    return p.leftX > threshold || p.leftX < -threshold ||
+           p.leftY > threshold || p.leftY < -threshold ||
+           p.rightX > threshold || p.rightX < -threshold ||
+           p.rightY > threshold || p.rightY < -threshold;
+}
+
+/* Mouse or keyboard activity since the previous poll. The cursor is only
+   sampled while the game is foreground so an Alt+Tabbed pointer or another
+   window's typing never switches the game's input mode. */
+bool KeyboardOrMouseActive() {
+    static POINT lastCursor = { 0, 0 };
+    static bool haveCursor = false;
+    bool active = false;
+
+    POINT cursor;
+    if (GetCursorPos(&cursor)) {
+        if (!haveCursor) {
+            haveCursor = true;
+            lastCursor = cursor;
+        } else if (cursor.x != lastCursor.x || cursor.y != lastCursor.y) {
+            lastCursor = cursor;
+            active = true;
+        }
+    }
+
+    BYTE keys[256];
+    if (!active && GetKeyboardState(keys)) {
+        for (int vk = 1; vk < 256; ++vk) {
+            if (keys[vk] & 0x80) {
+                active = true;
+                break;
+            }
+        }
+    }
+    return active;
+}
+
+/* ---- live UE3 objects for the UI state bits -------------------------------
+   We only read three booleans from the running game:
+     PlayerInput.bUsingGamepad (MKInput)
+     UISceneClient.bRenderCursor (GameUISceneClient)
+     GameViewportClient.bDisplayingUIMouseCursor (MKReplayGameViewportClient)
+   The walk happens on the game thread inside the XInput poll and uses SEH so
+   a level load reallocating the object array cannot crash the game. The
+   render-thread caller only reads the cached bit field. */
+const uintptr_t kRvaGNames = 0x0202B954;
+const uintptr_t kRvaGObjObjects = 0x0202B984;
+
+bool ReadObjectName(const void* object, char* out, size_t outSize) {
+    if (!object || !g_mainBase || !out || outSize < 2) {
+        return false;
+    }
+    const unsigned char* objectBytes = (const unsigned char*)object;
+    const unsigned nameIndex = *(const unsigned*)(objectBytes + 0x28);
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaGNames);
+    const unsigned char* entries = *(const unsigned char* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || nameIndex >= count) {
+        return false;
+    }
+    const unsigned char* entry = *(const unsigned char* const*)(entries + nameIndex * 4);
+    if (!entry) {
+        return false;
+    }
+    const char* text = (const char*)(entry + 0x10);
+    size_t length = 0;
+    while (length + 1 < outSize) {
+        const char c = text[length];
+        if (c == '\0') {
+            break;
+        }
+        out[length++] = c;
+    }
+    out[length] = '\0';
+    return length > 0;
+}
+
+bool ClassChainContains(void* cls, void* root) {
+    for (int depth = 0; depth < 40 && cls; ++depth) {
+        if (cls == root) {
+            return true;
+        }
+        void* super = *(void* const*)((const unsigned char*)cls + 0x38);
+        if (!super || super == cls) {
+            break;
+        }
+        cls = super;
+    }
+    return false;
+}
+
+struct UiLookup {
+    void* mkInputClass;
+    void* uiSceneClientClass;
+    void* gameViewportClass;
+    void* mkInput;
+    void* uiSceneClient;
+    void* gameViewport;
+    int usingGamepadOff, usingGamepadMask;
+    int renderCursorOff, renderCursorMask;
+    int displayingCursorOff, displayingCursorMask;
+};
+
+UiLookup g_ui = { 0 };
+
+struct ObjectArrayView {
+    void** data;
+    unsigned count;
+};
+
+bool ReadObjectArray(ObjectArrayView* view) {
+    if (!view || !g_mainBase) {
+        return false;
+    }
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaGObjObjects);
+    view->data = *(void** const*)table;
+    view->count = *(const unsigned*)(table + 4);
+    return view->data && view->count > 0 && view->count < 2000000;
+}
+
+bool FindProperty(const void* cls, const char* name, int* outOffset, int* outMask) {
+    const unsigned char* cur = (const unsigned char*)cls;
+    for (int depth = 0; cur && depth < 40; ++depth) {
+        const unsigned char* field = *(const unsigned char* const*)(cur + 0x48);
+        for (int index = 0; field && index < 8192; ++index) {
+            char fieldName[128];
+            if (ReadObjectName(field, fieldName, sizeof(fieldName)) &&
+                strcmp(fieldName, name) == 0) {
+                if (outOffset) *outOffset = *(const int*)(field + 0x74);
+                if (outMask) *outMask = *(const int*)(field + 0x78);
+                return true;
+            }
+            field = *(const unsigned char* const*)(field + 0x3C);
+        }
+        cur = *(const unsigned char* const*)(cur + 0x38);
+    }
+    return false;
+}
+
+void* FindClassObject(const char* className) {
+    ObjectArrayView view = { 0, 0 };
+    if (!ReadObjectArray(&view)) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < view.count; ++i) {
+        void* obj = view.data[i];
+        if (!obj) continue;
+        void* cls = *(void* const*)((const unsigned char*)obj + 0x30);
+        if (!cls) continue;
+        char clsName[64];
+        if (!ReadObjectName(cls, clsName, sizeof(clsName))) continue;
+        if (strcmp(clsName, "Class") != 0) continue;
+        char name[128];
+        if (ReadObjectName(obj, name, sizeof(name)) &&
+            strcmp(name, className) == 0) {
+            return obj;
+        }
+    }
+    return NULL;
+}
+
+void* FindInstanceOf(void* classObject) {
+    if (!classObject) return NULL;
+    ObjectArrayView view = { 0, 0 };
+    if (!ReadObjectArray(&view)) return NULL;
+    for (unsigned i = 0; i < view.count; ++i) {
+        void* obj = view.data[i];
+        if (!obj) continue;
+        void* cls = *(void* const*)((const unsigned char*)obj + 0x30);
+        if (!cls || !ClassChainContains(cls, classObject)) continue;
+        char name[128];
+        if (!ReadObjectName(obj, name, sizeof(name))) continue;
+        if (strncmp(name, "Default__", 9) == 0) continue;
+        return obj;
+    }
+    return NULL;
+}
+
+bool InstanceValid(void* obj, void* classObject) {
+    if (!obj || !classObject) return false;
+    void* cls = *(void* const*)((const unsigned char*)obj + 0x30);
+    return cls && ClassChainContains(cls, classObject);
+}
+
+bool ReadBoolProperty(void* obj, int offset, int mask) {
+    if (!obj || offset <= 0 || mask == 0) return false;
+    const unsigned value = *(const unsigned*)((const unsigned char*)obj + offset);
+    return (value & (unsigned)mask) != 0;
+}
+
+void UpdateUiStateCache(DWORD now) {
+    if (!g_mainBase) {
+        return;
+    }
+    if (now - g_lastUiCacheTick < 40) {
+        return;
+    }
+    g_lastUiCacheTick = now;
+    LONG bits = 0;
+    if (g_active == ActiveKeyboard) bits |= EE_INPUT_UI_HOTSWAP_MOUSE;
+    if (g_active == ActivePad) bits |= EE_INPUT_UI_HOTSWAP_PAD;
+    if (g_settings.menuMouseEnabled) bits |= EE_INPUT_UI_MENU_MOUSE_ON;
+    if (g_padConnected) bits |= EE_INPUT_UI_PAD_CONNECTED;
+    if (GameIsForeground()) bits |= EE_INPUT_UI_FOREGROUND;
+    if (g_blockMask != 0) bits |= EE_INPUT_UI_BLOCKED;
+    __try {
+        if (!g_ui.mkInputClass) {
+            g_ui.mkInputClass = FindClassObject("MKInput");
+            if (g_ui.mkInputClass) {
+                FindProperty(g_ui.mkInputClass, "bUsingGamepad",
+                             &g_ui.usingGamepadOff, &g_ui.usingGamepadMask);
+            }
+        }
+        if (!g_ui.uiSceneClientClass) {
+            g_ui.uiSceneClientClass = FindClassObject("GameUISceneClient");
+            if (g_ui.uiSceneClientClass) {
+                FindProperty(g_ui.uiSceneClientClass, "bRenderCursor",
+                             &g_ui.renderCursorOff, &g_ui.renderCursorMask);
+            }
+        }
+        if (!g_ui.gameViewportClass) {
+            g_ui.gameViewportClass = FindClassObject("MKReplayGameViewportClient");
+            if (!g_ui.gameViewportClass) {
+                g_ui.gameViewportClass = FindClassObject("GameViewportClient");
+            }
+            if (g_ui.gameViewportClass) {
+                FindProperty(g_ui.gameViewportClass, "bDisplayingUIMouseCursor",
+                             &g_ui.displayingCursorOff, &g_ui.displayingCursorMask);
+            }
+        }
+        if (!InstanceValid(g_ui.mkInput, g_ui.mkInputClass)) {
+            g_ui.mkInput = FindInstanceOf(g_ui.mkInputClass);
+        }
+        if (!InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass)) {
+            g_ui.uiSceneClient = FindInstanceOf(g_ui.uiSceneClientClass);
+        }
+        if (!InstanceValid(g_ui.gameViewport, g_ui.gameViewportClass)) {
+            g_ui.gameViewport = FindInstanceOf(g_ui.gameViewportClass);
+        }
+        if (ReadBoolProperty(g_ui.mkInput, g_ui.usingGamepadOff,
+                             g_ui.usingGamepadMask)) {
+            bits |= EE_INPUT_UI_USING_GAMEPAD;
+        }
+        if (ReadBoolProperty(g_ui.uiSceneClient, g_ui.renderCursorOff,
+                             g_ui.renderCursorMask)) {
+            bits |= EE_INPUT_UI_RENDER_CURSOR;
+        }
+        if (ReadBoolProperty(g_ui.gameViewport, g_ui.displayingCursorOff,
+                             g_ui.displayingCursorMask)) {
+            bits |= EE_INPUT_UI_DISPLAYING_CURSOR;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ui.mkInput = NULL;
+        g_ui.uiSceneClient = NULL;
+        g_ui.gameViewport = NULL;
+    }
+    InterlockedExchange(&g_uiStateBits, bits);
+}
+
+/* ---- chord routing (Phase 3 Wave 1) --------------------------------------
+   Panel chord  : L3 + R3  (hidden from the game while both are held).
+   Debug camera : LB + RB  (LB/RB hidden; a synthetic L3 -> L3+R3 press sequence
+                  is fed to the game's own debug-camera chord so the built-in
+                  camera enters/leaves exactly as before).
+   Photo Mode   : View/Back + R3 (hidden from the game; hudgui takes the toggle
+                  request through EEInputTakePhotoChord). */
+bool g_lbRbChordHeld = false;
+bool g_backR3ChordHeld = false;
+volatile LONG g_photoChordCount = 0;
+bool g_debugInjectRequested = false;
+DWORD g_debugInjectStart = 0;
+
+void RequestDebugCameraToggle() {
+    g_debugInjectRequested = true;
+}
+
+DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     if (!g_realGetState) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    const DWORD result = g_realGetState(index, state);
-    if (result == ERROR_SUCCESS && state) {
-        if (g_blockMask != 0) {
+    const DWORD now = GetTickCount();
+    if (now - g_lastSettingsLoad >= 500) {
+        g_lastSettingsLoad = now;
+        LoadSettings();
+    }
+
+    DWORD result = g_realGetState(userIndex, state);
+    if (userIndex == 0) {
+        g_padConnected = (result == ERROR_SUCCESS);
+    }
+
+    const bool realConnected = (result == ERROR_SUCCESS && state != NULL);
+    const WORD realButtons = realConnected ? state->Gamepad.wButtons : 0;
+    const bool padActive = realConnected ?
+        PadIsActive((const XInputState*)state) : false;
+
+    if (g_blockMask != 0) {
+        if (realConnected) {
             memset(&state->Gamepad, 0, sizeof(state->Gamepad));
             state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
-        } else if ((state->Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
-                   (state->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
-            /* Hide the F10 panel chord (LB + RB) only. L3 + R3 (debug camera)
-               passes through unchanged. */
-            state->Gamepad.wButtons &=
-                (WORD)~(XINPUT_GAMEPAD_LEFT_SHOULDER |
-                        XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        }
+        UpdateUiStateCache(now);
+        return result;
+    }
+
+    UpdateUiStateCache(now);
+    if (!g_settings.menuMouseEnabled) {
+        g_active = ActiveUnknown;
+    } else if (userIndex == 0 && realConnected) {
+        /* Hotswap acts only while the UI scene is asking for the mouse cursor
+           (frontend, pause and other menus). In gameplay bRenderCursor is
+           false, so the controller is left completely alone. */
+        const LONG uiBits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+        const bool menuContext = (uiBits & EE_INPUT_UI_RENDER_CURSOR) != 0;
+        if (!menuContext) {
+            g_active = ActiveUnknown;
+        } else if (GameIsForeground()) {
+            const bool kbm = KeyboardOrMouseActive();
+            if (kbm) {
+                g_lastKbmActivity = now;
+            }
+            if (padActive) {
+                g_lastPadActivity = now;
+                if (g_active != ActivePad) {
+                    g_active = ActivePad;
+                    Log(EE_LEVEL_INFO, "input: hotswap: controller is active - "
+                        "reporting it connected");
+                }
+            } else if (g_lastKbmActivity != 0 &&
+                       g_lastKbmActivity >= g_lastPadActivity &&
+                       (g_active != ActivePad ||
+                        now - g_lastPadActivity > g_settings.padIdleMs)) {
+                if (g_active != ActiveKeyboard) {
+                    g_active = ActiveKeyboard;
+                    Log(EE_LEVEL_INFO, "input: hotswap: mouse/keyboard is active - "
+                        "reporting the controller as disconnected");
+                }
+            }
         }
     }
+    bool reportDisconnected = (g_active == ActiveKeyboard);
+
+    /* Chords are driven by the real device state only. */
+    bool debugInjectActive = false;
+    if (userIndex == 0 && g_debugInjectRequested) {
+        g_debugInjectStart = now ? now : 1;
+        g_debugInjectRequested = false;
+    }
+    if (userIndex == 0) {
+        const bool lbRb = realConnected &&
+            (realButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
+            (realButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        if (lbRb && !g_lbRbChordHeld) {
+            g_debugInjectStart = now ? now : 1;
+        }
+        g_lbRbChordHeld = lbRb;
+        if (g_debugInjectStart) {
+            if (now - g_debugInjectStart < 350) {
+                debugInjectActive = true;
+            } else {
+                g_debugInjectStart = 0;
+            }
+        }
+        const bool backR3 = realConnected &&
+            (realButtons & XINPUT_GAMEPAD_BACK) &&
+            (realButtons & XINPUT_GAMEPAD_RIGHT_THUMB);
+        if (backR3 && !g_backR3ChordHeld) {
+            InterlockedIncrement(&g_photoChordCount);
+        }
+        g_backR3ChordHeld = backR3;
+    }
+
+    if (debugInjectActive && state) {
+        /* Feed the game's own debug-camera chord: L3 first, then L3 + R3.
+           If no pad is physically connected, report a temporary connected
+           state for these few frames so the pad bindings still run. */
+        static DWORD syntheticPacket = 0;
+        if (result != ERROR_SUCCESS) {
+            memset(state, 0, sizeof(XINPUT_STATE));
+            result = ERROR_SUCCESS;
+        }
+        WORD buttons = state->Gamepad.wButtons;
+        buttons &= (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB |
+                           XINPUT_GAMEPAD_RIGHT_THUMB |
+                           XINPUT_GAMEPAD_LEFT_SHOULDER |
+                           XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        buttons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (now - g_debugInjectStart >= 90) {
+            buttons |= XINPUT_GAMEPAD_RIGHT_THUMB;
+        }
+        state->Gamepad.wButtons = buttons;
+        state->dwPacketNumber = (DWORD)InterlockedIncrement(&syntheticPacket);
+        UpdateUiStateCache(now);
+        return ERROR_SUCCESS;
+    }
+
+    if (reportDisconnected) {
+        UpdateUiStateCache(now);
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+
+    if (result == ERROR_SUCCESS && state) {
+        WORD buttons = state->Gamepad.wButtons;
+        if ((realButtons & XINPUT_GAMEPAD_LEFT_THUMB) &&
+            (realButtons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+            /* Hide the F10 panel chord (L3 + R3) from the game. */
+            buttons &= (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB |
+                               XINPUT_GAMEPAD_RIGHT_THUMB);
+        }
+        if ((realButtons & XINPUT_GAMEPAD_BACK) &&
+            (realButtons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+            /* Photo Mode toggle chord (View/Back + R3): consumed by the hub so
+               the game does not run the R3 cloud action. */
+            buttons &= (WORD)~(XINPUT_GAMEPAD_BACK |
+                               XINPUT_GAMEPAD_RIGHT_THUMB);
+        }
+        state->Gamepad.wButtons = buttons;
+    }
+    UpdateUiStateCache(now);
     return result;
 }
 
@@ -259,14 +816,37 @@ extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetRawState(
     return g_realGetState((DWORD)index, (XINPUT_STATE*)state);
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl EEInputGetUiState(void) {
+    return (unsigned)InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputReloadSettings(void) {
+    LoadSettings();
+    g_lastSettingsLoad = GetTickCount();
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputInjectDebugCamToggle(void) {
+    RequestDebugCameraToggle();
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoChord(void) {
+    return (unsigned)InterlockedExchange(&g_photoChordCount, 0);
+}
+
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
     const EELoaderApi* api) {
     if (!api || api->version < EE_LOADER_API_VERSION) {
         return 0;
     }
     g_api = api;
+    g_mainBase = (uintptr_t)GetModuleHandleA(NULL);
 
-    const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
+    const std::string directory = ModuleDirectory();
+    g_iniPath = directory.empty() ? std::string() : directory + "\\input.ini";
+    WriteDefaultIniIfMissing(g_iniPath);
+    LoadSettings();
+
+    const uintptr_t mainModule = g_mainBase;
 
     g_realDirectInput8Create = (DirectInput8CreateFn)hook::PatchIat(
         mainModule, "dinput8.dll", "DirectInput8Create",
@@ -285,8 +865,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
         Log(EE_LEVEL_WARN, "input: XInputGetState is not in the import table "
             "- the game will keep reading the gamepad during panel or photo capture");
     } else {
-        Log(EE_LEVEL_INFO, "input: XInputGetState hooked at %p; F10 chord LB+RB "
-            "hidden from the game, L3+R3 passes through to the debug camera",
+        Log(EE_LEVEL_INFO, "input: XInputGetState hooked at %p; panel chord L3+R3 "
+            "hidden, debug camera on LB+RB (synthesised L3+R3 chord)",
             (void*)g_realGetState);
     }
 
