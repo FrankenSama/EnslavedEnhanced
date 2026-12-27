@@ -2,56 +2,49 @@
 
 Quality-of-life plugin for **Enslaved: Odyssey to the West**
 
+## Two editions
+
+Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live beside `Enslaved.exe` and never modify the game's files on disk.
+
+| Edition | Version | Renderer | Status |
+|---|---|---|---|
+| **DXVK edition** | **0.8.0** | Native Direct3D 10 -> DXVK 3.2 x32 -> Vulkan | **Recommended** - active development, needs a Vulkan-capable GPU and driver. |
+| **DX9 edition** | 0.5.1 | Native Direct3D 9 (native D3D10 renderer also allowed, with the D3D10 HUD fix) | **Legacy** - zero-dependency fallback, no Vulkan or DXVK required. Stays available on `main`; no longer the focus of new features. |
+
+- **DXVK edition (recommended)** is what new players should install. It runs the game's native Direct3D 10 renderer through bundled, unmodified DXVK 3.2 x32 DLLs to Vulkan.
+- **DX9 edition (legacy)** is the original zero-dependency release (`0.5.1` on `main`). It runs the game's native Direct3D 9 renderer and needs no Vulkan or DXVK, making it the fallback for players without a Vulkan-capable GPU or who prefer the original renderer.
+
 ## What it does
 
+**TECHNICAL**
 - **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
 - **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, 15-tap high-quality motion blur, 32-tap rotated PCF shadows with PCSS soft shadows and shadow-mask denoise, SMAA 1x post-AA, GTAO ambient occlusion (works with MSAA Off/2x/4x/8x), Classic/Enhanced material lighting (skin wrap, foliage backlight, reshaded lighting) and specular AA, SSAA, native D3D10 MSAA, Texture LOD bias, 10-bit SDR output, higher quality water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
-- **Native D3D10 through DXVK 3.2 x32 (Vulkan)**: the DXVK edition bundles the unmodified DXVK 3.2 x32 DLLs and starts the game's native D3D10 renderer by default; a Vulkan-capable GPU and driver are required
+- **Native D3D10 through DXVK 3.2 x32 (Vulkan)**: the DXVK edition bundles DXVK 3.2 x32 DLLs and starts the game's native D3D10 renderer by default
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
 - **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Español, Français, Deutsch,
-  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski and Русский (automatic
-  Windows language detection or a selector on the Panel tab; panel only - the game's text and
-  subtitles are unchanged)
+  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski and Русский; panel only.
 - **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)
 - **Startup logos skip**
 - **Optional debug menu**
 
+**VISUALS**
+- GT7 tonemapper
+- High Quality Motion Blur
+- Percentage-Closr Soft Shadows
+- Anti-Aliasing (SSAA, MSAA, SMAA 1X)
+- Ground Truth Ambient Occlusion (GTAO)
+- Classic/Enhanced Material Lighting (Skin Wrap, Foliage Backlight, Reshaded Lighting) 
+- Specular Anti Aliasing
+- Texture & Model LOD bias
+- 10-bit SDR output
+- Higher Quality Water Reflections
+- foliage/Massive-LOD distance fixes
+
 ## Screenshots
-
-**DXVK edition - 4K before/after gallery (2026-12-26):** clean 4K captures of the native D3D10 -> DXVK 3.2 line. Full-resolution 3840x2160 frames are in [`assets/screenshots/4k/`](assets/screenshots/4k/), and the full gallery with captions and capture notes is in [`assets/screenshots/README.md`](assets/screenshots/README.md).
-
-**Overall look - enhancements off vs full stack (Chapter 3 forest):**
-
-![Overall before/after](assets/screenshots/04-before-after-overall.jpg)
-
-**D3D10 HUD fix - stock overbright HUD vs corrected HUD:**
-
-![D3D10 HUD fix before/after](assets/screenshots/05-before-after-hud-fix.jpg)
-
-**High-quality motion blur - off vs on while spinning the camera:**
-
-![Motion blur before/after](assets/screenshots/15-before-after-motion-blur.jpg)
-
-**Motion blur - stock engine shader (vanilla) vs the 15-tap replacement (matched camera spin):**
-
-![Motion blur vanilla vs enhanced](assets/screenshots/19-before-after-motion-blur-vanilla.jpg)
-
-Each comparison image is a plain side-by-side pair in the same style as the HUD/ultrawide GIFs below: two full 1920x1080 frames, with the small black corner label naming the difference (left = before/off/classic, right = after/on/enhanced). Each pair is also available as two separate 1920x1080 frames in [`assets/screenshots/individual/`](assets/screenshots/individual/). Close-up zoom-ins of the areas that actually change (SMAA, MSAA, GTAO, PCSS, material lighting, Skin wrap, Foliage backlight, Specular AA, Motion blur vanilla vs enhanced) are in [`assets/screenshots/zoom/`](assets/screenshots/zoom/) as side-by-side pairs and individual 1920x1080 crops. More comparisons: [SMAA 1x](assets/screenshots/06-before-after-smaa.jpg) | [Native D3D10 MSAA 4x](assets/screenshots/07-before-after-msaa.jpg) | [GTAO](assets/screenshots/08-before-after-gtao.jpg) | [GTAO with MSAA 4x](assets/screenshots/20-before-after-gtao-msaa.jpg) | [PCSS shadows](assets/screenshots/09-before-after-pcss.jpg) | [Material lighting](assets/screenshots/10-before-after-material-lighting.jpg) | [Skin wrap](assets/screenshots/11-before-after-skin-wrap.jpg) | [Foliage backlight](assets/screenshots/12-before-after-foliage-backlight.jpg) | [Reshaded lighting](assets/screenshots/13-before-after-reshaded-lighting.jpg) | [Specular AA](assets/screenshots/14-before-after-specular-aa.jpg) | [Water reflections](assets/screenshots/16-before-after-water-reflections.jpg)
-
-4K hero shots: [Chapter 3 forest](assets/screenshots/4k/hero-forest-chapter3.jpg) | [Chapter 5 overlook with HUD](assets/screenshots/4k/hero-overlook-chapter5-hud.jpg) | [Chapter 5 overlook, clean](assets/screenshots/4k/hero-overlook-chapter5-clean.jpg) | [Main menu](assets/screenshots/4k/hero-main-menu.jpg)
-
-**Settings panel (new Material lighting dropdowns and toggle-only PCSS/GTAO):**
-
-![Material lighting panel](assets/screenshots/17-panel-material-lighting.jpg)
-
-![PCSS and GTAO panel](assets/screenshots/18-panel-pcss-gtao.jpg)
-
-**Older screenshots (0.5.1 / 0.5.0 line):**
 
 **Settings panel:**
 
@@ -64,6 +57,30 @@ Each comparison image is a plain side-by-side pair in the same style as the HUD/
 **16:9 vs 21:9**
 
 ![Ultrawide comparison](assets/ultrawide-compare.gif)
+
+**GTAO (Ground Truth Ambient Occlusion) - off vs on**
+
+![GTAO comparison](assets/gtao-compare.gif)
+
+**MSAA 4x - off vs on**
+
+![MSAA 4x comparison](assets/msaa-4x-compare.gif)
+
+**Material Lighting - Classic vs Enhanced**
+
+![Material lighting comparison](assets/material-lighting-compare.gif)
+
+**PCSS (Percentage-Closer Soft Shadows) - off vs on**
+
+![PCSS comparison](assets/pcss-compare.gif)
+
+**Specular AA - Classic vs Toksvig**
+
+![Specular AA comparison](assets/specular-aa-compare.gif)
+
+**Motion Blur - off vs on**
+
+![Motion blur comparison](assets/motion-blur-compare.gif)
 
 ## Install
 
@@ -125,28 +142,12 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
   milliseconds is what matters, so turn off what you do not need.
 - The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
   `display.ini` instead.
-- The native Direct3D 10 renderer (`AllowD3D10=True` in your user `MonkeyEngine.ini`, or
-  `-d3d10`) is allowed and its overbright HUD is fixed by default (GitHub issue #1): the patch
-  composites the HUD/canvas pass and the depth-tested UI/hologram passes (Locator/command ring,
-  Trip Shop / Level Up wheel, menu holo overlays) in LDR so they keep their normal colours and
-  scene occlusion, while Chapter 3/5 scene smoke stays in the HDR target. Set
-  `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. Native D3D10 MSAA is
-  capped to 1x by default for smooth 4K performance; choose **Off / 2x / 4x / 8x** in the F10
-  **Visuals > Supersampling > Anti-aliasing > MSAA** row or set `[Display] D3D10MaxMsaa=1/2/4/8` in `display.ini`
-  (`0` = engine stock; applies on the next launch, requires `D3D10HudFix=1`). The DXVK loader
-  raises `MonkeyEngine.ini` `MaxMultisamples` to the requested cap when it is lower, so fresh
-  configs still honour the selection. GTAO works at every MSAA level (Off/2x/4x/8x): for MSAA
-  scenes the multisampled scene depth is resolved to a single-sample depth texture for the AO
-  passes and the AO shade is multiplied into the MSAA HDR target before the engine's colour
-  resolve. D3D9 runs never load D3D10/DXGI or install the D3D10
-  hooks. The D3D9-only display, panel and frame-cap features still apply only to the D3D9
-  renderer.
+- **Texture LOD bias**: 0 = the game's default. Negative values sharpen textures (-1 Recommended), but strong negative values (-2/-3) can shimmer or look grainy on distant textures during camera motion; SMAA softens some of it and SSAA reduces it further at a cost, while MSAA does not change texture aliasing.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
-- At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay
-  stretched. At 16:10 the main-menu capture keeps the 16:9-tuned framing and can read slightly
-  narrower.
+- At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay stretched; at 16:10 the main-menu capture keeps the 16:9-tuned framing and can read slightly narrower.
 - The Chapter 13 frame-cap guard is verified through the next two checkpoints.
+- The DXVK-only features above (MSAA above 1x, SMAA 1x, GTAO, PCSS, Classic/Enhanced material lighting dropdowns, the D3D10/DXVK visual stack and reversed-Z) are not part of the 0.5.1 DX9 package.
 
 ## Credits and licence
 
