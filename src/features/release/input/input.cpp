@@ -529,6 +529,7 @@ WORD g_photoPadPrevButtons = 0;
 WORD g_photoPadDirHeld = 0;   /* 1 = up, 2 = down */
 DWORD g_photoPadNextTick = 0;
 bool g_photoPadWasActive = false;
+DWORD g_photoVerticalTick = 0;
 bool g_debugInjectRequested = false;
 DWORD g_debugInjectStart = 0;
 int g_debugInjectChords = 1;
@@ -1091,6 +1092,110 @@ int DebugCameraModeFromCache() {
     return mode;
 }
 
+/* Photo Mode gamepad/keyboard movement for the game.
+   In Photo Mode the world is paused with the debug camera controller as the
+   pauser. Its pad sticks keep working, but the engine never delivers LT/RT
+   trigger movement or keyboard movement keys to the pausing controller, and
+   the debug camera's vertical aUp axis is ignored while paused. The hub
+   therefore rewrites the pad state the debug camera reads and drives height:
+   - real D-pad, A/B/X/Y and LB/RB are hidden (they drive Photo Mode FOV/mm,
+     reset, capture, grid and boost instead) and Y-held maps to B (MoreSpeed),
+   - WASD and arrow up/down mirror into the left stick, arrow left/right into
+     the right stick (look) and Shift adds B (boost) while the game window is
+     foreground,
+   - LT/RT (pad) and Q/E (keyboard) move the camera's POV height directly
+     (down/up, same base speed as the game's free camera, 3x with Shift or
+     Y boost held) because the engine's vertical axis does not run under the
+     Photo Mode pause. */
+void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
+    if (!state) return;
+    XINPUT_GAMEPAD* pad = &state->Gamepad;
+    const XINPUT_GAMEPAD before = *pad;
+    WORD buttons = pad->wButtons;
+    buttons &= (WORD)~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B |
+                       XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                       XINPUT_GAMEPAD_DPAD_UP |
+                       XINPUT_GAMEPAD_DPAD_DOWN |
+                       XINPUT_GAMEPAD_DPAD_LEFT |
+                       XINPUT_GAMEPAD_DPAD_RIGHT |
+                       XINPUT_GAMEPAD_LEFT_SHOULDER |
+                       XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    if (realButtons & XINPUT_GAMEPAD_Y) {
+        buttons |= XINPUT_GAMEPAD_B;   /* UUU-style Y = speed boost */
+    }
+    int vertical = 0;
+    if (pad->bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+        vertical = -1;                          /* LT = down */
+    }
+    if (pad->bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+        vertical = 1;                           /* RT = up */
+    }
+    pad->bLeftTrigger = 0;
+    pad->bRightTrigger = 0;
+    bool boost = (realButtons & XINPUT_GAMEPAD_Y) != 0;
+    if (GameIsForeground()) {
+        const bool kW = (GetAsyncKeyState('W') & 0x8000) != 0;
+        const bool kS = (GetAsyncKeyState('S') & 0x8000) != 0;
+        const bool kA = (GetAsyncKeyState('A') & 0x8000) != 0;
+        const bool kD = (GetAsyncKeyState('D') & 0x8000) != 0;
+        const bool kQ = (GetAsyncKeyState('Q') & 0x8000) != 0;
+        const bool kE = (GetAsyncKeyState('E') & 0x8000) != 0;
+        const bool kUp = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+        const bool kDown = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+        const bool kLeft = (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0;
+        const bool kRight = (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0;
+        const bool kShift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0 ||
+                            (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+        if (kW || kUp) {
+            pad->sThumbLY = 32767;
+        } else if (kS || kDown) {
+            pad->sThumbLY = -32768;
+        }
+        if (kD) {
+            pad->sThumbLX = 32767;
+        } else if (kA) {
+            pad->sThumbLX = -32768;
+        }
+        if (kRight) {
+            pad->sThumbRX = 32767;
+        } else if (kLeft) {
+            pad->sThumbRX = -32768;
+        }
+        if (kE) vertical = 1;                          /* E = up */
+        if (kQ) vertical = -1;                         /* Q = down */
+        if (kShift) {
+            boost = true;
+            buttons |= XINPUT_GAMEPAD_B;               /* Shift = faster */
+        }
+    }
+    pad->wButtons = buttons;
+    if (memcmp(&before, pad, sizeof(XINPUT_GAMEPAD)) != 0) {
+        /* Synthetic changes must look like a fresh packet to the engine's
+           XInput polling, otherwise button changes can be ignored. */
+        state->dwPacketNumber =
+            (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
+    }
+    /* Vertical movement while paused: under the Photo Mode pause the engine
+       does not apply the debug camera's aUp axis, so the hub shifts the
+       camera's POV height directly. Base speed matches the free camera
+       (~1000 units/s), tripled while boost (Shift / Y) is held. The POV
+       location is the debug camera's authoritative position (horizontal
+       stick movement integrates from it), so the offset sticks. */
+    const DWORD now = GetTickCount();
+    DWORD dt = now - g_photoVerticalTick;
+    g_photoVerticalTick = now;
+    if (vertical != 0 && g_photoFrozen && g_photoGame.cam) {
+        if (dt > 50) dt = 50;
+        const float step = 1000.0f * (boost ? 3.0f : 1.0f) *
+                           (float)dt * 0.001f;
+        __try {
+            float* z = (float*)((unsigned char*)g_photoGame.cam + 864 + 4 + 8);
+            *z += (float)vertical * step;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
 DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     if (!g_realGetState) {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -1292,6 +1397,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     if (userIndex == 0 && g_photoActive && state && result != ERROR_SUCCESS) {
         memset(state, 0, sizeof(XINPUT_STATE));
         state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
+        ApplyPhotoGamepadState(state, 0);
         UpdateUiStateCache(now);
         return ERROR_SUCCESS;
     }
@@ -1316,25 +1422,10 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             buttons &= (WORD)~(XINPUT_GAMEPAD_BACK |
                                XINPUT_GAMEPAD_RIGHT_THUMB);
         }
-        if (g_photoActive) {
-            /* Photo Mode owns these buttons: hide the game's debug-camera
-               utilities (A pickup/drop, X move pawn to camera, Y fracture
-               test, LB/RB move Trip/Pigsy to camera, B MoreSpeed, D-pad
-               movement) and feed Y-held in as B (speed boost), matching the
-               Unreal Engine Unlocker-style mapping. */
-            buttons &= (WORD)~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B |
-                               XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
-                               XINPUT_GAMEPAD_DPAD_UP |
-                               XINPUT_GAMEPAD_DPAD_DOWN |
-                               XINPUT_GAMEPAD_DPAD_LEFT |
-                               XINPUT_GAMEPAD_DPAD_RIGHT |
-                               XINPUT_GAMEPAD_LEFT_SHOULDER |
-                               XINPUT_GAMEPAD_RIGHT_SHOULDER);
-            if (realButtons & XINPUT_GAMEPAD_Y) {
-                buttons |= XINPUT_GAMEPAD_B;
-            }
-        }
         state->Gamepad.wButtons = buttons;
+        if (g_photoActive) {
+            ApplyPhotoGamepadState(state, realButtons);
+        }
     }
     UpdateUiStateCache(now);
     return result;
