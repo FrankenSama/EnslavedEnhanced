@@ -43,6 +43,7 @@ struct EEGTAOConstants {
     float c6[4];
     float c7[4];
     float c8[4];
+    float c9[4];   /* x reversed depth flag (1 = raw depth is 1 - deviceZ) */
 };
 
 struct D3D10GTAOState {
@@ -628,6 +629,10 @@ ID3D10ShaderResourceView* PrepareD3D10GTAODepthSRV(
                desc.Format == DXGI_FORMAT_R32_FLOAT ||
                desc.Format == DXGI_FORMAT_D32_FLOAT) {
         srvFmt = DXGI_FORMAT_R32_FLOAT;
+    } else if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+               desc.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+               desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+        srvFmt = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     } else if (desc.Format == DXGI_FORMAT_R16_TYPELESS ||
                desc.Format == DXGI_FORMAT_R16_UNORM ||
                desc.Format == DXGI_FORMAT_D16_UNORM) {
@@ -904,6 +909,7 @@ void RunD3D10GTAO(D3D10DeviceEntry* entry, ID3D10DepthStencilView* dsv) {
         memcpy(k.c7, reproj + 8, sizeof(k.c7));
         memcpy(k.c8, reproj + 12, sizeof(k.c8));
     }
+    k.c9[0] = g_d3d10ReverseDepthActive ? 1.0f : 0.0f;
 
     ID3D10Device* device = entry->device;
     g_inD3D10InternalCall = true;
@@ -1161,6 +1167,39 @@ void STDMETHODCALLTYPE D3D10ClearDepthStencilViewDetour(
     D3D10DeviceEntry* entry = FindD3D10Device(device);
     if (entry && !g_inD3D10InternalCall) {
         D3D10GTAOOnClear(entry, dsv, flags);
+        if ((flags & D3D10_CLEAR_DEPTH) != 0 && D3D10DsvIsReversed(dsv)) {
+            /* The engine clears the depth buffer before uploading the next
+               view's ViewProjection, so defer the depth part until the next
+               main/reflection VP upload decides the depth convention. The
+               stencil part clears immediately. */
+            UINT cw = 0, ch = 0;
+            DXGI_SAMPLE_DESC cs = { 1, 0 };
+            DescribeD3D10DSV(dsv, &cw, &ch, &cs);
+            const bool mainDepth = (entry->mainSceneDsv &&
+                                    dsv == entry->mainSceneDsv) ||
+                (cw && ch &&
+                 ((g_outputWidth && cw == g_outputWidth && ch == g_outputHeight) ||
+                  (g_d3d10SwapWidth && cw == g_d3d10SwapWidth &&
+                   ch == g_d3d10SwapHeight)));
+            if (mainDepth) {
+                entry->pendingDepthClear = true;
+                entry->pendingDepthClearDsv = dsv;
+                entry->pendingDepthClearDepth = depth;
+                entry->pendingDepthClearStencil = stencil;
+                if ((flags & D3D10_CLEAR_STENCIL) != 0) {
+                    ClearDepthStencilView10Fn realStencil =
+                        (entry && entry->clearDepthStencilView)
+                            ? entry->clearDepthStencilView
+                            : g_realD3D10ClearDepthStencilView;
+                    if (realStencil) {
+                        realStencil(device, dsv, D3D10_CLEAR_STENCIL, depth,
+                                    stencil);
+                    }
+                }
+                return;
+            }
+            depth = 1.0f - depth;
+        }
     }
     ClearDepthStencilView10Fn real = (entry && entry->clearDepthStencilView)
         ? entry->clearDepthStencilView : g_realD3D10ClearDepthStencilView;

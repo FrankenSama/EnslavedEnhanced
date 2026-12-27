@@ -185,6 +185,7 @@ struct Settings {
     bool     d3d10HudFix;            /* redirect the D3D10 HDR canvas pass to an LDR overlay */
     unsigned msaa;                   /* force this many samples on the swap chain; 0 = game's choice */
     int      d3d10MaxMsaa;           /* 1 = off (default), 2/4/8 = sample cap, 0 = engine stock */
+    bool     d3d10ReversedDepth;     /* 1 = reversed-Z + D32_FLOAT_S8X24 main depth */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
@@ -195,7 +196,7 @@ struct Settings {
    MassiveLodHighDetail=0 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
                         1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true, true,
-                        true, true, 0, 1 };
+                        true, true, 0, 1, false };
 bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
@@ -5503,6 +5504,8 @@ const char* kDefaultIni =
     "D3D10HudFix=1\r\n"
     "; Native D3D10 MSAA sample cap: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock; also in the F10 Visuals tab under Supersampling (next launch).\r\n"
     "D3D10MaxMsaa=1\r\n"
+    "; 1 = reversed-Z with 32-bit float main depth (fixes Z-fighting); 0 = stock depth (default).\r\n"
+    "D3D10ReversedDepth=0\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -5771,6 +5774,9 @@ void LoadSettings(const std::string& path) {
         g_settings.d3d10MaxMsaa = d3d10MaxMsaa;
     }
 
+    g_settings.d3d10ReversedDepth =
+        GetPrivateProfileIntA("Display", "D3D10ReversedDepth", 0, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -5912,6 +5918,15 @@ void LogSettings() {
         Log(EE_LEVEL_WARN, "display: D3D10MaxMsaa=%d is inactive while "
             "D3D10HudFix=0 (the D3D10 MSAA cap and overlays live in the HUD "
             "fix hook path)", g_settings.d3d10MaxMsaa);
+    }
+    Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: %s",
+        g_settings.d3d10ReversedDepth
+            ? "enabled (reversed-Z float main depth; D3D10ReversedDepth=1)"
+            : "disabled (stock depth; D3D10ReversedDepth=1 enables reversed-Z "
+              "float main depth)");
+    if (!g_settings.d3d10HudFix && g_settings.d3d10ReversedDepth) {
+        Log(EE_LEVEL_WARN, "display: D3D10ReversedDepth=1 is inactive while "
+            "D3D10HudFix=0 (reversed depth lives in the D3D10 hook layer)");
     }
 
     if (!g_settings.enabled) {

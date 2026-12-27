@@ -36,7 +36,7 @@ float4 ApplyMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     int2 dsize = max(int2(EE_GTAO2.xy), int2(1, 1));
     int2 asize = max(int2(EE_GTAO2.zw), int2(1, 1));
     int2 dip = clamp(ip, int2(0, 0), dsize - 1);
-    float dC = SceneDepthTex.Load(int3(dip, 0));
+    float dC = GTAODeviceZ(SceneDepthTex.Load(int3(dip, 0)));
     int debugMode = (int)(EE_GTAO1.z + 0.5);
 
     if (debugMode == 4)
@@ -123,10 +123,10 @@ float4 ApplyMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     int2 dpR = min(dip + int2(1, 0), dsize - 1);
     int2 dpU = max(dip - int2(0, 1), int2(0, 0));
     int2 dpD = min(dip + int2(0, 1), dsize - 1);
-    float dL = SceneDepthTex.Load(int3(dpL, 0));
-    float dR = SceneDepthTex.Load(int3(dpR, 0));
-    float dU = SceneDepthTex.Load(int3(dpU, 0));
-    float dD = SceneDepthTex.Load(int3(dpD, 0));
+    float dL = GTAODeviceZ(SceneDepthTex.Load(int3(dpL, 0)));
+    float dR = GTAODeviceZ(SceneDepthTex.Load(int3(dpR, 0)));
+    float dU = GTAODeviceZ(SceneDepthTex.Load(int3(dpU, 0)));
+    float dD = GTAODeviceZ(SceneDepthTex.Load(int3(dpD, 0)));
     bool farL = dL >= 0.9995, farR = dR >= 0.9995;
     bool farU = dU >= 0.9995, farD = dD >= 0.9995;
     float wL = farL ? 1e9 : GTAOApplyLinearize(dL);

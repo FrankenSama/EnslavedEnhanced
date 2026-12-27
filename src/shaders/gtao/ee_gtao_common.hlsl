@@ -36,7 +36,17 @@ cbuffer EEGTAOParams : register(b0)
     float4 EE_GTAOR1;
     float4 EE_GTAOR2;
     float4 EE_GTAOR3;
+    float4 EE_GTAO5;  /* x reversed depth flag: raw depth is 1 - deviceZ */
 };
+
+/* Reversed depth (F-326): the engine's ViewProjection stores
+   clip.z = w - z, so the hardware depth buffer holds 1 - deviceZ. Convert
+   back to the engine's standard deviceZ before the existing far tests and
+   linearization, leaving reprojection and the rest of the GTAO math as is. */
+float GTAODeviceZ(float raw)
+{
+    return (EE_GTAO5.x > 0.5) ? (1.0 - raw) : raw;
+}
 
 /* XeGTAO edge weights LRTB from view-space linear depths. spacingX/Y is the
    distance between the compared depth texels in full-res pixels (1 for

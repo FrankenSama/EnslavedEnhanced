@@ -284,11 +284,68 @@ RSSetState10Fn g_realD3D10RSSetState = NULL;
 /* Main-menu reflection material pixel shader (hash 92CC63D1) and its live
    frame offset, driven by hudscale's F10 "Frame up / down" slider. */
 ID3D10PixelShader* g_menuReflectPS = NULL;
+ID3D10PixelShader* g_occlusionDepthOrigPS = NULL;
+ID3D10PixelShader* g_occlusionDepthRevPS = NULL;
+ID3D10PixelShader* g_waterSurfacePS = NULL;
+ID3D10PixelShader* g_waterOpaquePS = NULL;
+ID3D10PixelShader* g_waterSurfaceRevPS = NULL;
+ID3D10PixelShader* g_waterOpaqueRevPS = NULL;
 float g_menuFrameWorldOffset = 0.0f;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 HWND g_d3d10SwapWindow = NULL;
 ID3D10Device* g_d3d10LiveDevice = NULL;   /* device that created the live swap chain */
+bool g_d3d10ReverseDepthActive = false;   /* main scene depth is reversed float */
+bool D3D10ReverseDepthRequested() {
+    static int on = -1;
+    if (on < 0) {
+        char v[16] = { 0 };
+        const DWORD n = GetEnvironmentVariableA("EE_REVERSED_DEPTH", v,
+                                                sizeof(v));
+        if (n > 0) {
+            on = v[0] != '0' ? 1 : 0; /* test override */
+        } else {
+            on = g_settings.d3d10ReversedDepth ? 1 : 0;
+        }
+    }
+    return on != 0;
+}
+/* Reversed flag for each DSV created through the device hook. Lookup is
+   newest-first so a released DSV address reused by a later DSV resolves to
+   the new view's classification. */
+struct D3D10DsvReverseRecord {
+    ID3D10DepthStencilView* dsv;
+    bool reversed;
+};
+const int kMaxD3D10DsvReverseRecords = 256;
+D3D10DsvReverseRecord g_d3d10DsvReverseRecords[kMaxD3D10DsvReverseRecords];
+int g_d3d10DsvReverseNext = 0;
+void RecordD3D10DsvReverse(ID3D10DepthStencilView* dsv, bool reversed) {
+    if (!dsv) {
+        return;
+    }
+    D3D10DsvReverseRecord& r = g_d3d10DsvReverseRecords[g_d3d10DsvReverseNext];
+    r.dsv = dsv;
+    r.reversed = reversed;
+    g_d3d10DsvReverseNext =
+        (g_d3d10DsvReverseNext + 1) % kMaxD3D10DsvReverseRecords;
+}
+bool D3D10DsvIsReversed(ID3D10DepthStencilView* dsv) {
+    if (!dsv || !g_d3d10ReverseDepthActive) {
+        return false;
+    }
+    for (int i = 0; i < kMaxD3D10DsvReverseRecords; ++i) {
+        int idx = g_d3d10DsvReverseNext - 1 - i;
+        if (idx < 0) {
+            idx += kMaxD3D10DsvReverseRecords;
+        }
+        const D3D10DsvReverseRecord& r = g_d3d10DsvReverseRecords[idx];
+        if (r.dsv == dsv) {
+            return r.reversed;
+        }
+    }
+    return false;
+}
 unsigned g_d3d10SwapWidth = 0;
 unsigned g_d3d10SwapHeight = 0;
 unsigned g_d3d10SwapCount = 0;
@@ -403,6 +460,16 @@ struct D3D10DeviceEntry {
        across rt_waterRef2. */
     bool waterReflectionView;
     bool loggedWaterReflectionClip;
+    float lastMainVpPvX;
+    float lastMainVpPvY;
+    bool lastMainVpPvValid;
+    /* Main scene depth clears are issued before the engine uploads the
+       view's ViewProjection, so the view's depth convention is decided from
+       that next camera VP upload (main reversed / reflection stock). */
+    bool pendingDepthClear;
+    ID3D10DepthStencilView* pendingDepthClearDsv;
+    float pendingDepthClearDepth;
+    UINT pendingDepthClearStencil;
     D3D10WaterClipRaster waterClipRasters[32];
     int waterClipRasterCount;
     /* Main scene depth/HDR tracking for GTAO (F-299): persistent across
@@ -417,6 +484,24 @@ struct D3D10DeviceEntry {
     UINT mainSceneDepthWidth;
     UINT mainSceneDepthHeight;
     bool mainSceneDepthDirty;
+    /* Reversed-Z + float depth (F-326): while a reversed depth DSV
+       is bound, depth tests, clear values and depth bias are mirrored and the
+       96-byte VSOffsetConstants ViewProjection uploads get their z column
+       replaced by w - z. Reversed DSVs are recorded at view creation. */
+    bool reversedDepthActive;
+    bool reversedDepthLogged;
+    bool depthTwinFailedLogged;
+    bool rasterTwinFailedLogged;
+    ID3D10DepthStencilState* currentDepthState;
+    UINT currentStencilRef;
+    bool currentDepthStateValid;
+    ID3D10RasterizerState* currentRasterState;
+    ID3D10DepthStencilState* depthTwinSrc[64];
+    ID3D10DepthStencilState* depthTwinDst[64];
+    int depthTwinCount;
+    ID3D10RasterizerState* rasterTwinSrc[64];
+    ID3D10RasterizerState* rasterTwinDst[64];
+    int rasterTwinCount;
 };
 bool g_d3d10InHudRedirect = false;
 int g_d3d10BlendLogs = 0;
@@ -582,6 +667,122 @@ void FillDefaultD3D10DepthDesc(D3D10_DEPTH_STENCIL_DESC* desc) {
     desc->FrontFace.StencilPassOp = D3D10_STENCIL_OP_KEEP;
     desc->FrontFace.StencilFunc = D3D10_COMPARISON_ALWAYS;
     desc->BackFace = desc->FrontFace;
+}
+
+void D3D10ReapplyReversedDepthStates(D3D10DeviceEntry* entry);
+ID3D10RasterizerState* D3D10ResolveRasterStateForPass(
+    D3D10DeviceEntry* entry, ID3D10RasterizerState* state);
+
+D3D10_COMPARISON_FUNC D3D10FlipCompareFunc(D3D10_COMPARISON_FUNC func) {
+    switch (func) {
+    case D3D10_COMPARISON_LESS:         return D3D10_COMPARISON_GREATER;
+    case D3D10_COMPARISON_GREATER:      return D3D10_COMPARISON_LESS;
+    case D3D10_COMPARISON_LESS_EQUAL:   return D3D10_COMPARISON_GREATER_EQUAL;
+    case D3D10_COMPARISON_GREATER_EQUAL:return D3D10_COMPARISON_LESS_EQUAL;
+    default:                            return func;
+    }
+}
+
+ID3D10DepthStencilState* D3D10GetFlippedDepthState(
+    D3D10DeviceEntry* entry, ID3D10DepthStencilState* source,
+    const D3D10_DEPTH_STENCIL_DESC* knownDesc) {
+    if (!entry || !entry->device) {
+        return source;
+    }
+    for (int i = 0; i < entry->depthTwinCount; ++i) {
+        if (entry->depthTwinSrc[i] == source) {
+            return entry->depthTwinDst[i];
+        }
+    }
+    if (entry->depthTwinCount >=
+        (int)(sizeof(entry->depthTwinSrc) / sizeof(entry->depthTwinSrc[0]))) {
+        return source;
+    }
+    D3D10_DEPTH_STENCIL_DESC desc;
+    if (knownDesc) {
+        desc = *knownDesc;
+    } else if (source) {
+        ZeroMemory(&desc, sizeof(desc));
+        source->GetDesc(&desc);
+    } else {
+        FillDefaultD3D10DepthDesc(&desc);
+    }
+    desc.DepthFunc = D3D10FlipCompareFunc(desc.DepthFunc);
+    ID3D10DepthStencilState* twin = NULL;
+    const HRESULT hr = entry->device->CreateDepthStencilState(&desc, &twin);
+    if (FAILED(hr) || !twin) {
+        if (!entry->depthTwinFailedLogged) {
+            entry->depthTwinFailedLogged = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: mirrored "
+                "depth-stencil state creation failed hr=0x%08X; using the "
+                "engine state", (unsigned)hr);
+        }
+        return source;
+    }
+    const int slot = entry->depthTwinCount++;
+    entry->depthTwinSrc[slot] = source;
+    entry->depthTwinDst[slot] = twin;
+    return twin;
+}
+
+ID3D10RasterizerState* D3D10GetFlippedRasterState(
+    D3D10DeviceEntry* entry, ID3D10RasterizerState* source) {
+    if (!entry || !entry->device || !source ||
+        !entry->createRasterizerState) {
+        return source;
+    }
+    for (int i = 0; i < entry->rasterTwinCount; ++i) {
+        if (entry->rasterTwinSrc[i] == source) {
+            return entry->rasterTwinDst[i];
+        }
+    }
+    if (entry->rasterTwinCount >=
+        (int)(sizeof(entry->rasterTwinSrc) / sizeof(entry->rasterTwinSrc[0]))) {
+        return source;
+    }
+    D3D10_RASTERIZER_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    source->GetDesc(&desc);
+    desc.DepthBias = -desc.DepthBias;
+    desc.SlopeScaledDepthBias = -desc.SlopeScaledDepthBias;
+    ID3D10RasterizerState* twin = NULL;
+    const HRESULT hr =
+        entry->createRasterizerState(entry->device, &desc, &twin);
+    if (FAILED(hr) || !twin) {
+        if (!entry->rasterTwinFailedLogged) {
+            entry->rasterTwinFailedLogged = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: mirrored "
+                "rasterizer state creation failed hr=0x%08X; using the "
+                "engine state", (unsigned)hr);
+        }
+        return source;
+    }
+    const int slot = entry->rasterTwinCount++;
+    entry->rasterTwinSrc[slot] = source;
+    entry->rasterTwinDst[slot] = twin;
+    return twin;
+}
+
+void D3D10ApplyReversedTargetState(D3D10DeviceEntry* entry,
+                                   ID3D10DepthStencilView* dsv) {
+    if (!entry) {
+        return;
+    }
+    /* The mirrored water-reflection capture view keeps stock depth
+       conventions (negative-determinant projection, stock clears and
+       depth states) while sharing the main depth target, so leave the
+       reversed state off while that view renders. */
+    const bool want = D3D10DsvIsReversed(dsv) && !entry->waterReflectionView;
+    if (want == entry->reversedDepthActive) {
+        return;
+    }
+    entry->reversedDepthActive = want;
+    if (!entry->reversedDepthLogged) {
+        entry->reversedDepthLogged = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: %s",
+            want ? "enabled" : "disabled");
+    }
+    D3D10ReapplyReversedDepthStates(entry);
 }
 
 /* The engine's 3D/hologram UI passes draw with depth test on, depth write
@@ -1834,6 +2035,7 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
                         width, height);
                 }
                 entry->omSetRenderTargets(device, 1, &overlay.rtv, NULL);
+                D3D10ApplyReversedTargetState(entry, NULL);
                 return;
             }
         }
@@ -1845,6 +2047,7 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
     g_d3d10InHudRedirect = false;
     RecordD3D10EngineTarget(entry, numViews, renderTargets, depthStencil);
     entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
+    D3D10ApplyReversedTargetState(entry, depthStencil);
 }
 
 void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
@@ -1919,8 +2122,17 @@ void STDMETHODCALLTYPE D3D10OMSetDepthStencilStateDetour(
         }
         entry->trackedDepthValid = true;
         entry->passDepthSet = true;
+        entry->currentDepthState = depthState;
+        entry->currentStencilRef = stencilRef;
+        entry->currentDepthStateValid = true;
     }
-    entry->omSetDepthStencilState(device, depthState, stencilRef);
+    if (entry->reversedDepthActive && !g_inD3D10InternalCall) {
+        ID3D10DepthStencilState* bound = D3D10GetFlippedDepthState(
+            entry, depthState, &entry->trackedDepthDesc);
+        entry->omSetDepthStencilState(device, bound, stencilRef);
+    } else {
+        entry->omSetDepthStencilState(device, depthState, stencilRef);
+    }
     if (!g_inD3D10InternalCall) {
         UpdateD3D10HoloRedirect(entry);
     }
@@ -2486,6 +2698,7 @@ void ReleaseD3D10SwapChainReferences(IDXGISwapChain* swapChain) {
         if (live && entry->omSetRenderTargets) {
             entry->omSetRenderTargets(entry->device, 0, NULL, NULL);
         }
+        entry->reversedDepthActive = false;
     }
     if (liveDevice) {
         liveDevice->Release();
@@ -3531,6 +3744,9 @@ bool D3D10DepthTypelessToTyped(DXGI_FORMAT format, DXGI_FORMAT* typed) {
     case DXGI_FORMAT_R32_TYPELESS:
         *typed = DXGI_FORMAT_D32_FLOAT;
         return true;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        *typed = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        return true;
     case DXGI_FORMAT_R16_TYPELESS:
         *typed = DXGI_FORMAT_D16_UNORM;
         return true;
@@ -3550,12 +3766,26 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
     }
     D3D10_TEXTURE2D_DESC adjusted;
     const D3D10_TEXTURE2D_DESC* use = desc;
+    bool mainReversedDepth = false;
     if (desc && (desc->BindFlags & D3D10_BIND_DEPTH_STENCIL) != 0) {
+        if (D3D10ReverseDepthRequested() && desc->Usage == D3D10_USAGE_DEFAULT &&
+            desc->Width != desc->Height && desc->Height >= 64) {
+            const bool matchesOutput = g_outputWidth && g_outputHeight &&
+                desc->Width == g_outputWidth && desc->Height == g_outputHeight;
+            const bool matchesSwap = g_d3d10SwapWidth && g_d3d10SwapHeight &&
+                desc->Width == g_d3d10SwapWidth &&
+                desc->Height == g_d3d10SwapHeight;
+            mainReversedDepth = matchesOutput || matchesSwap;
+        }
         DXGI_FORMAT typeless = DXGI_FORMAT_UNKNOWN;
         bool changed = false;
         adjusted = *desc;
         if (D3D10DepthTypedToTypeless(desc->Format, &typeless)) {
             adjusted.Format = typeless;
+            changed = true;
+        }
+        if (mainReversedDepth) {
+            adjusted.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
             changed = true;
         }
         /* DXVK rejects shader-resource views on depth textures that were not
@@ -3564,6 +3794,7 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
            F-322 MSAA depth-resolve pass at 2x/4x/8x). */
         if ((adjusted.Format == DXGI_FORMAT_R24G8_TYPELESS ||
              adjusted.Format == DXGI_FORMAT_R32_TYPELESS ||
+             adjusted.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
              adjusted.Format == DXGI_FORMAT_R16_TYPELESS) &&
             (adjusted.BindFlags & D3D10_BIND_SHADER_RESOURCE) == 0) {
             adjusted.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
@@ -3580,6 +3811,13 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
                     (int)adjusted.Format, desc->BindFlags, adjusted.BindFlags,
                     desc->Width, desc->Height, desc->SampleDesc.Count);
             }
+            if (mainReversedDepth) {
+                Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: main scene "
+                    "depth %d -> %d (R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT) "
+                    "at %ux%u %ux MSAA", (int)desc->Format,
+                    (int)adjusted.Format, desc->Width, desc->Height,
+                    desc->SampleDesc.Count);
+            }
         }
     }
     HRESULT result = real(device, use, data, texture);
@@ -3587,6 +3825,15 @@ HRESULT STDMETHODCALLTYPE D3D10CreateTexture2DDetour(
         /* Native D3D10.0 rejects shader-readable multisampled depth; give the
            engine the texture it asked for and let GTAO skip it. */
         result = real(device, desc, data, texture);
+        if (mainReversedDepth) {
+            g_d3d10ReverseDepthActive = false;
+            Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: float depth "
+                "creation failed (hr=0x%08X); reversed depth disabled",
+                (unsigned)result);
+        }
+    }
+    if (SUCCEEDED(result) && mainReversedDepth) {
+        g_d3d10ReverseDepthActive = true;
     }
     return result;
 }
@@ -3603,33 +3850,54 @@ HRESULT STDMETHODCALLTYPE D3D10CreateDepthStencilViewDetour(
     }
     D3D10_DEPTH_STENCIL_VIEW_DESC adjusted;
     const D3D10_DEPTH_STENCIL_VIEW_DESC* use = desc;
-    if (resource && !g_inD3D10InternalCall) {
+    D3D10_TEXTURE2D_DESC td;
+    ZeroMemory(&td, sizeof(td));
+    bool haveTd = false;
+    bool reversedDsv = false;
+    if (resource) {
         ID3D10Texture2D* tex = NULL;
         if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D10Texture2D),
                                                (void**)&tex)) && tex) {
-            D3D10_TEXTURE2D_DESC td;
-            ZeroMemory(&td, sizeof(td));
             tex->GetDesc(&td);
             tex->Release();
-            DXGI_FORMAT typed = DXGI_FORMAT_UNKNOWN;
-            if (D3D10DepthTypelessToTyped(td.Format, &typed)) {
-                if (!desc) {
-                    ZeroMemory(&adjusted, sizeof(adjusted));
-                    adjusted.Format = typed;
-                    adjusted.ViewDimension = (td.SampleDesc.Count > 1)
-                        ? D3D10_DSV_DIMENSION_TEXTURE2DMS
-                        : D3D10_DSV_DIMENSION_TEXTURE2D;
-                    use = &adjusted;
-                } else if (desc->Format == DXGI_FORMAT_UNKNOWN ||
-                           desc->Format == td.Format) {
-                    adjusted = *desc;
-                    adjusted.Format = typed;
-                    use = &adjusted;
-                }
+            haveTd = true;
+        }
+    }
+    if (haveTd && !g_inD3D10InternalCall) {
+        DXGI_FORMAT typed = DXGI_FORMAT_UNKNOWN;
+        if (D3D10DepthTypelessToTyped(td.Format, &typed)) {
+            if (!desc) {
+                ZeroMemory(&adjusted, sizeof(adjusted));
+                adjusted.Format = typed;
+                adjusted.ViewDimension = (td.SampleDesc.Count > 1)
+                    ? D3D10_DSV_DIMENSION_TEXTURE2DMS
+                    : D3D10_DSV_DIMENSION_TEXTURE2D;
+                use = &adjusted;
+            } else if (desc->Format == DXGI_FORMAT_UNKNOWN ||
+                       desc->Format == td.Format ||
+                       (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS &&
+                        (desc->Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                         desc->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT))) {
+                adjusted = *desc;
+                adjusted.Format = typed;
+                use = &adjusted;
+            }
+        }
+        if (g_d3d10ReverseDepthActive) {
+            if (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS) {
+                reversedDsv = true;
+            } else if (td.Width != td.Height && td.Height >= 64) {
+                /* Scene-capture DSV (half-size 16:9) shares the main view
+                   projection; shadow maps are square or thin slices. */
+                reversedDsv = true;
             }
         }
     }
-    return real(device, resource, use, view);
+    const HRESULT hr = real(device, resource, use, view);
+    if (SUCCEEDED(hr) && view && *view && haveTd && !g_inD3D10InternalCall) {
+        RecordD3D10DsvReverse(*view, reversedDsv);
+    }
+    return hr;
 }
 
 /* ---- water-reflection near-plane clip fix (F-290) ------------------------
@@ -3697,16 +3965,12 @@ ID3D10RasterizerState* D3D10GetWaterClipRasterizer(
     return twin;
 }
 
-void STDMETHODCALLTYPE D3D10RSSetStateDetour(
-    ID3D10Device* device, ID3D10RasterizerState* rasterizerState) {
-    D3D10DeviceEntry* entry = FindD3D10Device(device);
-    RSSetState10Fn real = (entry && entry->rsSetState)
-        ? entry->rsSetState : g_realD3D10RSSetState;
-    if (!real) {
-        return;
+ID3D10RasterizerState* D3D10ResolveRasterStateForPass(
+    D3D10DeviceEntry* entry, ID3D10RasterizerState* rasterizerState) {
+    if (!entry || !rasterizerState) {
+        return rasterizerState;
     }
-    if (entry && entry->waterReflectionView && !g_inD3D10InternalCall &&
-        rasterizerState) {
+    if (entry->waterReflectionView && !g_inD3D10InternalCall) {
         ID3D10RasterizerState* clipped =
             D3D10GetWaterClipRasterizer(entry, rasterizerState);
         if (clipped) {
@@ -3719,6 +3983,44 @@ void STDMETHODCALLTYPE D3D10RSSetStateDetour(
             }
         }
     }
+    if (entry->reversedDepthActive && !g_inD3D10InternalCall) {
+        rasterizerState =
+            D3D10GetFlippedRasterState(entry, rasterizerState);
+    }
+    return rasterizerState;
+}
+
+void D3D10ReapplyReversedDepthStates(D3D10DeviceEntry* entry) {
+    if (!entry || !entry->device || g_inD3D10InternalCall) {
+        return;
+    }
+    if (entry->currentDepthStateValid && entry->omSetDepthStencilState) {
+        ID3D10DepthStencilState* state = entry->currentDepthState;
+        if (entry->reversedDepthActive) {
+            state = D3D10GetFlippedDepthState(entry, state, NULL);
+        }
+        entry->omSetDepthStencilState(entry->device, state,
+                                      entry->currentStencilRef);
+    }
+    if (entry->currentRasterState && entry->rsSetState) {
+        ID3D10RasterizerState* state = D3D10ResolveRasterStateForPass(
+            entry, entry->currentRasterState);
+        entry->rsSetState(entry->device, state);
+    }
+}
+
+void STDMETHODCALLTYPE D3D10RSSetStateDetour(
+    ID3D10Device* device, ID3D10RasterizerState* rasterizerState) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    RSSetState10Fn real = (entry && entry->rsSetState)
+        ? entry->rsSetState : g_realD3D10RSSetState;
+    if (!real) {
+        return;
+    }
+    if (entry && !g_inD3D10InternalCall) {
+        entry->currentRasterState = rasterizerState;
+        rasterizerState = D3D10ResolveRasterStateForPass(entry, rasterizerState);
+    }
     real(device, rasterizerState);
 }
 
@@ -3729,8 +4031,59 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
     D3D10DeviceEntry* entry = FindD3D10Device(device);
     UpdateSubresource10Fn real = (entry && entry->updateSubresource)
         ? entry->updateSubresource : g_realD3D10UpdateSubresource;
+    /* The engine uploads the 96-byte VSOffsetConstants buffer with both
+       pitches set to its byte width (96); texture rows carry a depth pitch of
+       0, so this also guarantees 96 readable bytes at srcData. When reversed
+       depth is active, main-view VPs are uploaded with clip.z = w - z (the
+       z column becomes w column minus z column); the original matrix is
+       still what GTAO reprojection/linearA/linearB use. */
+    const void* uploadData = srcData;
+    float cb[24];
+    bool vpLayout = false;
+    int vpSign = 0;
+    bool reflectionVp = false;
+    if (entry && !g_inD3D10InternalCall && srcData &&
+        srcRowPitch == 96 && (srcDepthPitch == 96 || srcDepthPitch == 0)) {
+        memcpy(cb, srcData, sizeof(cb));
+        /* VSOffsetConstants: 4x4 ViewProjectionMatrix, padding, then
+           PreViewTranslation (x, y, z, 1). Only that layout is inspected. */
+        if (cb[16] == 0.0f && cb[17] == 0.0f && cb[18] == 0.0f &&
+            cb[19] == 1.0f && cb[23] == 1.0f) {
+            vpLayout = true;
+            const float det = D3D10MatrixDet4(cb);
+            if (det > 1e-6f) {
+                vpSign = 1;
+            } else if (det < -1e-6f) {
+                vpSign = -1;
+                /* The mirrored water-reflection capture VP shares the main
+                   view's PreViewTranslation X/Y (the mirror plane is
+                   near-horizontal, so Y can tilt by a fraction of a unit)
+                   and differs in Z; other negative-determinant 96-byte
+                   matrices (screen-space quad transforms) have a tiny
+                   determinant and unrelated translation. */
+                if (entry->lastMainVpPvValid && det < -100.0f) {
+                    const float dx = cb[20] - entry->lastMainVpPvX;
+                    const float dy = cb[21] - entry->lastMainVpPvY;
+                    reflectionVp = dx > -8.0f && dx < 8.0f &&
+                                   dy > -8.0f && dy < 8.0f;
+                }
+            }
+            /* Reverse clip z for the main view only; the mirrored water
+               reflection capture view keeps stock depth math. */
+            if (vpSign > 0 && g_d3d10ReverseDepthActive &&
+                D3D10ReverseDepthRequested()) {
+                float reversed[24];
+                memcpy(reversed, cb, sizeof(reversed));
+                reversed[2] = cb[3] - cb[2];
+                reversed[6] = cb[7] - cb[6];
+                reversed[10] = cb[11] - cb[10];
+                reversed[14] = cb[15] - cb[14];
+                uploadData = reversed;
+            }
+        }
+    }
     if (real) {
-        real(device, dst, dstSubresource, box, srcData, srcRowPitch,
+        real(device, dst, dstSubresource, box, uploadData, srcRowPitch,
              srcDepthPitch);
     }
     if (dst && srcData && g_menuCbShadow.valid &&
@@ -3751,23 +4104,54 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
             memcpy(g_menuCbShadow.data, srcData, g_menuCbShadow.bytes);
         }
     }
-    /* The engine uploads the 96-byte VSOffsetConstants buffer with both
-       pitches set to its byte width (96); texture rows carry a depth pitch of
-       0, so this also guarantees 96 readable bytes at srcData. */
-    if (entry && !g_inD3D10InternalCall && srcData &&
-        srcRowPitch == 96 && (srcDepthPitch == 96 || srcDepthPitch == 0)) {
-        float cb[24];
-        memcpy(cb, srcData, sizeof(cb));
-        /* VSOffsetConstants: 4x4 ViewProjectionMatrix, padding, then
-           PreViewTranslation (x, y, z, 1). Only that layout is inspected. */
-        if (cb[16] == 0.0f && cb[17] == 0.0f && cb[18] == 0.0f &&
-            cb[19] == 1.0f && cb[23] == 1.0f) {
-            const float det = D3D10MatrixDet4(cb);
-            if (det > 1e-6f) {
-                entry->waterReflectionView = false;
-                D3D10GTAOOnViewProj(cb);
-            } else if (det < -1e-6f) {
-                entry->waterReflectionView = true;
+    if (vpLayout) {
+        const bool wasReflectionView = entry->waterReflectionView;
+        if (vpSign > 0) {
+            entry->waterReflectionView = false;
+            entry->lastMainVpPvX = cb[20];
+            entry->lastMainVpPvY = cb[21];
+            entry->lastMainVpPvValid = true;
+            D3D10GTAOOnViewProj(cb);
+        } else if (vpSign < 0) {
+            entry->waterReflectionView = reflectionVp;
+        }
+        /* The engine clears the depth buffer before uploading the next view's
+           VP; the deferred clear runs on the next main or reflection VP
+           upload with that view's depth convention. */
+        if ((vpSign > 0 || reflectionVp) && entry->pendingDepthClear) {
+            ID3D10DepthStencilView* pdsv = entry->pendingDepthClearDsv;
+            const float baseDepth = entry->pendingDepthClearDepth;
+            const UINT stencilValue = entry->pendingDepthClearStencil;
+            entry->pendingDepthClear = false;
+            entry->pendingDepthClearDsv = NULL;
+            if (pdsv && entry->clearDepthStencilView) {
+                const float clearDepth = vpSign > 0 ? 1.0f - baseDepth
+                                                    : baseDepth;
+                entry->clearDepthStencilView(entry->device, pdsv,
+                    D3D10_CLEAR_DEPTH, clearDepth, stencilValue);
+            }
+        }
+        if (entry->waterReflectionView != wasReflectionView) {
+            D3D10ApplyReversedTargetState(entry, entry->engineDsv);
+            if (entry->psSetShader && g_occlusionDepthOrigPS &&
+                g_occlusionDepthRevPS &&
+                entry->currentPixelShader == g_occlusionDepthOrigPS) {
+                entry->psSetShader(entry->device,
+                    entry->waterReflectionView
+                        ? g_occlusionDepthOrigPS : g_occlusionDepthRevPS);
+            }
+            if (entry->psSetShader && entry->currentPixelShader) {
+                if (entry->currentPixelShader == g_waterSurfacePS &&
+                    g_waterSurfaceRevPS) {
+                    entry->psSetShader(entry->device,
+                        entry->waterReflectionView
+                            ? g_waterSurfacePS : g_waterSurfaceRevPS);
+                } else if (entry->currentPixelShader == g_waterOpaquePS &&
+                           g_waterOpaqueRevPS) {
+                    entry->psSetShader(entry->device,
+                        entry->waterReflectionView
+                            ? g_waterOpaquePS : g_waterOpaqueRevPS);
+                }
             }
         }
     }
@@ -3806,7 +4190,6 @@ void* g_d3d10PrevPSSetSamplers = NULL;
 void* g_d3d10PrevVSSetSamplers = NULL;
 void* g_d3d10PrevGSSetSamplers = NULL;
 void* g_d3d10PrevRelease = NULL;
-
 ULONG STDMETHODCALLTYPE D3D10ReleaseDetour(ID3D10Device* device) {
     D3D10DeviceEntry* entry = FindD3D10Device(device);
     Release10Fn real = (entry && entry->release)

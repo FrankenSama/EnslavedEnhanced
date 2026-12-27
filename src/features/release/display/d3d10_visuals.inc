@@ -13,6 +13,9 @@
    the original DXBC containers there for offline analysis (a development aid;
    it writes nothing unless the environment variable is set). */
 
+#include "d3d10_revdepth_data.inc"
+#include "d3d10_waterfix_data.inc"
+
 unsigned HashD3D10Shader(const void* data, SIZE_T length) {
     const unsigned char* bytes = (const unsigned char*)data;
     unsigned hash = 2166136261u;
@@ -501,7 +504,25 @@ void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
         real(device, shader);
         return;
     }
-    real(device, shader);
+    /* Reversed depth: the occlusion-depth downsample shader writes reversed
+       depth in the main view and stock depth in the mirrored reflection
+       capture view (the view can change without the engine rebinding the
+       shader, so UpdateSubresource re-binds it on view changes too). */
+    if (shader && shader == g_occlusionDepthOrigPS && g_occlusionDepthRevPS) {
+        if (entry && entry->waterReflectionView) {
+            real(device, g_occlusionDepthOrigPS);
+        } else {
+            real(device, g_occlusionDepthRevPS);
+        }
+    } else if (shader && shader == g_waterSurfacePS && g_waterSurfaceRevPS) {
+        real(device, (entry && entry->waterReflectionView)
+            ? g_waterSurfacePS : g_waterSurfaceRevPS);
+    } else if (shader && shader == g_waterOpaquePS && g_waterOpaqueRevPS) {
+        real(device, (entry && entry->waterReflectionView)
+            ? g_waterOpaquePS : g_waterOpaqueRevPS);
+    } else {
+        real(device, shader);
+    }
     if (!entry) {
         return;
     }
@@ -615,6 +636,33 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
         return E_FAIL;
     }
     const unsigned hash = HashD3D10Shader(bytecode, length);
+    /* Reversed-Z: the engine fills its half-res occlusion-query depth target
+       with DownsampleDepthPixelShader (EC8025A5) using stock device depth.
+       Keep the original shader for the standard-depth reflection capture
+       view and create a 1 - depth twin for the reversed main view. */
+    if (bytecode && length && hash == 0xEC8025A5u &&
+        g_d3d10ReverseDepthActive && D3D10ReverseDepthRequested()) {
+        HRESULT origHr = real(device, bytecode, length, shader);
+        if (SUCCEEDED(origHr) && shader && *shader) {
+            g_occlusionDepthOrigPS = *shader;
+            ID3D10PixelShader* rev = NULL;
+            const HRESULT revHr = real(
+                device, kD3D10ReversedDownsampleDepthPS,
+                sizeof(kD3D10ReversedDownsampleDepthPS), &rev);
+            if (SUCCEEDED(revHr) && rev) {
+                g_occlusionDepthRevPS = rev;
+                Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: occlusion "
+                    "depth shader EC8025A5 uses a 1 - depth twin in the main "
+                    "view and the stock shader in the reflection view");
+            } else {
+                Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: occlusion "
+                    "depth twin creation failed hr=0x%08X; occlusion depth "
+                    "stays stock", (unsigned)revHr);
+            }
+            LogD3D10ShaderCreated("ps", hash, bytecode, length, *shader, false);
+        }
+        return origHr;
+    }
     std::vector<char> replacement;
     bool hasReplacement =
         bytecode && length && FindD3D10ShaderReplacement("ps", hash,
@@ -644,6 +692,38 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
         }
         LogD3D10ShaderCreated("ps", hash, bytecode, length,
                               shader ? (void*)*shader : NULL, hasReplacement);
+        if (hash == 0x48E4EA97u && shader && *shader) {
+            g_waterSurfacePS = *shader;
+            if (g_d3d10ReverseDepthActive && D3D10ReverseDepthRequested()) {
+                if (FAILED(real(device, kD3D10WaterTransRevPS,
+                                sizeof(kD3D10WaterTransRevPS),
+                                &g_waterSurfaceRevPS)) || !g_waterSurfaceRevPS) {
+                    g_waterSurfaceRevPS = NULL;
+                    Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: water "
+                        "reflection pixel shader clone failed; water stays stock");
+                } else {
+                    Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: water "
+                        "reflection pixel shader 48E4EA97 uses a distance-fade "
+                        "clone in the main view");
+                }
+            }
+        }
+        if (hash == 0x7FBA0D9Au && shader && *shader) {
+            g_waterOpaquePS = *shader;
+            if (g_d3d10ReverseDepthActive && D3D10ReverseDepthRequested()) {
+                if (FAILED(real(device, kD3D10WaterOpaqueRevPS,
+                                sizeof(kD3D10WaterOpaqueRevPS),
+                                &g_waterOpaqueRevPS)) || !g_waterOpaqueRevPS) {
+                    g_waterOpaqueRevPS = NULL;
+                    Log(EE_LEVEL_WARN, "display: D3D10 reversed depth: opaque "
+                        "water pixel shader clone failed; water stays stock");
+                } else {
+                    Log(EE_LEVEL_INFO, "display: D3D10 reversed depth: opaque "
+                        "water pixel shader 7FBA0D9A uses a distance-fade "
+                        "clone in the main view");
+                }
+            }
+        }
         if (hash == 0x92CC63D1u && shader && *shader) {
             g_menuReflectPS = *shader;
         }

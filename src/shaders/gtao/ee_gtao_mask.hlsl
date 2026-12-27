@@ -68,7 +68,7 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     int2 dp = int2((float(mp.x) + 0.5) * float(dsize.x) / max(float(asize.x), 1.0),
                    (float(mp.y) + 0.5) * float(dsize.y) / max(float(asize.y), 1.0));
     dp = clamp(dp, int2(0, 0), dsize - 1);
-    float dC = SceneDepthTex.Load(int3(dp, 0));
+    float dC = GTAODeviceZ(SceneDepthTex.Load(int3(dp, 0)));
     if (dC >= 0.9995)
         return float4(1.0, 1.0, 0.0, 1.0);
     float wC = GTAOLinearize(dC);
@@ -99,10 +99,10 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     int2 dpR = min(dp + int2(kStep, 0), dsize - 1);
     int2 dpU = max(dp - int2(0, kStep), int2(0, 0));
     int2 dpD = min(dp + int2(0, kStep), dsize - 1);
-    float dL = SceneDepthTex.Load(int3(dpL, 0));
-    float dR = SceneDepthTex.Load(int3(dpR, 0));
-    float dU = SceneDepthTex.Load(int3(dpU, 0));
-    float dD = SceneDepthTex.Load(int3(dpD, 0));
+    float dL = GTAODeviceZ(SceneDepthTex.Load(int3(dpL, 0)));
+    float dR = GTAODeviceZ(SceneDepthTex.Load(int3(dpR, 0)));
+    float dU = GTAODeviceZ(SceneDepthTex.Load(int3(dpU, 0)));
+    float dD = GTAODeviceZ(SceneDepthTex.Load(int3(dpD, 0)));
     bool farL = dL >= 0.9995, farR = dR >= 0.9995;
     bool farU = dU >= 0.9995, farD = dD >= 0.9995;
     float wL = farL ? 1e9 : GTAOLinearize(dL);
@@ -206,7 +206,7 @@ float4 MaskMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         spf.x >= float(dsize.x) || spf.y >= float(dsize.y))
                         continue;
                     int2 sp = clamp(int2(spf), int2(0, 0), dsize - 1);
-                    float ds = SceneDepthTex.Load(int3(sp, 0));
+                    float ds = GTAODeviceZ(SceneDepthTex.Load(int3(sp, 0)));
                     if (ds >= 0.9995)
                         continue;
                     float3 S = GTAOViewPos(sp, ds);
