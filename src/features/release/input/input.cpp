@@ -34,6 +34,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <string>
 
@@ -523,20 +524,28 @@ void RequestDebugCameraToggle() {
 volatile LONG g_photoActive = 0;
 float g_photoWantFov = 65.0f;
 float g_photoWantSpeed = 1.0f;
+float g_photoGameplayFov = 65.0f;
 int g_photoHideDebugHud = 1;
 volatile LONG g_photoStateBits = 0;
 
 struct PhotoGameObjects {
-    void* worldInfoClass;
+    void* playerControllerClass;
+    void* playerController;
+    int worldInfoRefOff;
+    int pcFovAngleOff;
+    void* worldInfoBaseClass;
     void* worldInfo;
+    void* worldInfoClass;
     int tdOff;
+    int pauserOff;
     void* debugCamClass;
     void* debugCam;
     int activeOff, activeMask;
     int fovOff, desiredFovOff, speedOff, showHudOff, showHudMask;
+    int customTimeDilationOff;
     void* cam;
     void* camClass;
-    int camFovOff;
+    int camLockedFovOff, camLockedFovMask, camLockedFovValueOff;
     void* hud;
     void* hudClass;
     int hiddenOff, hiddenMask;
@@ -553,12 +562,16 @@ int DebugCameraModeFromCache();
 PhotoGameObjects g_photoGame = { 0 };
 bool g_photoApplied = false;
 bool g_photoFrozen = false;
+void* g_photoPausedWorldInfo = NULL;
+void* g_photoOrigPauser = NULL;
 float g_photoOrigFov = 0.0f;
 float g_photoOrigDesiredFov = 0.0f;
-float g_photoOrigCamFov = 0.0f;
-bool g_photoOrigCamFovValid = false;
+float g_photoOrigCamLockedFov = 0.0f;
+unsigned g_photoOrigCamLockedFovDword = 0;
+bool g_photoOrigCamLockedFovValid = false;
 float g_photoOrigSpeed = 0.0f;
 float g_photoOrigTimeDilation = 1.0f;
+float g_photoOrigCtd = 1.0f;
 unsigned g_photoOrigShowHudDword = 0;
 bool g_photoOrigShowHudValid = false;
 unsigned g_photoOrigHudHiddenDword = 0;
@@ -567,6 +580,33 @@ unsigned g_photoOrigDrawDebugHudDword = 0;
 bool g_photoOrigDrawDebugHudValid = false;
 float g_photoAppliedFov = -1.0f;
 float g_photoAppliedSpeed = -1.0f;
+
+/* Freeze: the engine's own pause. WorldInfo.Pauser set to the debug camera
+   controller pauses the whole game world (time, AI, animations, physics,
+   shaders) while the pausing PlayerController keeps ticking at real time, so
+   the free camera still moves and looks normally. TimeDilation=0 is kept only
+   as a fallback: it freezes the world but also starves PlayerController
+   movement (delta floor), so it is not used when Pauser exists. */
+void RestorePhotoFreeze() {
+    if (!g_photoFrozen) return;
+    void* wi = g_photoPausedWorldInfo ? g_photoPausedWorldInfo
+                                      : g_photoGame.worldInfo;
+    __try {
+        if (wi) {
+            if (g_photoGame.pauserOff > 0) {
+                *(void**)((unsigned char*)wi + g_photoGame.pauserOff) =
+                    g_photoOrigPauser;
+            } else if (g_photoGame.tdOff > 0) {
+                *(float*)((unsigned char*)wi + g_photoGame.tdOff) =
+                    g_photoOrigTimeDilation;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    g_photoFrozen = false;
+    g_photoPausedWorldInfo = NULL;
+    g_photoOrigPauser = NULL;
+}
 
 /* The debug camera attaches its DrawFrustumComponent while it is active and
    the scene proxy draws a magenta 4:3 wireframe frame from its own transform
@@ -669,16 +709,56 @@ void ApplyPhotoState(DWORD now) {
     const bool active = g_photoActive != 0;
     LONG stateBits = 0;
     __try {
-        if (!g_photoGame.worldInfoClass) {
-            g_photoGame.worldInfoClass = FindClassObject("WorldInfo");
-            if (g_photoGame.worldInfoClass) {
-                FindProperty(g_photoGame.worldInfoClass, "TimeDilation",
-                             &g_photoGame.tdOff, NULL);
+        /* The active world's WorldInfo is the subclass instance (NTWorldInfo)
+           referenced by the player controller's WorldInfo property. The base
+           WorldInfo class also has a template object in GObjects whose
+           TimeDilation does nothing, so never look it up by class name. */
+        if (!g_photoGame.playerControllerClass) {
+            g_photoGame.playerControllerClass =
+                FindClassObject("MKPlayerController_Monkey");
+            if (!g_photoGame.playerControllerClass) {
+                g_photoGame.playerControllerClass =
+                    FindClassObject("MKPlayerController");
+            }
+            if (!g_photoGame.playerControllerClass) {
+                g_photoGame.playerControllerClass =
+                    FindClassObject("PlayerController");
+            }
+            if (g_photoGame.playerControllerClass) {
+                FindProperty(g_photoGame.playerControllerClass, "WorldInfo",
+                             &g_photoGame.worldInfoRefOff, NULL);
+                FindProperty(g_photoGame.playerControllerClass, "FOVAngle",
+                             &g_photoGame.pcFovAngleOff, NULL);
             }
         }
-        if (g_photoGame.worldInfoClass &&
-            !ObjectClassIs(g_photoGame.worldInfo, g_photoGame.worldInfoClass)) {
-            g_photoGame.worldInfo = FindInstanceOfExact(g_photoGame.worldInfoClass);
+        if (!g_photoGame.worldInfoBaseClass) {
+            g_photoGame.worldInfoBaseClass = FindClassObject("WorldInfo");
+        }
+        if (g_photoGame.playerControllerClass && g_photoGame.worldInfoRefOff > 0 &&
+            !InstanceValid(g_photoGame.playerController,
+                           g_photoGame.playerControllerClass)) {
+            g_photoGame.playerController =
+                FindInstanceOf(g_photoGame.playerControllerClass);
+            g_photoGame.worldInfo = NULL;
+            g_photoGame.worldInfoClass = NULL;
+            g_photoGame.tdOff = 0;
+            g_photoGame.pauserOff = 0;
+        }
+        if (g_photoGame.playerController && g_photoGame.worldInfoRefOff > 0) {
+            void* wi = *(void**)((unsigned char*)g_photoGame.playerController +
+                                 g_photoGame.worldInfoRefOff);
+            if (wi && wi != g_photoGame.worldInfo) {
+                void* wiClass = *(void* const*)((const unsigned char*)wi + 0x30);
+                if (wiClass && g_photoGame.worldInfoBaseClass &&
+                    ClassChainContains(wiClass, g_photoGame.worldInfoBaseClass)) {
+                    g_photoGame.worldInfo = wi;
+                    g_photoGame.worldInfoClass = wiClass;
+                    g_photoGame.tdOff = 0;
+                    g_photoGame.pauserOff = 0;
+                    FindProperty(wiClass, "TimeDilation", &g_photoGame.tdOff, NULL);
+                    FindProperty(wiClass, "Pauser", &g_photoGame.pauserOff, NULL);
+                }
+            }
         }
         if (!g_photoGame.debugCamClass) {
             g_photoGame.debugCamClass = FindClassObject("MKCam_DebugCamController");
@@ -697,6 +777,8 @@ void ApplyPhotoState(DWORD now) {
                              &g_photoGame.origControllerOff, NULL);
                 FindProperty(g_photoGame.debugCamClass, "m_DrawFrustum",
                              &g_photoGame.frustumOff, NULL);
+                FindProperty(g_photoGame.debugCamClass, "CustomTimeDilation",
+                             &g_photoGame.customTimeDilationOff, NULL);
             }
         }
         if (!g_photoGame.cameraControllerClass) {
@@ -719,7 +801,9 @@ void ApplyPhotoState(DWORD now) {
             g_photoGame.debugCam = FindInstanceOfExact(g_photoGame.debugCamClass);
             g_photoGame.cam = NULL;
             g_photoGame.camClass = NULL;
-            g_photoGame.camFovOff = 0;
+            g_photoGame.camLockedFovOff = 0;
+            g_photoGame.camLockedFovMask = 0;
+            g_photoGame.camLockedFovValueOff = 0;
             g_photoGame.hud = NULL;
             g_photoGame.hudClass = NULL;
             g_photoGame.hiddenOff = 0;
@@ -741,8 +825,14 @@ void ApplyPhotoState(DWORD now) {
                 if (cam) {
                     g_photoGame.camClass =
                         *(void* const*)((const unsigned char*)cam + 0x30);
-                    FindProperty(g_photoGame.camClass, "FOVAngle",
-                                 &g_photoGame.camFovOff, NULL);
+                    /* NTCam_DebugCamera's rendered FOV comes from its
+                       bLockedFOV / LockedFOV pair; DefaultFOV and the debug
+                       controller's FOVAngle are not read by the camera. */
+                    FindProperty(g_photoGame.camClass, "bLockedFOV",
+                                 &g_photoGame.camLockedFovOff,
+                                 &g_photoGame.camLockedFovMask);
+                    FindProperty(g_photoGame.camClass, "LockedFOV",
+                                 &g_photoGame.camLockedFovValueOff, NULL);
                 }
             }
             if (!g_photoGame.hudClass) {
@@ -764,6 +854,16 @@ void ApplyPhotoState(DWORD now) {
         }
         if (debugActive) stateBits |= EE_INPUT_PHOTO_STATE_DEBUG_ACTIVE;
 
+        if (g_photoGame.playerController && g_photoGame.pcFovAngleOff > 0) {
+            /* The player controller's FOVAngle is the live gameplay FOV the
+               game is using (already widened by the Hor+ mapping). */
+            const float liveFov = *(float*)((unsigned char*)g_photoGame.playerController +
+                                           g_photoGame.pcFovAngleOff);
+            if (liveFov > 20.0f && liveFov < 150.0f) {
+                g_photoGameplayFov = liveFov;
+            }
+        }
+
         if (active) {
             if (debugActive && !g_photoApplied && g_debugInjectStart == 0) {
                 unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
@@ -771,11 +871,21 @@ void ApplyPhotoState(DWORD now) {
                     *(float*)(dbg + g_photoGame.fovOff) : 0.0f;
                 g_photoOrigDesiredFov = g_photoGame.desiredFovOff > 0 ?
                     *(float*)(dbg + g_photoGame.desiredFovOff) : 0.0f;
-                g_photoOrigCamFovValid = false;
-                if (g_photoGame.cam && g_photoGame.camFovOff > 0) {
-                    g_photoOrigCamFov =
-                        *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff);
-                    g_photoOrigCamFovValid = true;
+                g_photoOrigCamLockedFovValid = false;
+                if (g_photoGame.cam && g_photoGame.camLockedFovOff > 0 &&
+                    g_photoGame.camLockedFovMask != 0 &&
+                    g_photoGame.camLockedFovValueOff > 0) {
+                    unsigned char* cam = (unsigned char*)g_photoGame.cam;
+                    g_photoOrigCamLockedFovDword =
+                        *(unsigned*)(cam + g_photoGame.camLockedFovOff);
+                    g_photoOrigCamLockedFov =
+                        *(float*)(cam + g_photoGame.camLockedFovValueOff);
+                    g_photoOrigCamLockedFovValid = true;
+                }
+                g_photoOrigCtd = 1.0f;
+                if (g_photoGame.customTimeDilationOff > 0) {
+                    g_photoOrigCtd =
+                        *(float*)(dbg + g_photoGame.customTimeDilationOff);
                 }
                 g_photoOrigSpeed = g_photoGame.speedOff > 0 ?
                     *(float*)(dbg + g_photoGame.speedOff) : 0.0f;
@@ -806,6 +916,14 @@ void ApplyPhotoState(DWORD now) {
                     g_photoOrigTimeDilation =
                         *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff);
                 }
+                g_photoOrigPauser = NULL;
+                if (g_photoGame.worldInfo && g_photoGame.pauserOff > 0) {
+                    g_photoOrigPauser =
+                        *(void**)((unsigned char*)g_photoGame.worldInfo +
+                                  g_photoGame.pauserOff);
+                }
+                g_photoPausedWorldInfo = NULL;
+                g_photoFrozen = false;
                 g_photoAppliedFov = -1.0f;
                 g_photoAppliedSpeed = -1.0f;
                 g_photoApplied = true;
@@ -817,11 +935,15 @@ void ApplyPhotoState(DWORD now) {
                     if (g_photoGame.desiredFovOff > 0) {
                         *(float*)(dbg + g_photoGame.desiredFovOff) = g_photoWantFov;
                     }
-                    if (g_photoGame.cam && g_photoGame.camFovOff > 0) {
-                        *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff) =
-                            g_photoWantFov;
-                    }
                     g_photoAppliedFov = g_photoWantFov;
+                }
+                if (g_photoOrigCamLockedFovValid && g_photoGame.cam) {
+                    unsigned char* cam = (unsigned char*)g_photoGame.cam;
+                    *(float*)(cam + g_photoGame.camLockedFovValueOff) =
+                        g_photoWantFov;
+                    unsigned* locked =
+                        (unsigned*)(cam + g_photoGame.camLockedFovOff);
+                    *locked |= (unsigned)g_photoGame.camLockedFovMask;
                 }
                 if (g_photoGame.speedOff > 0 && g_photoAppliedSpeed != g_photoWantSpeed) {
                     *(float*)(dbg + g_photoGame.speedOff) =
@@ -847,27 +969,33 @@ void ApplyPhotoState(DWORD now) {
                     }
                 }
                 HidePhotoFrustum();
-                if (g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
-                    *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) = 0.0f;
-                    g_photoFrozen = true;
-                    stateBits |= EE_INPUT_PHOTO_STATE_FROZEN;
+                if (g_photoGame.worldInfo) {
+                    if (g_photoGame.pauserOff > 0 && g_photoGame.debugCam) {
+                        /* Pause the world with the debug camera controller as
+                           the pauser: the world stops completely while the
+                           free camera keeps full-speed movement and look. */
+                        *(void**)((unsigned char*)g_photoGame.worldInfo +
+                                  g_photoGame.pauserOff) = g_photoGame.debugCam;
+                        g_photoPausedWorldInfo = g_photoGame.worldInfo;
+                        g_photoFrozen = true;
+                    } else if (g_photoGame.tdOff > 0) {
+                        *(float*)((unsigned char*)g_photoGame.worldInfo +
+                                  g_photoGame.tdOff) = 0.0f;
+                        g_photoPausedWorldInfo = g_photoGame.worldInfo;
+                        g_photoFrozen = true;
+                    }
+                    if (g_photoFrozen) {
+                        stateBits |= EE_INPUT_PHOTO_STATE_FROZEN;
+                    }
                 }
             }
             if (!debugActive && g_photoFrozen) {
                 /* Debug camera was left by some other path: never stay frozen. */
-                if (g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
-                    *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) =
-                        g_photoOrigTimeDilation;
-                }
-                g_photoFrozen = false;
+                RestorePhotoFreeze();
                 RestorePhotoFrustum();
             }
         } else {
-            if (g_photoFrozen && g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
-                *(float*)((unsigned char*)g_photoGame.worldInfo + g_photoGame.tdOff) =
-                    g_photoOrigTimeDilation;
-            }
-            g_photoFrozen = false;
+            RestorePhotoFreeze();
             RestorePhotoFrustum();
             if (g_photoApplied && g_photoGame.debugCam) {
                 unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
@@ -877,10 +1005,16 @@ void ApplyPhotoState(DWORD now) {
                 if (g_photoGame.desiredFovOff > 0) {
                     *(float*)(dbg + g_photoGame.desiredFovOff) = g_photoOrigDesiredFov;
                 }
-                if (g_photoOrigCamFovValid && g_photoGame.cam &&
-                    g_photoGame.camFovOff > 0) {
-                    *(float*)((unsigned char*)g_photoGame.cam + g_photoGame.camFovOff) =
-                        g_photoOrigCamFov;
+                if (g_photoOrigCamLockedFovValid && g_photoGame.cam) {
+                    unsigned char* cam = (unsigned char*)g_photoGame.cam;
+                    *(float*)(cam + g_photoGame.camLockedFovValueOff) =
+                        g_photoOrigCamLockedFov;
+                    *(unsigned*)(cam + g_photoGame.camLockedFovOff) =
+                        g_photoOrigCamLockedFovDword;
+                }
+                if (g_photoGame.customTimeDilationOff > 0) {
+                    *(float*)(dbg + g_photoGame.customTimeDilationOff) =
+                        g_photoOrigCtd;
                 }
                 if (g_photoGame.speedOff > 0) {
                     *(float*)(dbg + g_photoGame.speedOff) = g_photoOrigSpeed;
@@ -1136,6 +1270,35 @@ unsigned g_polledCount = 0;
 IDirectInputDevice8A* g_wrapped[16];
 unsigned g_wrappedCount = 0;
 
+/* ---- Photo Mode mouse handling ------------------------------------------
+   The game polls the mouse through DirectInput (buffered GetDeviceData, and
+   GetDeviceState on some paths). While Photo Mode is active the vertical
+   mouse delta is inverted (the debug camera's mouse pitch is inverted in the
+   game) and the wheel is taken away from the game as a Photo Mode FOV
+   control (hudgui polls EEInputTakePhotoWheel). Other devices and normal
+   gameplay pass through untouched. */
+IDirectInputDevice8A* g_mouseDevices[8] = { NULL, NULL, NULL, NULL,
+                                            NULL, NULL, NULL, NULL };
+unsigned g_mouseDeviceCount = 0;
+volatile LONG g_photoWheelDelta = 0;
+
+void NoteMouseDevice(IDirectInputDevice8A* device) {
+    if (!device) return;
+    for (unsigned i = 0; i < g_mouseDeviceCount; ++i) {
+        if (g_mouseDevices[i] == device) return;
+    }
+    if (g_mouseDeviceCount < 8) {
+        g_mouseDevices[g_mouseDeviceCount++] = device;
+    }
+}
+
+bool IsMouseDevice(IDirectInputDevice8A* device) {
+    for (unsigned i = 0; i < g_mouseDeviceCount; ++i) {
+        if (g_mouseDevices[i] == device) return true;
+    }
+    return false;
+}
+
 bool NoteWrappedDevice(IDirectInputDevice8A* device) {
     for (unsigned i = 0; i < g_wrappedCount; ++i) {
         if (g_wrapped[i] == device) {
@@ -1167,6 +1330,7 @@ void NoteDevicePoll(IDirectInputDevice8A* device, DWORD stateSize) {
         Log(EE_LEVEL_INFO, "input: DirectInput device %08X type %u, state size "
             "%u", (unsigned)(uintptr_t)device, type, (unsigned)stateSize);
         if (type == DI8DEVTYPE_MOUSE) {
+            NoteMouseDevice(device);
             Log(EE_LEVEL_INFO, "input: the game is polling the mouse device");
         }
         return;
@@ -1175,7 +1339,8 @@ void NoteDevicePoll(IDirectInputDevice8A* device, DWORD stateSize) {
     Log(EE_LEVEL_INFO, "input: DirectInput device %08X polled, state size %u "
         "(capabilities unavailable)", (unsigned)(uintptr_t)device,
         (unsigned)stateSize);
-    if (stateSize == 20) {
+    if (stateSize == 20 || stateSize == 24) {
+        NoteMouseDevice(device);
         Log(EE_LEVEL_INFO, "input: the game is polling the mouse device");
     }
 }
@@ -1187,8 +1352,17 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
     }
     NoteDevicePoll(self, size);
     HRESULT result = g_realGetDeviceState(self, size, data);
-    if (g_blockMask != 0 && SUCCEEDED(result) && data) {
-        memset(data, 0, size);   /* nothing pressed, camera still */
+    if (SUCCEEDED(result) && data) {
+        if (g_blockMask != 0) {
+            memset(data, 0, size);   /* nothing pressed, camera still */
+        } else if (g_photoActive && IsMouseDevice(self) && size >= 12) {
+            LONG* axes = (LONG*)data;   /* DIMOUSESTATE: lX, lY, lZ, ... */
+            axes[1] = -axes[1];
+            if (axes[2] != 0) {
+                InterlockedExchangeAdd(&g_photoWheelDelta, axes[2]);
+                axes[2] = 0;
+            }
+        }
     }
     return result;
 }
@@ -1202,8 +1376,22 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
     }
     NoteDevicePoll(self, 0);
     HRESULT result = g_realGetDeviceData(self, size, data, count, flags);
-    if (g_blockMask != 0 && SUCCEEDED(result) && count) {
-        *count = 0;
+    if (SUCCEEDED(result) && count) {
+        if (g_blockMask != 0) {
+            *count = 0;
+        } else if (g_photoActive && data && IsMouseDevice(self)) {
+            for (DWORD i = 0; i < *count; ++i) {
+                if (data[i].dwOfs == DIMOFS_Y) {
+                    data[i].dwData = (DWORD)(-(LONG)data[i].dwData);
+                } else if (data[i].dwOfs == DIMOFS_Z) {
+                    const LONG delta = (LONG)data[i].dwData;
+                    if (delta != 0) {
+                        InterlockedExchangeAdd(&g_photoWheelDelta, delta);
+                        data[i].dwData = 0;
+                    }
+                }
+            }
+        }
     }
     return result;
 }
@@ -1226,6 +1414,13 @@ HRESULT STDMETHODCALLTYPE CreateInputDeviceDetour(IDirectInput8A* self,
             if (!g_realGetDeviceData) {
                 g_realGetDeviceData = (GetDeviceDataFn)hook::PatchVtable(
                     vtable, 10, (void*)&GetDeviceDataDetour);
+            }
+            static const GUID kSysMouseGuid = {
+                0x6F1D2B60, 0xD5A0, 0x11CF,
+                { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 }
+            };
+            if (IsEqualGUID(guid, kSysMouseGuid)) {
+                NoteMouseDevice(*device);
             }
             if (NoteWrappedDevice(*device)) {
                 Log(EE_LEVEL_INFO, "input: DirectInput device %08X wrapped (state "
@@ -1304,6 +1499,14 @@ extern "C" __declspec(dllexport) void __cdecl EEInputInjectDebugCamToggle(void) 
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoChord(void) {
     return (unsigned)InterlockedExchange(&g_photoChordCount, 0);
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoWheel(void) {
+    return (int)InterlockedExchange(&g_photoWheelDelta, 0);
+}
+
+extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetGameplayFov(void) {
+    return g_photoGameplayFov;
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEInputPhotoSetActive(int active) {

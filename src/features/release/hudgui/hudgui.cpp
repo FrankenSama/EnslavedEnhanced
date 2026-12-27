@@ -92,6 +92,8 @@ EEInputGetUiStateFn g_inputGetUiState = NULL;
 EEInputReloadSettingsFn g_inputReloadSettings = NULL;
 EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
 EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
+EEInputTakePhotoWheelFn g_inputTakePhotoWheel = NULL;
+EEInputPhotoGameplayFovFn g_inputPhotoGameplayFov = NULL;
 EEInputPhotoSetActiveFn g_inputPhotoSetActive = NULL;
 EEInputPhotoConfigureFn g_inputPhotoConfigure = NULL;
 EEInputPhotoGetStateFn g_inputPhotoGetState = NULL;
@@ -543,7 +545,8 @@ const char* kPhotoIniDefaults =
     "Enabled=1\r\n"
     "; Framing grid: 0 = off, 1 = rule of thirds, 2 = golden ratio.\r\n"
     "Grid=0\r\n"
-    "; Field of view in degrees (30-110); 65 is the active gameplay FOV.\r\n"
+    "; Field of view in degrees (30-110). 65 is the default; mouse wheel or [ ]\r\n"
+    "; adjusts it live, R / Reset FOV returns to the live gameplay FOV.\r\n"
     "Fov=65\r\n"
     "; Debug camera movement speed percent (100 = game default).\r\n"
     "MoveSpeed=100\r\n";
@@ -1201,6 +1204,14 @@ void ResolveInputHub() {
         g_inputTakePhotoChord = (EEInputTakePhotoChordFn)GetProcAddress(
             hub, "EEInputTakePhotoChord");
     }
+    if (!g_inputTakePhotoWheel) {
+        g_inputTakePhotoWheel = (EEInputTakePhotoWheelFn)GetProcAddress(
+            hub, "EEInputTakePhotoWheel");
+    }
+    if (!g_inputPhotoGameplayFov) {
+        g_inputPhotoGameplayFov = (EEInputPhotoGameplayFovFn)GetProcAddress(
+            hub, "EEInputPhotoGetGameplayFov");
+    }
     if (!g_inputPhotoSetActive) {
         g_inputPhotoSetActive = (EEInputPhotoSetActiveFn)GetProcAddress(
             hub, "EEInputPhotoSetActive");
@@ -1217,6 +1228,17 @@ void ResolveInputHub() {
         g_inputHubWarned = true;
         Log(EE_LEVEL_INFO, "hudgui: using the shared input hub (input.asi)");
     }
+}
+
+int PhotoGameplayFov() {
+    ResolveInputHub();
+    if (g_inputPhotoGameplayFov) {
+        const float live = g_inputPhotoGameplayFov();
+        if (live > 20.0f && live < 150.0f) {
+            return (int)(live + 0.5f);
+        }
+    }
+    return 65;
 }
 
 void SetPanelInputBlock(bool blocked) {
@@ -2434,8 +2456,8 @@ void DrawPhotoPage() {
         g_photoValues.enabled = photoEnabled ? 1 : 0;
     }
     Hint(Tr("In Photo Mode: WASD/QE move, mouse or right stick looks, Shift "
-            "moves faster, Enter captures, G cycles the grid, [ ] adjusts FOV, "
-            "1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
+            "moves faster, Enter captures, G cycles the grid, mouse wheel or "
+            "[ ] adjusts FOV, 1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
 
     SectionHeader(Tr("Framing"));
     int gridChoice = g_photoValues.grid;
@@ -2446,8 +2468,8 @@ void DrawPhotoPage() {
     }
     RowSliderInt(Tr("Field of view (degrees)"), &g_photoValues.fov, 30, 110,
                  "%d", "live");
-    if (BlueButton(Tr("Reset FOV to gameplay FOV (65 degrees)"))) {
-        g_photoValues.fov = 65;
+    if (BlueButton(Tr("Reset FOV to gameplay FOV"))) {
+        g_photoValues.fov = PhotoGameplayFov();
         PhotoApplyHubConfiguration();
     }
     Hint(Tr("Captures are saved as PNG in Pictures\\Enslaved Enhanced without "
@@ -4088,7 +4110,7 @@ void DrawPhotoOverlay() {
     dl->AddText(infoPos, IM_COL32(248, 250, 252, 255), info);
     const char* help =
         "WASD/QE move | Mouse/right stick look | Shift faster | Enter capture | "
-        "G grid | [ ] FOV | 1-4 24/35/50/85 mm | R reset FOV | P exit";
+        "G grid | Wheel / [ ] FOV | 1-4 24/35/50/85 mm | R reset FOV | P exit";
     const ImVec2 helpSize = ImGui::CalcTextSize(help);
     const ImVec2 helpPos((W - helpSize.x) * 0.5f, H - 34.0f * uiScale);
     dl->AddRectFilled(ImVec2(helpPos.x - 10.0f * uiScale, helpPos.y - 5.0f * uiScale),
@@ -4132,9 +4154,24 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
             changed = true;
         }
     }
+    if (g_inputTakePhotoWheel) {
+        static int wheelRemainder = 0;
+        wheelRemainder += g_inputTakePhotoWheel();
+        while (wheelRemainder >= 120 || wheelRemainder <= -120) {
+            const int notch = wheelRemainder > 0 ? 1 : -1;
+            wheelRemainder -= notch * 120;
+            /* Wheel up (positive) zooms in: lower FOV. */
+            const int next = g_photoValues.fov - notch * 2;
+            if (next != g_photoValues.fov) {
+                g_photoValues.fov = next < 30 ? 30 : (next > 110 ? 110 : next);
+                changed = true;
+            }
+        }
+    }
     if (KeyPressedEdge('R', &g_photoRWasDown)) {
-        if (g_photoValues.fov != 65) {
-            g_photoValues.fov = 65;
+        const int gameplayFov = PhotoGameplayFov();
+        if (g_photoValues.fov != gameplayFov) {
+            g_photoValues.fov = gameplayFov;
             changed = true;
         }
     }

@@ -49,6 +49,8 @@ typedef unsigned (__cdecl *EEInputGetUiStateFn)(void);
 typedef void (__cdecl *EEInputReloadSettingsFn)(void);
 typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
+typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
+typedef float (__cdecl *EEInputPhotoGameplayFovFn)(void);
 typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
 typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
                                                 int hideDebugHud);
