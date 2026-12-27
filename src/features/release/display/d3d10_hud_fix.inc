@@ -1211,6 +1211,43 @@ bool CreateD3D10OverlayStates(D3D10DeviceEntry* entry) {
     return true;
 }
 
+/* Some engine HDR UI/HUD passes target a render target taller than the
+   screen: at 1280x720 and 1280x800 the engine's canvas pass is 1280x1024
+   (its minimum canvas height), while the HUD is still laid out in pixels for
+   the real output rectangle at the top-left of that target (the remaining
+   224 rows stay empty). The composite draws the whole overlay texture over
+   the backbuffer, which squashed those HUD elements upwards by 800/1024
+   (low-resolution / 800p 16:10 HUD fix, 0.8.1 repackage). Size the LDR overlay to the
+   target's width and the output aspect instead: 1280x800 for an 800p output,
+   1280x720 for 720p, and unchanged when the target already matches the
+   output aspect (4K, 1200p, ...). The composite is then 1:1 or a uniform
+   stretch (with supersampling). */
+void D3D10OverlayAspectSize(UINT width, UINT height, UINT* outWidth,
+                            UINT* outHeight) {
+    UINT useWidth = width;
+    UINT useHeight = height;
+    UINT outputWidth = g_outputWidth;
+    UINT outputHeight = g_outputHeight;
+    if (outputWidth == 0 || outputHeight == 0) {
+        outputWidth = g_activeWidth;
+        outputHeight = g_activeHeight;
+    }
+    if (outputWidth > 0 && outputHeight > 0 && width >= 640 && height >= 360) {
+        const double aspectHeightDouble =
+            (double)width * (double)outputHeight / (double)outputWidth;
+        const UINT aspectHeight = (UINT)(aspectHeightDouble + 0.5);
+        if (aspectHeight >= 200 && aspectHeight < height) {
+            useHeight = aspectHeight;
+        }
+    }
+    if (outWidth) {
+        *outWidth = useWidth;
+    }
+    if (outHeight) {
+        *outHeight = useHeight;
+    }
+}
+
 bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, D3D10Overlay& overlay,
                         UINT width, UINT height,
                         const DXGI_SAMPLE_DESC& requestedSamples) {
@@ -2010,10 +2047,15 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
             format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
             width >= 640 && height >= 360) {
             /* The depthless HUD/canvas pass has no depth test and needs no
-               MSAA: always render it into the 1x HUD canvas overlay. */
+               MSAA: always render it into the 1x HUD canvas overlay, cropped
+               to the output aspect when the engine's canvas target is taller
+               (1280x1024 at 720p/800p; see D3D10OverlayAspectSize). */
             const DXGI_SAMPLE_DESC canvasSamples = { 1, 0 };
-            if (EnsureD3D10Overlay(entry, entry->canvasOverlay, width, height,
-                                   canvasSamples)) {
+            UINT overlayWidth = 0;
+            UINT overlayHeight = 0;
+            D3D10OverlayAspectSize(width, height, &overlayWidth, &overlayHeight);
+            if (EnsureD3D10Overlay(entry, entry->canvasOverlay, overlayWidth,
+                                   overlayHeight, canvasSamples)) {
                 if (entry->redirectMode == 2) {
                     if (entry->inHudBlendRedirect) {
                         EndD3D10HudBlendRedirect(entry);
@@ -2031,8 +2073,9 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
                 if (!entry->loggedRedirect) {
                     entry->loggedRedirect = true;
                     Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: redirected the "
-                        "HDR no-depth canvas pass (%ux%u) to the 1x LDR HUD overlay",
-                        width, height);
+                        "HDR no-depth canvas pass (%ux%u) to the 1x LDR HUD "
+                        "overlay (%ux%u)", width, height, overlayWidth,
+                        overlayHeight);
                 }
                 entry->omSetRenderTargets(device, 1, &overlay.rtv, NULL);
                 D3D10ApplyReversedTargetState(entry, NULL);

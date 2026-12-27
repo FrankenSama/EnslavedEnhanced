@@ -4,7 +4,10 @@ All notable changes to Enslaved Enhanced, written for players first: what change
 
 ## [0.8.1 - DXVK edition] - 2026-12-27
 
-Documentation and packaging refresh for the DXVK edition. There are no gameplay, rendering or feature changes; the binaries are rebuilt and the package is refreshed so its documentation matches the new player-friendly docs.
+Documentation and packaging refresh for the DXVK edition, repackaged on 2026-12-27 with one rendering fix. Apart from the HUD fix below there are no gameplay, rendering or feature changes; the binaries are rebuilt and the package is refreshed so its documentation matches the new player-friendly docs.
+
+### Fixed
+- **Low-resolution HUD layout (added in the 2026-12-27 repackage)** - at 1280x720 and 1280x800 (including 16:10 and Steam Deck) the HUD no longer sits squashed toward the top of the screen. At these sizes the engine draws the HUD into a taller canvas target, and the HUD overlay is now cropped to the output aspect before it is composited. 1200p and 4K were already correct. `EnslavedEnhanced-0.8.1-dxvk.zip` was rebuilt and re-uploaded with the same version number; `EnslavedEnhanced-0.8.0-dxvk.zip` keeps its original package.
 
 ### Changed
 - **Player-friendly documentation** - the repository README now introduces both editions up front (DXVK 0.8.1 recommended, DX9 0.5.1 legacy), adds feature comparison GIFs below the 16:9 vs 21:9 comparison, and explains the notes and known limitations in plainer language.
