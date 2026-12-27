@@ -898,6 +898,10 @@ bool FlushFrameValues(bool force) {
 
 /* ---- panel state ---------------------------------------------------------- */
 bool g_open = false;
+/* Every open/close path must go through ApplyPanelOpen so the shared input
+   hub's capture block is released (B/Start/Esc, the title-bar X and the Close
+   button used to assign g_open directly and left the game without input). */
+void ApplyPanelOpen(bool open);
 bool g_imguiReady = false;
 bool g_padToggleHeld = false;
 bool g_focusContentFirst = false;
@@ -2311,7 +2315,7 @@ void DrawMainPanel() {
                     ImVec2(cmin.x + xpad, cmin.y + closeBox - xpad),
                     xcol, 1.6f * s);
         if (closeClicked) {
-            g_open = false;
+            ApplyPanelOpen(false);
         }
 
         ImGui::SetCursorScreenPos(ImVec2(wp.x, wp.y));
@@ -2375,7 +2379,7 @@ void DrawMainPanel() {
         _snprintf_s(closeLabel, sizeof(closeLabel), _TRUNCATE, "%s##top",
                     closeLabelBase);
         if (BlueButton(closeLabel, ImVec2(closeW, closeH))) {
-            g_open = false;
+            ApplyPanelOpen(false);
         }
         ImGui::PopItemFlag();
 
@@ -2482,7 +2486,7 @@ void DrawPanel() {
     if (g_open && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                    ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) ||
                    (padCancel && !g_hadActiveOrPopup))) {
-        g_open = false;
+        ApplyPanelOpen(false);
     }
     if (g_open || g_settings.statsAlways) {
         DrawStatsBox();
