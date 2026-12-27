@@ -23,10 +23,12 @@ loader/plugin API, the ini keys, and the supported game build.
 - **One source of truth:** `src/loader/version.h` (`EE_VERSION`). The release script reads it and
   the git tag is `vX.Y.Z`. From 0.5.1 onward the release payload ships documentation as a single
   plain-text `README.txt` only (no `INSTALL.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` or
-  `VERSION.txt`); `docs/RELEASE_README.txt` is its source.
+  `VERSION.txt`); `docs/RELEASE_README.txt` is the source for the DX9 edition and
+  `docs/RELEASE_README_DXVK.txt` is the source for the DXVK edition.
 - Every release updates `CHANGELOG.md`. Release notes state the supported build (`F0C4BEBE`) and any
   migration or breaking-change note.
-- The zip is named `EnslavedEnhanced-X.Y.Z.zip`; the zip root is the payload.
+- The zip is named `EnslavedEnhanced-X.Y.Z.zip` for the DX9 edition and
+  `EnslavedEnhanced-X.Y.Z-dxvk.zip` for the DXVK edition; the zip root is the payload.
 
 ## Current
 
@@ -63,18 +65,24 @@ loader/plugin API, the ini keys, and the supported game build.
   The old measured per-resolution tables (16:10 800p 138%, 21:9 136/215/290) are superseded and
   the locator ring is height-proportional on every aspect. The shipped default INI templates
   were reorganised with one-sentence comments for every setting (`visuals.ini` now gets a
-  commented first-run template; F-284). No loader API, shader or ini-contract breaking changes. **This is the current public release**
-  (`main` at `07d89b8`, tag `v0.5.1`; `release/EnslavedEnhanced-0.5.1.zip` 1,197,826 B
-  SHA-256 `097908C2...`).
-- **DXVK edition (unreleased, `dxvk-edition` branch; currently builds as 0.5.1)** - built on
-  0.5.1's feature set (including panel localization in 11 languages, Check for updates, the
-  command-icon height formulas, 4K-editable HUD and commented INI templates) with the native
-  **D3D10** renderer -> **DXVK 3.2 x32** -> Vulkan as the new base (no longer the D3D9 renderer
-  through DXVK). The D3D10 port covers the HUD/hologram overlay,
-  display/swapchain/window/borderless/VSync, 10-bit SDR swap chain, SSAA, live sampler AF/MipBias,
-  DXGI fullscreen validation + `SetFullscreenState`/`ResizeBuffers` handling, frame cap, F10 panel
-  (embedded SM4 ImGui backend), and the post/bloom/shadow/motion-blur shader stack via
-  `shaderinject10` (32-tap PCF across all 12 non-branching shadow permutations, 4-tap bilinear
-  3x3-equivalent shadow-mask denoise, 956-blob SM4 set including the Specular AA material map,
-  and the live PCSS shadow path); the loader selects D3D10 on every launch. Not tagged or
-  released; see `docs/project/DXVK_RELEASE_READINESS.md` for the remaining gaps (packaging/QA).
+  commented first-run template; F-284). No loader API, shader or ini-contract breaking changes. **This is the legacy DX9 edition release**
+  (`main` at `dad9760`, tag `v0.5.1` at `07d89b8`; `release/EnslavedEnhanced-0.5.1.zip` 1,197,826 B
+  SHA-256 `097908C2...`). It is the zero-dependency DX9 fallback, needs no Vulkan, and is no
+  longer the focus of new features.
+- **0.8.0 (DXVK edition - recommended, `dxvk-edition` branch)** - first public release of the
+  DXVK edition, replacing the 0.5.1-versioned pre-release line. The game's native **D3D10**
+  renderer runs through **DXVK 3.2 x32** -> Vulkan (the loader selects D3D10 on every launch).
+  Carries the Phase 1/Phase 2 feature set to D3D10: D3D10 HUD/hologram LDR overlay fix
+  (issue #1), native D3D10 MSAA Off/2x/4x/8x, SMAA 1x post-AA, quarter-res GTAO with MSAA depth
+  resolve (XeGTAO-adapted helpers), 32-tap hardware-comparison PCF shadows + PCSS + 3x3
+  shadow-mask denoise, GT7 tonemap/dither, bloom gather, 15-tap motion blur, the 2,273-blob SM4
+  material map with Classic/Enhanced Skin wrap, Foliage backlight, Reshaded lighting and
+  Specular AA, live MipBias/16x AF, SSAA, 10-bit SDR windowed swap chain, every-frame 1024x1024
+  water reflections, foliage uncull, Massive-LOD, Model LOD bias, F10 panel localized in 11
+  languages with Check for updates, front-edge frame limiter and Chapter 13 softlock guard,
+  startup logo skip and the opt-in reversed-Z + 32-bit float main depth path
+  (`[Display] D3D10ReversedDepth=0` default; experimental, validated on Chapter 5 only).
+  Requires a Vulkan-capable GPU and driver; bundles unmodified DXVK 3.2 x32 (`dxgi.dll`,
+  `d3d10core.dll`, `d3d11.dll`). `1.0.0` is planned for when Phase 3 (Enhancements) is feature
+  complete; 0.8.x releases are bug fixes. See `docs/project/DXVK_RELEASE_READINESS.md` for
+  residual limits and evidence.

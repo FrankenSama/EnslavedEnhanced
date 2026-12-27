@@ -3,9 +3,17 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
-## [Unreleased - DXVK edition] - 2026-12-20
+## [0.8.0 - DXVK edition] - 2026-12-27
 
-Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the DX9-edition feature set ported to D3D10. It is not a public release; the shipped main build is 0.5.1 (D3D9/D3D10 native).
+First public release of the recommended **DXVK edition** (0.8.0): the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the Phase 1/Phase 2 feature set ported to D3D10 and the full D3D10 visual stack. The DX9 edition 0.5.1 on `main` is now the legacy zero-dependency line. Supported game build: `F0C4BEBE` (Steam PC); a Vulkan-capable GPU and driver are required. No config migration: existing `.ini` files are kept; the DXVK package adds `dxgi.dll`, `d3d10core.dll`, `d3d11.dll`, `dxvk.conf` and the `EnslavedEnhanced\shaderinject10\` store. `1.0.0` is planned for when Phase 3 (Enhancements) is feature complete; 0.8.x releases are bug fixes.
+
+### 0.8.0 release highlights (2026-12-27)
+
+- **Renderer:** native D3D10 -> DXVK 3.2 x32 -> Vulkan, selected automatically by the loader on every launch (D3D9 fallback code remains dormant in the DXVK edition).
+- **Visuals:** D3D10 HUD/hologram LDR fix (issue #1), native D3D10 MSAA Off/2x/4x/8x, SMAA 1x post-AA, GTAO (works at every MSAA level), 32-tap hardware-comparison PCF shadows + PCSS + 3x3 shadow-mask denoise, GT7 tonemap/dither, bloom gather, 15-tap motion blur, Classic/Enhanced Skin wrap, Foliage backlight, Reshaded lighting and Specular AA, SSAA, 16x AF, live Texture LOD bias, 10-bit SDR (windowed), every-frame 1024x1024 water reflections, foliage uncull, Massive-LOD high-detail buildings and Model LOD bias. Every optional effect has a live off switch in F10 -> Visuals or `visuals.ini`.
+- **Technical / QoL:** F10 / L3+R3 panel localized in 11 languages with Check for updates, front-edge frame limiter, Chapter 13 softlock guard, HUD/text/subtitle scaling, Hide HUD, startup logo skip, optional debug menu, fresh-install fixes (F-314), hardening and performance passes (F-313, F-317, F-322..F-325).
+- **Experimental opt-in:** reversed-Z + 32-bit float main depth (`display.ini [Display] D3D10ReversedDepth=0` default, `1` enables; F-326). Validated on Chapter 5 cutscene/overlook, GTAO and MSAA 1x/4x; other chapters are not yet re-validated under reversed depth.
+- **Packaging:** `EnslavedEnhanced-0.8.0-dxvk.zip` (plain-text ASCII/CRLF `README.txt` only, DXVK 3.2 x32 DLLs + `dxvk.conf`, 2,273 SM4 `ps` blobs + 4 family blobs, five plugins, uninstaller). The legacy DX9 packages (`EnslavedEnhanced-0.5.1.zip` etc.) remain on `main`; the DXVK zip never replaces them.
 
 ### Reversed-Z + 32-bit float main depth (opt-in) and Chapter 12 PhysX investigation (2026-12-27, F-326)
 
