@@ -97,10 +97,12 @@ EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
 EEInputTakePhotoWheelFn g_inputTakePhotoWheel = NULL;
 EEInputTakePhotoPadFovFn g_inputPhotoPadFov = NULL;
 EEInputTakePhotoPadPresetFn g_inputPhotoPadPreset = NULL;
+EEInputTakePhotoPadRollFn g_inputPhotoPadRoll = NULL;
 EEInputTakePhotoPadFlagsFn g_inputPhotoPadFlags = NULL;
 EEInputPhotoGameplayFovFn g_inputPhotoGameplayFov = NULL;
 EEInputPhotoSetActiveFn g_inputPhotoSetActive = NULL;
 EEInputPhotoConfigureFn g_inputPhotoConfigure = NULL;
+EEInputPhotoSetRollFn g_inputPhotoSetRoll = NULL;
 EEInputPhotoGetStateFn g_inputPhotoGetState = NULL;
 EEInputPhotoRequestStepFn g_inputPhotoRequestStep = NULL;
 EEInputPhotoGetStepCountFn g_inputPhotoStepCount = NULL;
@@ -538,6 +540,7 @@ struct PhotoValues {
     int grid;        /* 0 off, 1 rule of thirds, 2 golden ratio */
     int fov;         /* degrees */
     int moveSpeed;   /* percent of the debug camera's default speed */
+    int roll;        /* roll / tilt in degrees, -90..+90 (0 = level) */
 };
 
 PhotoValues g_photoValues;
@@ -556,6 +559,9 @@ const char* kPhotoIniDefaults =
     "; Field of view in degrees (30-110). 65 is the default; mouse wheel or [ ]\r\n"
     "; adjusts it live, R / Reset FOV returns to the live gameplay FOV.\r\n"
     "Fov=65\r\n"
+    "; Roll / tilt in degrees (-90..90, 0 = level). Z/C or gamepad D-pad\r\n"
+    "; left/right tilt, V / R3 snaps 0/+90/-90, X / L3 resets to 0.\r\n"
+    "Roll=0\r\n"
     "; Debug camera movement speed percent (100 = game default).\r\n"
     "MoveSpeed=100\r\n";
 
@@ -573,6 +579,9 @@ void LoadPhotoValues() {
         GetPrivateProfileIntA("Photo", "MoveSpeed", 100, ini);
     if (g_photoValues.moveSpeed < 25) g_photoValues.moveSpeed = 25;
     if (g_photoValues.moveSpeed > 400) g_photoValues.moveSpeed = 400;
+    g_photoValues.roll = GetPrivateProfileIntA("Photo", "Roll", 0, ini);
+    if (g_photoValues.roll < -90) g_photoValues.roll = -90;
+    if (g_photoValues.roll > 90) g_photoValues.roll = 90;
     g_photoWritten = g_photoValues;
 }
 
@@ -581,6 +590,9 @@ void ApplyPhotoSettingsToHub() {
     if (g_inputPhotoConfigure) {
         g_inputPhotoConfigure((float)g_photoValues.fov,
                               (float)g_photoValues.moveSpeed, 1);
+    }
+    if (g_inputPhotoSetRoll) {
+        g_inputPhotoSetRoll(g_photoValues.roll);
     }
 }
 
@@ -614,6 +626,10 @@ bool FlushPhotoValues(bool force) {
     }
     if (g_photoValues.moveSpeed != g_photoWritten.moveSpeed) {
         ok &= WriteIniInt("Photo", "MoveSpeed", g_photoValues.moveSpeed,
+                          g_photoIniPath, "photo.ini");
+    }
+    if (g_photoValues.roll != g_photoWritten.roll) {
+        ok &= WriteIniInt("Photo", "Roll", g_photoValues.roll,
                           g_photoIniPath, "photo.ini");
     }
     g_photoFlushFailed = !ok;
@@ -1224,6 +1240,10 @@ void ResolveInputHub() {
         g_inputPhotoPadPreset = (EEInputTakePhotoPadPresetFn)GetProcAddress(
             hub, "EEInputTakePhotoPadPreset");
     }
+    if (!g_inputPhotoPadRoll) {
+        g_inputPhotoPadRoll = (EEInputTakePhotoPadRollFn)GetProcAddress(
+            hub, "EEInputTakePhotoPadRoll");
+    }
     if (!g_inputPhotoPadFlags) {
         g_inputPhotoPadFlags = (EEInputTakePhotoPadFlagsFn)GetProcAddress(
             hub, "EEInputTakePhotoPadFlags");
@@ -1239,6 +1259,10 @@ void ResolveInputHub() {
     if (!g_inputPhotoConfigure) {
         g_inputPhotoConfigure = (EEInputPhotoConfigureFn)GetProcAddress(
             hub, "EEInputPhotoConfigure");
+    }
+    if (!g_inputPhotoSetRoll) {
+        g_inputPhotoSetRoll = (EEInputPhotoSetRollFn)GetProcAddress(
+            hub, "EEInputPhotoSetRoll");
     }
     if (!g_inputPhotoGetState) {
         g_inputPhotoGetState = (EEInputPhotoGetStateFn)GetProcAddress(
@@ -2490,9 +2514,13 @@ void DrawPhotoPage() {
     Hint(Tr("In Photo Mode: WASD/QE move, mouse or right stick looks, Shift "
             "moves faster, Enter captures, G cycles the grid, mouse wheel or "
             "[ ] adjusts FOV, 1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
+    Hint(Tr("Roll / tilt: Z / C tilt left/right (1 degree, hold repeats), "
+            "V snaps 0/+90/-90 degrees, X resets to level."));
     Hint(Tr("Gamepad: D-pad up/down adjusts FOV (hold X for fine steps), "
-            "D-pad left/right cycles 24/35/50/85 mm, B resets FOV, Y moves "
-            "faster, A captures, RB cycles the grid."));
+            "D-pad left/right tilts (hold repeats), hold X with D-pad "
+            "left/right to cycle 24/35/50/85 mm, R3 snaps roll 0/+90/-90 "
+            "degrees, L3 resets roll, B resets FOV, Y moves faster, A "
+            "captures, RB cycles the grid."));
     Hint(Tr("Frame stepping: F (keyboard) or LB (gamepad) advances the paused "
             "simulation by one frame, for impacts, animation or effects."));
 
@@ -2507,6 +2535,12 @@ void DrawPhotoPage() {
                  "%d", "live");
     if (BlueButton(Tr("Reset FOV to gameplay FOV"))) {
         g_photoValues.fov = PhotoGameplayFov();
+        PhotoApplyHubConfiguration();
+    }
+    RowSliderInt(Tr("Roll / tilt (degrees)"), &g_photoValues.roll, -90, 90,
+                 "%d", "live");
+    if (BlueButton(Tr("Reset roll to level"))) {
+        g_photoValues.roll = 0;
         PhotoApplyHubConfiguration();
     }
     Hint(Tr("Captures are saved as PNG in Pictures\\Enslaved Enhanced without "
@@ -3860,8 +3894,29 @@ bool g_photoBracketLWasDown = false;
 bool g_photoBracketRWasDown = false;
 bool g_photoRWasDown = false;
 bool g_photoFWasDown = false;
+bool g_photoVWasDown = false;
+bool g_photoXWasDown = false;
+bool g_photoRollLeftWasDown = false;
+bool g_photoRollRightWasDown = false;
+DWORD g_photoRollLeftNextTick = 0;
+DWORD g_photoRollRightNextTick = 0;
 bool g_photoNumWasDown[4] = { false, false, false, false };
 int g_photoLastStepCount = -1;
+
+int PhotoClampRoll(int roll) {
+    if (roll < -90) return -90;
+    if (roll > 90) return 90;
+    return roll;
+}
+
+/* Snap cycle shared by keyboard V and gamepad R3: 0 -> +90 -> -90 -> 0.
+   Any intermediate tilt (from continuous Z/C or D-pad steps) returns to 0
+   first. */
+int PhotoNextRollSnap(int roll) {
+    if (roll == 0) return 90;
+    if (roll == 90) return -90;
+    return 0;
+}
 
 bool KeyPressedEdge(int vk, bool* wasDown) {
     const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -3878,11 +3933,22 @@ void PhotoSetStatus(const char* fmt, ...) {
     g_photoStatusTick = GetTickCount();
 }
 
+void PhotoSetRollStatus(int roll) {
+    if (roll > 0) {
+        PhotoSetStatus("Roll +%d deg", roll);
+    } else {
+        PhotoSetStatus("Roll %d deg", roll);
+    }
+}
+
 void PhotoApplyHubConfiguration() {
     ResolveInputHub();
     if (g_inputPhotoConfigure) {
         g_inputPhotoConfigure((float)g_photoValues.fov,
                               (float)g_photoValues.moveSpeed, 1);
+    }
+    if (g_inputPhotoSetRoll) {
+        g_inputPhotoSetRoll(g_photoValues.roll);
     }
 }
 
@@ -4275,25 +4341,31 @@ void DrawPhotoOverlay() {
     const ImU32 dimColor = IM_COL32(140, 156, 178, 190);
     const ImU32 barColor = IM_COL32(0, 0, 0, 145);
 
+    char rollText[16];
+    _snprintf_s(rollText, sizeof(rollText), _TRUNCATE,
+                g_photoValues.roll > 0 ? "+%d" : "%d", g_photoValues.roll);
     char info[256];
     _snprintf_s(info, sizeof(info), _TRUNCATE,
-                "**PHOTO MODE**   FOV %d deg (~%d mm)   Grid: %s   Speed %d%%",
+                "**PHOTO MODE**   FOV %d deg (~%d mm)   Roll: %s deg   Grid: %s   Speed %d%%",
                 g_photoValues.fov, PhotoFocalFromFov(g_photoValues.fov),
-                gridName, g_photoValues.moveSpeed);
+                rollText, gridName, g_photoValues.moveSpeed);
     DrawPhotoRichLine(dl, info, 24.0f * uiScale, 24.0f * uiScale, false,
                       uiScale, barColor, normalColor, boldColor, dimColor);
 
     const char* padHelp =
         "**Gamepad:**  **L-stick** move  ~~|~~  **R-stick** look  ~~|~~  "
         "**LT/RT** down/up  ~~|~~  **D-pad \xE2\x86\x91/\xE2\x86\x93** FOV "
-        "(**X** fine)  ~~|~~  **D-pad \xE2\x86\x90/\xE2\x86\x92** focal length  ~~|~~  "
-        "**B** reset FOV  ~~|~~  **Y** faster  ~~|~~  **A** capture  ~~|~~  "
-        "**LB** step frame  ~~|~~  **RB** grid";
+        "(**X** fine)  ~~|~~  **D-pad \xE2\x86\x90/\xE2\x86\x92** roll  ~~|~~  "
+        "**X+D-pad \xE2\x86\x90/\xE2\x86\x92** focal length  ~~|~~  "
+        "**R3** roll 0/\xC2\xB1" "90  ~~|~~  **L3** roll 0  ~~|~~  **B** reset FOV  ~~|~~  "
+        "**Y** faster  ~~|~~  **A** capture  ~~|~~  **LB** step frame  ~~|~~  **RB** grid";
     const char* kbHelp =
         "**KB/M:**  **WASD/\xE2\x86\x91\xE2\x86\x93** move  ~~|~~  **Q/E** down/up  ~~|~~  "
-        "**\xE2\x86\x90/\xE2\x86\x92** turn  ~~|~~  **Mouse** look  ~~|~~  **Shift** faster  ~~|~~  "
-        "**Enter** capture  ~~|~~  **F** step frame  ~~|~~  **G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  "
-        "**1-4** 24/35/50/85 mm  ~~|~~  **R** reset FOV  ~~|~~  **P** exit";
+        "**\xE2\x86\x90/\xE2\x86\x92** turn  ~~|~~  **Mouse** look  ~~|~~  "
+        "**Z/C** roll  ~~|~~  **V** roll 0/\xC2\xB1" "90  ~~|~~  **X** roll 0  ~~|~~  "
+        "**Shift** faster  ~~|~~  **Enter** capture  ~~|~~  **F** step frame  ~~|~~  "
+        "**G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  **1-4** 24/35/50/85 mm  ~~|~~  "
+        "**R** reset FOV  ~~|~~  **P** exit";
 
     /* Stack the two prompt bars from the bottom edge up so they never overlap
        at any resolution or UI scale. */
@@ -4349,6 +4421,51 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
     if (KeyPressedEdge('F', &g_photoFWasDown) && g_inputPhotoRequestStep) {
         g_inputPhotoRequestStep();
     }
+    /* Roll / tilt: Z/C tilt left/right (1 degree, hold repeats), V snaps
+       0/+90/-90 degrees, X returns to level. The hub writes the value into
+       the debug camera's POV rotation roll on the game thread. */
+    const DWORD rollNow = GetTickCount();
+    const bool zDown = (GetAsyncKeyState('Z') & 0x8000) != 0;
+    if (zDown && g_photoValues.roll > -90) {
+        if (!g_photoRollLeftWasDown) {
+            g_photoValues.roll = PhotoClampRoll(g_photoValues.roll - 1);
+            g_photoRollLeftNextTick = rollNow + 320;
+            changed = true;
+        } else if ((LONG)(rollNow - g_photoRollLeftNextTick) >= 0) {
+            g_photoValues.roll = PhotoClampRoll(g_photoValues.roll - 1);
+            g_photoRollLeftNextTick = rollNow + 30;
+            changed = true;
+        }
+    }
+    g_photoRollLeftWasDown = zDown;
+    const bool cDown = (GetAsyncKeyState('C') & 0x8000) != 0;
+    if (cDown && g_photoValues.roll < 90) {
+        if (!g_photoRollRightWasDown) {
+            g_photoValues.roll = PhotoClampRoll(g_photoValues.roll + 1);
+            g_photoRollRightNextTick = rollNow + 320;
+            changed = true;
+        } else if ((LONG)(rollNow - g_photoRollRightNextTick) >= 0) {
+            g_photoValues.roll = PhotoClampRoll(g_photoValues.roll + 1);
+            g_photoRollRightNextTick = rollNow + 30;
+            changed = true;
+        }
+    }
+    g_photoRollRightWasDown = cDown;
+    if (KeyPressedEdge('V', &g_photoVWasDown)) {
+        const int next = PhotoNextRollSnap(g_photoValues.roll);
+        if (next != g_photoValues.roll) {
+            g_photoValues.roll = next;
+            PhotoSetRollStatus(next);
+            changed = true;
+        }
+    }
+    if (KeyPressedEdge('X', &g_photoXWasDown)) {
+        if (g_photoValues.roll != 0) {
+            g_photoValues.roll = 0;
+            PhotoSetRollStatus(0);
+            changed = true;
+        }
+    }
     if (KeyPressedEdge('G', &g_photoGWasDown)) {
         g_photoValues.grid = (g_photoValues.grid + 1) % 3;
         changed = true;
@@ -4383,7 +4500,9 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
     }
     /* Gamepad mapping from the hub (Unreal Engine Unlocker style):
        D-pad up/down = FOV steps (hold repeats; X = fine), D-pad left/right
-       = focal-length presets, B = reset FOV, A = capture, RB = grid. */
+       = roll steps (hold repeats) or, with X held, focal-length presets;
+       R3 = roll snap 0/+90/-90, L3 = roll reset, B = reset FOV, A = capture,
+       RB = grid. */
     if (g_inputPhotoPadFov) {
         const int delta = g_inputPhotoPadFov();
         if (delta != 0) {
@@ -4419,12 +4538,37 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
             }
         }
     }
+    if (g_inputPhotoPadRoll) {
+        const int delta = g_inputPhotoPadRoll();
+        if (delta != 0) {
+            const int next = PhotoClampRoll(g_photoValues.roll + delta);
+            if (next != g_photoValues.roll) {
+                g_photoValues.roll = next;
+                changed = true;
+            }
+        }
+    }
     if (g_inputPhotoPadFlags) {
         const unsigned flags = g_inputPhotoPadFlags();
         if (flags & EE_PHOTO_PAD_FLAG_RESET) {
             const int gameplayFov = PhotoGameplayFov();
             if (g_photoValues.fov != gameplayFov) {
                 g_photoValues.fov = gameplayFov;
+                changed = true;
+            }
+        }
+        if (flags & EE_PHOTO_PAD_FLAG_ROLL_RESET) {
+            if (g_photoValues.roll != 0) {
+                g_photoValues.roll = 0;
+                PhotoSetRollStatus(0);
+                changed = true;
+            }
+        }
+        if (flags & EE_PHOTO_PAD_FLAG_ROLL_SNAP) {
+            const int next = PhotoNextRollSnap(g_photoValues.roll);
+            if (next != g_photoValues.roll) {
+                g_photoValues.roll = next;
+                PhotoSetRollStatus(next);
                 changed = true;
             }
         }

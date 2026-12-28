@@ -542,20 +542,27 @@ volatile LONG g_photoChordCount = 0;
    D-pad movement) are hidden from the game:
      D-pad up/down    FOV zoom in/out, hold repeats (X held = 1 degree fine
                       steps instead of 2 degree steps)
-     D-pad left/right focal-length presets (24/35/50/85 mm cycle)
+     D-pad left/right roll / tilt left/right in 5 degree steps, hold repeats
+     X + D-pad left/right
+                      focal-length presets (24/35/50/85 mm cycle)
      B                reset FOV to the live gameplay FOV
      X (hold)         fine FOV modifier
      Y (hold)         speed boost (fed to the game as synthetic B, the debug
                       camera's MoreSpeed binding)
      A                capture photo
      RB               cycle framing grid
-   hudgui polls the counters through EEInputTakePhotoPadFov/Preset/Flags. */
+     L3               reset roll to 0 degrees
+     R3               cycle roll snap 0 / +90 / -90 degrees
+   hudgui polls the counters through EEInputTakePhotoPadFov/Preset/Roll/Flags. */
 volatile LONG g_photoPadFovDelta = 0;
 volatile LONG g_photoPadPreset = 0;
+volatile LONG g_photoPadRollDelta = 0;
 volatile LONG g_photoPadFlags = 0;
 WORD g_photoPadPrevButtons = 0;
 WORD g_photoPadDirHeld = 0;   /* 1 = up, 2 = down */
+WORD g_photoPadRollDirHeld = 0;   /* 1 = left, 2 = right */
 DWORD g_photoPadNextTick = 0;
+DWORD g_photoPadRollNextTick = 0;
 bool g_photoPadWasActive = false;
 DWORD g_photoVerticalTick = 0;
 bool g_debugInjectRequested = false;
@@ -576,6 +583,7 @@ void RequestDebugCameraToggle() {
 volatile LONG g_photoActive = 0;
 float g_photoWantFov = 65.0f;
 float g_photoWantSpeed = 1.0f;
+volatile LONG g_photoWantRoll = 0;
 float g_photoGameplayFov = 65.0f;
 int g_photoHideDebugHud = 1;
 volatile LONG g_photoStateBits = 0;
@@ -599,6 +607,7 @@ struct PhotoGameObjects {
     void* cam;
     void* camClass;
     int camLockedFovOff, camLockedFovMask, camLockedFovValueOff;
+    int camCacheOff;
     void* hud;
     void* hudClass;
     int hiddenOff, hiddenMask;
@@ -622,6 +631,8 @@ float g_photoOrigDesiredFov = 0.0f;
 float g_photoOrigCamLockedFov = 0.0f;
 unsigned g_photoOrigCamLockedFovDword = 0;
 bool g_photoOrigCamLockedFovValid = false;
+int g_photoOrigPovRoll = 0;
+bool g_photoOrigPovRollValid = false;
 float g_photoOrigSpeed = 0.0f;
 float g_photoOrigTimeDilation = 1.0f;
 float g_photoOrigCtd = 1.0f;
@@ -1006,6 +1017,7 @@ void ApplyPhotoState(DWORD now) {
             g_photoGame.camLockedFovOff = 0;
             g_photoGame.camLockedFovMask = 0;
             g_photoGame.camLockedFovValueOff = 0;
+            g_photoGame.camCacheOff = 0;
             g_photoGame.hud = NULL;
             g_photoGame.hudClass = NULL;
             g_photoGame.hiddenOff = 0;
@@ -1041,6 +1053,14 @@ void ApplyPhotoState(DWORD now) {
                                  &g_photoGame.camLockedFovMask);
                     FindProperty(g_photoGame.camClass, "LockedFOV",
                                  &g_photoGame.camLockedFovValueOff, NULL);
+                    /* CameraCache entry layout (verified live): TimeStamp
+                       +0, POV.Location +4 (X/Y/Z), POV.Rotation +0x10
+                       (Pitch/Yaw/Roll int32s), POV.FOV +0x1C. The rendered
+                       view reads POV.Rotation directly; mouse/stick look
+                       only updates Pitch/Yaw, so writing Roll there tilts
+                       the frame without touching the camera's own look. */
+                    FindProperty(g_photoGame.camClass, "CameraCache",
+                                 &g_photoGame.camCacheOff, NULL);
                 }
             }
             if (!g_photoGame.hudClass) {
@@ -1089,6 +1109,12 @@ void ApplyPhotoState(DWORD now) {
                     g_photoOrigCamLockedFov =
                         *(float*)(cam + g_photoGame.camLockedFovValueOff);
                     g_photoOrigCamLockedFovValid = true;
+                }
+                g_photoOrigPovRollValid = false;
+                if (g_photoGame.cam && g_photoGame.camCacheOff > 0) {
+                    g_photoOrigPovRoll = *(int*)((unsigned char*)g_photoGame.cam +
+                                                 g_photoGame.camCacheOff + 24);
+                    g_photoOrigPovRollValid = true;
                 }
                 g_photoOrigCtd = 1.0f;
                 if (g_photoGame.customTimeDilationOff > 0) {
@@ -1161,6 +1187,24 @@ void ApplyPhotoState(DWORD now) {
                     *(float*)(dbg + g_photoGame.speedOff) =
                         g_photoOrigSpeed * g_photoWantSpeed;
                     g_photoAppliedSpeed = g_photoWantSpeed;
+                }
+                if (debugActive && g_photoGame.cam && g_photoGame.camCacheOff > 0) {
+                    /* Roll / tilt: CameraCache POV.Rotation.Roll sits 24
+                       bytes after the CameraCache start (4 TimeStamp + 12
+                       Location + 8 Pitch/Yaw). Mouse/stick look rewrites
+                       only Pitch/Yaw, so the roll sticks while looking,
+                       moving and frame-stepping; re-write it every poll in
+                       case anything resets it. */
+                    LONG rollDeg = InterlockedCompareExchange(&g_photoWantRoll, 0, 0);
+                    if (rollDeg < -90) rollDeg = -90;
+                    if (rollDeg > 90) rollDeg = 90;
+                    const int rollUnits = (int)((rollDeg * 65536 +
+                                                 (rollDeg >= 0 ? 180 : -180)) / 360);
+                    int* roll = (int*)((unsigned char*)g_photoGame.cam +
+                                       g_photoGame.camCacheOff + 24);
+                    if (*roll != rollUnits) {
+                        *roll = rollUnits;
+                    }
                 }
                 if (g_photoHideDebugHud) {
                     if (g_photoGame.showHudOff > 0 && g_photoGame.showHudMask != 0) {
@@ -1258,6 +1302,12 @@ void ApplyPhotoState(DWORD now) {
                     *(unsigned*)(cam + g_photoGame.camLockedFovOff) =
                         g_photoOrigCamLockedFovDword;
                 }
+                if (g_photoOrigPovRollValid && g_photoGame.cam &&
+                    g_photoGame.camCacheOff > 0) {
+                    *(int*)((unsigned char*)g_photoGame.cam +
+                            g_photoGame.camCacheOff + 24) = g_photoOrigPovRoll;
+                }
+                g_photoOrigPovRollValid = false;
                 if (g_photoGame.customTimeDilationOff > 0) {
                     *(float*)(dbg + g_photoGame.customTimeDilationOff) =
                         g_photoOrigCtd;
@@ -1320,8 +1370,9 @@ int DebugCameraModeFromCache() {
    trigger movement or keyboard movement keys to the pausing controller, and
    the debug camera's vertical aUp axis is ignored while paused. The hub
    therefore rewrites the pad state the debug camera reads and drives height:
-   - real D-pad, A/B/X/Y and LB/RB are hidden (they drive Photo Mode FOV/mm,
-     reset, capture, grid and boost instead) and Y-held maps to B (MoreSpeed),
+   - real D-pad, A/B/X/Y, LB/RB and L3/R3 are hidden (they drive Photo Mode
+     FOV/roll/mm, reset, capture, grid, boost and roll snaps instead) and
+     Y-held maps to B (MoreSpeed),
    - WASD and arrow up/down mirror into the left stick, arrow left/right into
      the right stick (look) and Shift adds B (boost) while the game window is
      foreground,
@@ -1341,7 +1392,9 @@ void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
                        XINPUT_GAMEPAD_DPAD_LEFT |
                        XINPUT_GAMEPAD_DPAD_RIGHT |
                        XINPUT_GAMEPAD_LEFT_SHOULDER |
-                       XINPUT_GAMEPAD_RIGHT_SHOULDER);
+                       XINPUT_GAMEPAD_RIGHT_SHOULDER |
+                       XINPUT_GAMEPAD_LEFT_THUMB |
+                       XINPUT_GAMEPAD_RIGHT_THUMB);
     if (realButtons & XINPUT_GAMEPAD_Y) {
         buttons |= XINPUT_GAMEPAD_B;   /* UUU-style Y = speed boost */
     }
@@ -1458,6 +1511,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
                 g_photoPadDirHeld = (b & XINPUT_GAMEPAD_DPAD_UP) ? 1 :
                     ((b & XINPUT_GAMEPAD_DPAD_DOWN) ? 2 : 0);
                 g_photoPadNextTick = now + 320;
+                g_photoPadRollDirHeld = (b & XINPUT_GAMEPAD_DPAD_LEFT) ? 1 :
+                    ((b & XINPUT_GAMEPAD_DPAD_RIGHT) ? 2 : 0);
+                g_photoPadRollNextTick = now + 320;
             }
             const WORD pressed = (WORD)(b & ~g_photoPadPrevButtons);
             const bool fine = (b & XINPUT_GAMEPAD_X) != 0;
@@ -1482,11 +1538,37 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             } else {
                 g_photoPadDirHeld = 0;
             }
-            if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) {
-                InterlockedExchangeAdd(&g_photoPadPreset, -1);
-            }
-            if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) {
-                InterlockedExchangeAdd(&g_photoPadPreset, 1);
+            /* D-pad left/right: roll/tilt in 5 degree steps (hold repeats).
+               With X held the same D-pad pair cycles the focal-length presets
+               instead (press edge only), as before. */
+            if (fine) {
+                if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) {
+                    InterlockedExchangeAdd(&g_photoPadPreset, -1);
+                }
+                if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) {
+                    InterlockedExchangeAdd(&g_photoPadPreset, 1);
+                }
+                g_photoPadRollDirHeld = 0;
+            } else {
+                const int rollDir = (b & XINPUT_GAMEPAD_DPAD_LEFT) ? 1 :
+                    ((b & XINPUT_GAMEPAD_DPAD_RIGHT) ? 2 : 0);
+                if (rollDir != 0) {
+                    bool emit = false;
+                    if ((WORD)rollDir != g_photoPadRollDirHeld) {
+                        g_photoPadRollDirHeld = (WORD)rollDir;
+                        emit = true;
+                        g_photoPadRollNextTick = now + 320;
+                    } else if ((LONG)(now - g_photoPadRollNextTick) >= 0) {
+                        emit = true;
+                        g_photoPadRollNextTick = now + 50;
+                    }
+                    if (emit) {
+                        InterlockedExchangeAdd(&g_photoPadRollDelta,
+                                               rollDir == 1 ? -5 : 5);
+                    }
+                } else {
+                    g_photoPadRollDirHeld = 0;
+                }
             }
             LONG flags = 0;
             if (pressed & XINPUT_GAMEPAD_B) flags |= EE_PHOTO_PAD_FLAG_RESET;
@@ -1498,6 +1580,21 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
                 /* LB = advance the paused simulation one frame. */
                 InterlockedIncrement(&g_photoStepRequests);
             }
+            /* Roll snap/reset on stick clicks. Suppress them while the panel
+               chord (L3+R3) or the Photo Mode exit chord (View/Back+R3) is
+               being completed so those chords never change the roll. */
+            const bool bothThumbs =
+                (b & XINPUT_GAMEPAD_LEFT_THUMB) &&
+                (b & XINPUT_GAMEPAD_RIGHT_THUMB);
+            const bool backHeld = (b & XINPUT_GAMEPAD_BACK) != 0;
+            if (!bothThumbs && !backHeld) {
+                if (pressed & XINPUT_GAMEPAD_LEFT_THUMB) {
+                    flags |= EE_PHOTO_PAD_FLAG_ROLL_RESET;
+                }
+                if (pressed & XINPUT_GAMEPAD_RIGHT_THUMB) {
+                    flags |= EE_PHOTO_PAD_FLAG_ROLL_SNAP;
+                }
+            }
             if (flags) {
                 InterlockedExchangeAdd(&g_photoPadFlags, flags);
             }
@@ -1507,6 +1604,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             g_photoPadWasActive = false;
             g_photoPadPrevButtons = 0;
             g_photoPadDirHeld = 0;
+            g_photoPadRollDirHeld = 0;
         }
     }
 
@@ -1928,6 +2026,10 @@ extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoPadPreset(void) {
     return (int)InterlockedExchange(&g_photoPadPreset, 0);
 }
 
+extern "C" __declspec(dllexport) int __cdecl EEInputTakePhotoPadRoll(void) {
+    return (int)InterlockedExchange(&g_photoPadRollDelta, 0);
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputTakePhotoPadFlags(void) {
     return (unsigned)InterlockedExchange(&g_photoPadFlags, 0);
 }
@@ -1950,6 +2052,12 @@ extern "C" __declspec(dllexport) void __cdecl EEInputPhotoConfigure(
     g_photoWantFov = fovDegrees;
     g_photoWantSpeed = speed;
     g_photoHideDebugHud = hideDebugHud ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputPhotoSetRoll(int rollDegrees) {
+    if (rollDegrees < -90) rollDegrees = -90;
+    if (rollDegrees > 90) rollDegrees = 90;
+    InterlockedExchange(&g_photoWantRoll, (LONG)rollDegrees);
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputPhotoGetState(void) {

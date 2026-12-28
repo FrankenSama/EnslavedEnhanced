@@ -52,15 +52,19 @@ typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
 typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadFovFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadPresetFn)(void);
+typedef int (__cdecl *EEInputTakePhotoPadRollFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoPadFlagsFn)(void);
 typedef float (__cdecl *EEInputPhotoGameplayFovFn)(void);
 
-#define EE_PHOTO_PAD_FLAG_RESET   0x0001u
-#define EE_PHOTO_PAD_FLAG_CAPTURE 0x0002u
-#define EE_PHOTO_PAD_FLAG_GRID    0x0004u
+#define EE_PHOTO_PAD_FLAG_RESET      0x0001u
+#define EE_PHOTO_PAD_FLAG_CAPTURE    0x0002u
+#define EE_PHOTO_PAD_FLAG_GRID       0x0004u
+#define EE_PHOTO_PAD_FLAG_ROLL_RESET 0x0008u
+#define EE_PHOTO_PAD_FLAG_ROLL_SNAP  0x0010u
 typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
 typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
                                                 int hideDebugHud);
+typedef void (__cdecl *EEInputPhotoSetRollFn)(int rollDegrees);
 typedef unsigned (__cdecl *EEInputPhotoGetStateFn)(void);
 typedef void (__cdecl *EEInputPhotoRequestStepFn)(void);
 typedef int (__cdecl *EEInputPhotoGetStepCountFn)(void);
