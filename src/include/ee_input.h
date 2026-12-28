@@ -10,6 +10,8 @@
      EEInputGetBlock()                 current block mask
      EEInputGetRawState(index, state)  real XInput state, ignoring blocks
      EEInputGetUiState()               UI / hotswap state bits (see below)
+     EEInputGetMenuCursorTexture()     the game's native UI cursor texture (or NULL)
+     EEInputGetGameViewportFullscreen() 1 when the game viewport is fullscreen
      EEInputReloadSettings()           re-read plugins\input.ini now
      EEInputInjectDebugCamToggle()     toggle the built-in debug camera (L3+R3)
      EEInputTakePhotoChord()           consume a View/Back+R3 Photo Mode press
@@ -47,6 +49,8 @@ typedef unsigned (__cdecl *EEInputGetBlockFn)(void);
 typedef unsigned long (__cdecl *EEInputGetRawStateFn)(unsigned long index,
                                                       void* state);
 typedef unsigned (__cdecl *EEInputGetUiStateFn)(void);
+typedef void* (__cdecl *EEInputGetMenuCursorTextureFn)(void);
+typedef int (__cdecl *EEInputGetGameViewportFullscreenFn)(void);
 typedef void (__cdecl *EEInputReloadSettingsFn)(void);
 typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);

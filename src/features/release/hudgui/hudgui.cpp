@@ -50,6 +50,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <intrin.h>
 #include <string>
 
 #include "imgui.h"
@@ -91,6 +92,8 @@ ImFont* g_fontPhotoBold = NULL;
 EEInputSetBlockFn g_inputSetBlock = NULL;
 EEInputGetRawStateFn g_inputGetRawState = NULL;
 EEInputGetUiStateFn g_inputGetUiState = NULL;
+EEInputGetMenuCursorTextureFn g_inputGetMenuCursorTexture = NULL;
+EEInputGetGameViewportFullscreenFn g_inputGetGameViewportFullscreen = NULL;
 EEInputReloadSettingsFn g_inputReloadSettings = NULL;
 EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
 EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
@@ -1190,6 +1193,7 @@ bool g_inputHubWarned = false;
 
 void ResolveInputHub() {
     if (g_inputSetBlock && g_inputGetRawState && g_inputGetUiState &&
+        g_inputGetMenuCursorTexture && g_inputGetGameViewportFullscreen &&
         g_inputReloadSettings && g_inputInjectDebugCam && g_inputTakePhotoChord &&
         g_inputPhotoSetActive && g_inputPhotoConfigure && g_inputPhotoGetState) {
         return;
@@ -1215,6 +1219,15 @@ void ResolveInputHub() {
     if (!g_inputGetUiState) {
         g_inputGetUiState =
             (EEInputGetUiStateFn)GetProcAddress(hub, "EEInputGetUiState");
+    }
+    if (!g_inputGetMenuCursorTexture) {
+        g_inputGetMenuCursorTexture = (EEInputGetMenuCursorTextureFn)GetProcAddress(
+            hub, "EEInputGetMenuCursorTexture");
+    }
+    if (!g_inputGetGameViewportFullscreen) {
+        g_inputGetGameViewportFullscreen =
+            (EEInputGetGameViewportFullscreenFn)GetProcAddress(
+                hub, "EEInputGetGameViewportFullscreen");
     }
     if (!g_inputReloadSettings) {
         g_inputReloadSettings =
@@ -4603,6 +4616,371 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
     }
 }
 
+/* ---- native menu cursor in every window mode (Wave 1 feedback) ------------
+   The game's UI cursor is its own texture (Cursors.Arrow, held in
+   GameUISceneClient.CurrentMouseCursor at +0xF4, a 32x32 UITexture). In
+   UISceneClient::PostRender the engine checks FViewport::IsFullscreen() right
+   after computing the render-cursor state and skips the cursor draw when it
+   is false, which is why only exclusive fullscreen ever showed it: display.asi
+   correctly tells the engine the viewport is a window in borderless/windowed
+   mode. The same PostRender builds a texture draw request from MousePosition
+   with the cursor's native size and sends it to UITexture::Draw (the virtual
+   at UITexture vtable +0x12C, RVA 0x009AF8C0).
+
+   What the plugin hooks (all byte-verified against this exe; if a check
+   fails the synthetic overlay stays as the fallback):
+     1. RVA 0x009B67E6: the `je` after the IsFullscreen call is replaced with
+        six NOPs, so borderless/windowed take the same cursor draw path as
+        fullscreen. The engine's own bRenderCursor / CurrentMouseCursor checks
+        still decide whether a cursor belongs on screen.
+     2. RVA 0x009AF8C0 (UITexture::Draw, jump hook): picks the cursor draw
+        out via the hub's EEInputGetMenuCursorTexture and hides it while the
+        hub parks the cursor for a pad takeover (EE_INPUT_UI_CURSOR_SUPPRESSED),
+        the panel or Photo Mode owns input, or [MenuMouse] Enabled=0 in a
+        non-fullscreen window (stock behaviour).
+     3. Arrow Texture2D surface-size getters (Texture2D vtable +0x124/+0x128,
+        wrapped lazily when the cursor texture is first seen): the draw
+        request's width/height is overwritten inside UITexture::Draw by this
+        texture size, so scaling the getters is what scales the drawn cursor.
+        Scale = backbufferHeight / 1920 * CursorSize / 100, which keeps the
+        documented CursorSize meaning (100% = 18 px at 1080p, 36 px at 4K;
+        the 32x32 Arrow texture grows by 36/32 at 2160p). Top-left stays
+        anchored at MousePosition.
+     4. RVA 0x01189090 (FViewport cursor-position getter, jump hook): only
+        for GameUISceneClient's per-frame poll (return address 0x009A670B)
+        while [MenuMouse] Enabled=1, maps raw client pixels into backbuffer
+        pixels when borderless renders below the monitor size (for example
+        1080p on a 4K desktop). Without this the engine's MousePosition, hover,
+        clicks and native cursor were all off by the stretch ratio.
+
+   With [MenuMouse] Enabled=1 the native cursor is used instead of the old
+   synthetic overlay arrow, in all window modes. With [MenuMouse] Enabled=0
+   the stock behaviour is kept: native cursor untouched (and unscaled) in
+   fullscreen, hidden in borderless/windowed. */
+typedef void (__fastcall *UiTextureDrawFn)(void* self, void* unused,
+                                           void* list, void* params);
+typedef float (__fastcall *TextureSurfaceSizeFn)(void* self, void* unused);
+typedef void (__fastcall *ViewportGetMousePosFn)(void* self, void* unused,
+                                                 int* outPos);
+UiTextureDrawFn g_realUiTextureDraw = NULL;
+TextureSurfaceSizeFn g_realTextureSurfaceWidth = NULL;
+TextureSurfaceSizeFn g_realTextureSurfaceHeight = NULL;
+ViewportGetMousePosFn g_realViewportGetMousePos = NULL;
+void* g_menuCursorArrowTexture = NULL;
+bool g_menuCursorArrowHooked = false;
+bool g_nativeMenuCursorHooked = false;
+bool g_nativeMenuCursorGatePatched = false;
+uintptr_t g_nativeCursorBase = 0;
+const uintptr_t kRvaUiTextureDraw = 0x009AF8C0u;
+const uintptr_t kRvaUiPostRenderCursorGate = 0x009B67E6u;
+const uintptr_t kRvaViewportGetMousePos = 0x01189090u;
+const uintptr_t kRvaUiMousePositionPollReturn = 0x009A670Bu;
+
+bool QueryMenuCursorBackbufferSize(int* outWidth, int* outHeight) {
+    if (g_backend == kPanelBackendDx10 && g_swapChain10) {
+        DXGI_SWAP_CHAIN_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        if (SUCCEEDED(g_swapChain10->GetDesc(&desc)) &&
+            desc.BufferDesc.Width > 0 && desc.BufferDesc.Height > 0) {
+            if (outWidth) *outWidth = (int)desc.BufferDesc.Width;
+            if (outHeight) *outHeight = (int)desc.BufferDesc.Height;
+            return true;
+        }
+    } else if (g_device) {
+        IDirect3DSwapChain9* chain = NULL;
+        if (SUCCEEDED(g_device->GetSwapChain(0, &chain)) && chain) {
+            D3DPRESENT_PARAMETERS present;
+            ZeroMemory(&present, sizeof(present));
+            const bool ok = SUCCEEDED(chain->GetPresentParameters(&present)) &&
+                            present.BackBufferWidth > 0 &&
+                            present.BackBufferHeight > 0;
+            const int width = (int)present.BackBufferWidth;
+            const int height = (int)present.BackBufferHeight;
+            chain->Release();
+            if (ok) {
+                if (outWidth) *outWidth = width;
+                if (outHeight) *outHeight = height;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+float MenuCursorBackbufferHeight() {
+    int width = 0, height = 0;
+    if (QueryMenuCursorBackbufferSize(&width, &height) && height > 0) {
+        return (float)height;
+    }
+    return g_autoScale > 0.1f ? g_autoScale * 1080.0f : 1080.0f;
+}
+
+float MenuCursorScale() {
+    float scale = (MenuCursorBackbufferHeight() / 1920.0f) *
+        ((float)g_inputValues.menuCursorSize / 100.0f);
+    if (scale < 0.05f) scale = 0.05f;
+    if (scale > 8.0f) scale = 8.0f;
+    return scale;
+}
+
+bool IsMenuCursorTexture(void* self) {
+    if (!self) {
+        return false;
+    }
+    ResolveInputHub();
+    void* cursorTexture = g_inputGetMenuCursorTexture
+        ? g_inputGetMenuCursorTexture() : NULL;
+    return cursorTexture && self == cursorTexture;
+}
+
+/* How the native cursor actually gets its drawn size:
+   UISceneClient::PostRender first asks the cursor UITexture for its image size
+   and fills a draw request (X, Y, width, height = MousePosition + 32x32), then
+   calls UITexture::Draw. Inside Draw, its helper (RVA 0x009A7360) looks at the
+   request context's explicit-size fields (+0x20/+0x24) or, when those are 0,
+   asks the underlying ImageTexture (Texture2D, UITexture +0xCC) for
+   GetSurfaceWidth/GetSurfaceHeight (Texture2D vtable +0x124/+0x128) and
+   overwrites the local width/height with that result. Changing the request's
+   width/height (or UITexture::GetImageSize) is therefore overwritten before
+   anything is drawn; scaling the Arrow Texture2D's surface-size getters is
+   what resizes the cursor. Those two shared vtable slots are wrapped lazily
+   when the cursor texture is first seen; every other Texture2D forwards
+   straight through. */
+float __fastcall ArrowTextureWidthDetour(void* self, void* unused) {
+    const float width = g_realTextureSurfaceWidth
+        ? g_realTextureSurfaceWidth(self, unused) : 0.0f;
+    if (g_inputValues.menuMouseEnabled != 0 && self &&
+        self == g_menuCursorArrowTexture) {
+        return width * MenuCursorScale();
+    }
+    return width;
+}
+
+float __fastcall ArrowTextureHeightDetour(void* self, void* unused) {
+    const float height = g_realTextureSurfaceHeight
+        ? g_realTextureSurfaceHeight(self, unused) : 0.0f;
+    if (g_inputValues.menuMouseEnabled != 0 && self &&
+        self == g_menuCursorArrowTexture) {
+        return height * MenuCursorScale();
+    }
+    return height;
+}
+
+void EnsureMenuCursorArrowHooked(void* cursorTexture) {
+    if (g_menuCursorArrowHooked || !cursorTexture) {
+        return;
+    }
+    void* arrowTexture =
+        *(void* const*)((const unsigned char*)cursorTexture + 0xCC);
+    if (!arrowTexture) {
+        return;
+    }
+    void** vtable = *(void***)arrowTexture;
+    if (!vtable) {
+        return;
+    }
+    void* previousWidth = hook::PatchVtable(
+        vtable, 0x124 / 4, (void*)&ArrowTextureWidthDetour);
+    if (!previousWidth) {
+        Log(EE_LEVEL_WARN, "hudgui: could not hook the cursor texture's width "
+            "getter - native cursor scaling left off");
+        return;
+    }
+    g_realTextureSurfaceWidth = (TextureSurfaceSizeFn)previousWidth;
+    void* previousHeight = hook::PatchVtable(
+        vtable, 0x128 / 4, (void*)&ArrowTextureHeightDetour);
+    if (!previousHeight) {
+        Log(EE_LEVEL_WARN, "hudgui: could not hook the cursor texture's height "
+            "getter - native cursor scaling left off");
+        return;
+    }
+    g_realTextureSurfaceHeight = (TextureSurfaceSizeFn)previousHeight;
+    g_menuCursorArrowTexture = arrowTexture;
+    g_menuCursorArrowHooked = true;
+    Log(EE_LEVEL_INFO, "hudgui: native cursor texture hooked (Arrow "
+        "Texture2D %08X, surface-size getters +0x124/+0x128)",
+        (unsigned)(uintptr_t)arrowTexture);
+}
+
+/* In borderless mode with a render size below the monitor (for example
+   1080p on a 4K monitor) display.asi stretches a 1920x1080 backbuffer over
+   the 3840x2160 window, while the game fills UISceneClient.MousePosition
+   from FViewport::GetCursorPosition (RVA 0x01189090) in raw client pixels.
+   Hover, clicks and the engine-drawn cursor would all be off by that ratio.
+   This hook only adjusts the call made by GameUISceneClient's per-frame
+   mouse update (return address RVA 0x009A670B) while [MenuMouse] Enabled=1,
+   mapping client pixels into backbuffer pixels; other viewport callers
+   (gameplay mouse look) are untouched. */
+void __fastcall ViewportGetMousePosDetour(void* self, void* unused,
+                                          int* outPos) {
+    if (g_realViewportGetMousePos) {
+        g_realViewportGetMousePos(self, unused, outPos);
+    }
+    if (!outPos || !self || !g_nativeCursorBase ||
+        _ReturnAddress() != (void*)(g_nativeCursorBase +
+                                    kRvaUiMousePositionPollReturn)) {
+        return;
+    }
+    if (g_inputValues.menuMouseEnabled == 0) {
+        return;
+    }
+    int backWidth = 0, backHeight = 0;
+    if (!QueryMenuCursorBackbufferSize(&backWidth, &backHeight) ||
+        backWidth <= 0 || backHeight <= 0) {
+        return;
+    }
+    const HWND hwnd = *(const HWND*)((const unsigned char*)self + 0x64);
+    RECT client = { 0, 0, 0, 0 };
+    if (!hwnd || !GetClientRect(hwnd, &client)) {
+        return;
+    }
+    const int clientWidth = client.right - client.left;
+    const int clientHeight = client.bottom - client.top;
+    if (clientWidth <= 0 || clientHeight <= 0 ||
+        (clientWidth == backWidth && clientHeight == backHeight)) {
+        return;
+    }
+    const float sx = (float)backWidth / (float)clientWidth;
+    const float sy = (float)backHeight / (float)clientHeight;
+    outPos[0] = (int)lroundf((float)outPos[0] * sx);
+    outPos[1] = (int)lroundf((float)outPos[1] * sy);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        Log(EE_LEVEL_INFO, "hudgui: menu mouse coordinates mapped from "
+            "%dx%d client to %dx%d backbuffer (%.3fx/%.3fx)",
+            clientWidth, clientHeight, backWidth, backHeight, sx, sy);
+    }
+}
+
+void __fastcall UiTextureDrawDetour(void* self, void* unused, void* list,
+                                    void* params) {
+    if (self && IsMenuCursorTexture(self)) {
+        const bool menuMouse = g_inputValues.menuMouseEnabled != 0;
+        bool draw = true;
+        if (menuMouse) {
+            if (!g_nativeMenuCursorGatePatched) {
+                /* Gate patch failed: the engine only draws in fullscreen;
+                   the synthetic overlay fallback covers every mode. */
+                draw = false;
+            } else {
+                const unsigned bits = g_inputGetUiState
+                    ? g_inputGetUiState() : 0;
+                if (g_open || g_photoActive ||
+                    (bits & (EE_INPUT_UI_BLOCKED |
+                             EE_INPUT_UI_CURSOR_SUPPRESSED)) != 0) {
+                    draw = false;
+                }
+            }
+        } else {
+            /* Stock behaviour while mouse-in-menus is off. */
+            const int fullscreen = g_inputGetGameViewportFullscreen
+                ? g_inputGetGameViewportFullscreen() : 1;
+            if (!fullscreen) {
+                draw = false;
+            }
+        }
+        if (!draw) {
+            return;
+        }
+        if (menuMouse) {
+            EnsureMenuCursorArrowHooked(self);
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log(EE_LEVEL_INFO, "hudgui: native menu cursor in every "
+                    "window mode (render height %.0f px, CursorSize %d%% "
+                    "-> %.2fx)", MenuCursorBackbufferHeight(),
+                    g_inputValues.menuCursorSize, MenuCursorScale());
+            }
+        }
+    }
+    if (g_realUiTextureDraw) {
+        g_realUiTextureDraw(self, unused, list, params);
+    }
+}
+
+bool InstallNativeMenuCursorHooks(uintptr_t base) {
+    if (!base) {
+        return false;
+    }
+    unsigned char* drawTarget = (unsigned char*)(base + kRvaUiTextureDraw);
+    /* sub esp,0x68; mov eax,[0x0234BA00] (8 position-independent bytes). */
+    static const unsigned char expectedDraw[8] = {
+        0x83, 0xEC, 0x68, 0xA1, 0x00, 0xBA, 0x34, 0x02
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (drawTarget[i] != expectedDraw[i]) {
+            Log(EE_LEVEL_WARN, "hudgui: UITexture::Draw at %08X does not match "
+                "this build - native menu cursor scaling left off (synthetic "
+                "overlay stays)", (unsigned)(uintptr_t)drawTarget);
+            return false;
+        }
+    }
+    unsigned char* gate = (unsigned char*)(base + kRvaUiPostRenderCursorGate);
+    /* je 0x009B6A00 after the FViewport::IsFullscreen call. */
+    static const unsigned char expectedGate[6] = {
+        0x0F, 0x84, 0x14, 0x02, 0x00, 0x00
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (gate[i] != expectedGate[i]) {
+            Log(EE_LEVEL_WARN, "hudgui: cursor fullscreen gate at %08X does not "
+                "match this build - native menu cursor left off (synthetic "
+                "overlay stays)", (unsigned)(uintptr_t)gate);
+            return false;
+        }
+    }
+    unsigned char* mousePosTarget =
+        (unsigned char*)(base + kRvaViewportGetMousePos);
+    /* sub esp,8; push esi; lea eax,[esp+4] (8 position-independent bytes). */
+    static const unsigned char expectedMousePos[8] = {
+        0x83, 0xEC, 0x08, 0x56, 0x8D, 0x44, 0x24, 0x04
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (mousePosTarget[i] != expectedMousePos[i]) {
+            Log(EE_LEVEL_WARN, "hudgui: FViewport::GetCursorPosition at %08X "
+                "does not match this build - menu mouse coordinate scaling in "
+                "non-native borderless sizes left off",
+                (unsigned)(uintptr_t)mousePosTarget);
+            return false;
+        }
+    }
+    g_nativeCursorBase = base;
+    void* mouseTrampoline = hook::InstallJmpHook(
+        mousePosTarget, (void*)&ViewportGetMousePosDetour, 8);
+    if (!mouseTrampoline) {
+        Log(EE_LEVEL_WARN, "hudgui: could not hook FViewport mouse position - "
+            "menu mouse coordinate scaling in non-native borderless sizes left "
+            "off");
+        return false;
+    }
+    g_realViewportGetMousePos = (ViewportGetMousePosFn)mouseTrampoline;
+    void* trampoline = hook::InstallJmpHook(drawTarget,
+                                            (void*)&UiTextureDrawDetour, 8);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "hudgui: could not hook UITexture::Draw - native "
+            "menu cursor scaling left off (synthetic overlay stays)");
+        return false;
+    }
+    g_realUiTextureDraw = (UiTextureDrawFn)trampoline;
+    g_nativeMenuCursorHooked = true;
+    static const unsigned char nops[6] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    if (!hook::WriteBytes(gate, nops, 6)) {
+        Log(EE_LEVEL_WARN, "hudgui: could not patch the cursor fullscreen gate "
+            "- native cursor stays fullscreen-only (synthetic overlay covers "
+            "borderless/windowed)");
+        return true;
+    }
+    g_nativeMenuCursorGatePatched = true;
+    Log(EE_LEVEL_INFO, "hudgui: native menu cursor hooked (UITexture::Draw at "
+        "%08X, fullscreen gate at %08X, mouse position at %08X); "
+        "borderless/windowed cursor enabled by [MenuMouse] Enabled, scaled by "
+        "CursorSize",
+        (unsigned)(uintptr_t)drawTarget, (unsigned)(uintptr_t)gate,
+        (unsigned)(uintptr_t)mousePosTarget);
+    return true;
+}
+
 void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     if (!g_settings.enabled) {
         return;
@@ -4676,7 +5054,11 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     const bool mouseIsUiDevice =
         (uiState & EE_INPUT_UI_HOTSWAP_MOUSE) ||
         !(uiState & EE_INPUT_UI_PAD_CONNECTED);
+    /* Once the native cursor hooks are active the engine draws (and this
+       plugin scales) the game's own cursor in every window mode, so the
+       synthetic overlay arrow is only a fallback for an unsupported exe. */
     const bool menuCursor = !g_open && !g_photoActive &&
+        !g_nativeMenuCursorGatePatched &&
         (uiState & EE_INPUT_UI_MENU_MOUSE_ON) &&
         (uiState & EE_INPUT_UI_FOREGROUND) &&
         !(uiState & EE_INPUT_UI_BLOCKED) &&
@@ -5134,6 +5516,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         Log(EE_LEVEL_WARN, "hudgui: could not intercept the game's cursor "
             "warp/clip imports");
     }
+
+    /* Native menu cursor in borderless/windowed (RVA-verified engine patches;
+       no-ops with a warning when the exe does not match). */
+    InstallNativeMenuCursorHooks(mainModule);
 
     /* Input capture/blocking and the L3+R3 F10 chord are owned by the shared
        input hub (input.asi); hudgui resolves its exports on first use. */

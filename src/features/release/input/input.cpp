@@ -26,8 +26,10 @@
      pad is reported absent so the game switches to its keyboard/mouse UI;
      the first pad input is reported connected in that same call. Gameplay
      (hudscale's HUD tick updating recently) leaves the pad completely alone.
-   - the menu cursor itself is drawn scaled by hudgui.asi from the UI state
-     bits exported here (EEInputGetUiState).
+   - the game's own native cursor texture is drawn scaled in every window
+     mode by hudgui.asi; this hub exports the UI state bits it needs
+     (EEInputGetUiState), the native cursor texture and the game viewport's
+     fullscreen bit.
    - menu mouse clicks: on prompt-only confirmation dialogs left-click =
      Enter (OK) and right-click = Escape (Back); right-click also acts as
      Back in every other menu scene (see PollMenuMouseClicks).
@@ -80,14 +82,14 @@ int g_loggedSettingsValid = 0;
 const char* kDefaultIni =
     "; Enslaved Enhanced shared input hub settings.\r\n"
     "[MenuMouse]\r\n"
-    "; 0 = stock input behaviour (controller wins while connected; no menu cursor overlay).\r\n"
+    "; 0 = stock input behaviour (controller wins while connected; no menu cursor in borderless/windowed).\r\n"
     "; 1 = last device used wins in menus: moving the mouse switches the game to\r\n"
-    ";     keyboard/mouse menus immediately (with a scaled menu cursor in every\r\n"
-    ";     window mode) and the first controller input switches back. Gameplay\r\n"
-    ";     keeps the pad untouched.\r\n"
+    ";     keyboard/mouse menus immediately (with the game's native cursor in\r\n"
+    ";     every window mode) and the first controller input switches back.\r\n"
+    ";     Gameplay keeps the pad untouched.\r\n"
     "Enabled=0\r\n"
-    "; Menu cursor height in percent of the 1080p design (100 = 18 px at 1080p,\r\n"
-    "; 36 px at 4K); scales with the render height.\r\n"
+    "; Native menu cursor height in percent of the 1080p design (100 = 18 px at\r\n"
+    "; 1080p, 36 px at 4K); scales with the render height.\r\n"
     "CursorSize=150\r\n"
     "; Hotswap only acts while a menu is waiting for the mouse, so gameplay always\r\n"
     "; keeps the controller exactly as the game intends.\r\n";
@@ -412,6 +414,7 @@ struct UiLookup {
     int activeScenesOff;      /* GameUISceneClient.ActiveScenes (TArray<UIScene*>) */
     int childrenOff;          /* UIObject.Children (TArray<UIObject*>) */
     int positionOff;          /* UIObject.Position (X, Y, W, H screen fractions) */
+    int cursorTextureOff;     /* UISceneClient.CurrentMouseCursor (UITexture*) */
 };
 
 UiLookup g_ui = { 0 };
@@ -561,6 +564,8 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             if (g_ui.uiSceneClientClass) {
                 FindProperty(g_ui.uiSceneClientClass, "bRenderCursor",
                              &g_ui.renderCursorOff, &g_ui.renderCursorMask);
+                FindProperty(g_ui.uiSceneClientClass, "CurrentMouseCursor",
+                             &g_ui.cursorTextureOff, NULL);
             }
         }
         if (!g_ui.gameViewportClass) {
@@ -2588,6 +2593,42 @@ extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetRawState(
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputGetUiState(void) {
     return (unsigned)InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+}
+
+/* The game's native UI cursor texture (Cursors.Arrow, held in
+   GameUISceneClient.CurrentMouseCursor) so hudgui's texture-draw hook can
+   pick the cursor call out of the other UI textures and scale it. */
+extern "C" __declspec(dllexport) void* __cdecl EEInputGetMenuCursorTexture(void) {
+    void* texture = NULL;
+    __try {
+        if (g_ui.uiSceneClient && g_ui.cursorTextureOff > 0) {
+            texture = *(void* const*)((const unsigned char*)g_ui.uiSceneClient +
+                                      g_ui.cursorTextureOff);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        texture = NULL;
+    }
+    return texture;
+}
+
+/* FViewport::IsFullscreen() is the viewport's first flag dword at +0x5C
+   (the same bit UISceneClient::PostRender calls at vtable slot +0x54).
+   hudgui uses it to keep the stock fullscreen-only cursor behaviour while
+   [MenuMouse] Enabled=0. Returns 0 (not fullscreen) when unknown. */
+extern "C" __declspec(dllexport) int __cdecl EEInputGetGameViewportFullscreen(void) {
+    int fullscreen = 0;
+    __try {
+        if (g_ui.gameViewport) {
+            const unsigned char* viewport =
+                *(const unsigned char* const*)((const unsigned char*)g_ui.gameViewport + 0x40);
+            if (viewport) {
+                fullscreen = (*(const unsigned*)(viewport + 0x5C)) & 1;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fullscreen = 0;
+    }
+    return fullscreen;
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEInputReloadSettings(void) {
