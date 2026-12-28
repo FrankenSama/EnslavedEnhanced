@@ -40,6 +40,7 @@ extern "C" {
 #define EE_INPUT_UI_CINEMATIC       0x0400u /* PlayerController.bCinematicMode */
 #define EE_INPUT_UI_DEBUG_MODE1     0x0800u /* free debug camera controller active */
 #define EE_INPUT_UI_DEBUG_MODE2     0x1000u /* static debug camera active */
+#define EE_INPUT_UI_CURSOR_SUPPRESSED 0x2000u /* menu cursor parked for mouse -> pad switch */
 
 typedef void (__cdecl *EEInputSetBlockFn)(unsigned source, int enabled);
 typedef unsigned (__cdecl *EEInputGetBlockFn)(void);

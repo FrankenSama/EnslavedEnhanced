@@ -197,6 +197,17 @@ DWORD g_lastUiCacheTick = 0;
 bool g_padConnected = false;
 volatile LONG g_uiStateBits = 0;
 
+/* Menu cursor parking for mouse -> pad switches (see ServiceMenuHotswap): the
+   frontend pointer indicator follows the mouse-hovered item while the
+   highlight bar follows the pad selection, so the cursor is parked on a blank
+   corner while the pad owns the menus and restored (original position + motion
+   accumulated while parked) when the mouse takes over again. */
+bool g_padSwitchPending = false;
+DWORD g_padSwitchTick = 0;
+bool g_cursorParked = false;
+POINT g_cursorParkPos = { 0, 0 };
+POINT g_cursorRestorePos = { 0, 0 };
+
 bool PadIsActive(const XInputState* state) {
     const GamepadState& p = state->gamepad;
     if (p.buttons != 0) {
@@ -212,33 +223,89 @@ bool PadIsActive(const XInputState* state) {
            p.rightY > threshold || p.rightY < -threshold;
 }
 
+/* True when any ordinary keyboard key is currently held. GetAsyncKeyState is
+   the API the game itself imports and polls for the keyboard; GetKeyboardState
+   (the per-thread message-queue state) missed real hardware key presses even
+   though synthetic key events updated it, so keyboard input could not take
+   over from the pad in real use. Covers modifiers, Enter/Esc/Space/Tab/
+   Backspace, arrows and nav keys, digits, numpad, letters, F1-F24 and OEM
+   punctuation. The result is cached for 4 ms so the two per-frame poll paths
+   share one scan. */
+bool AnyKeyboardKeyDown() {
+    static DWORD lastTick = 0;
+    static bool lastResult = false;
+    const DWORD now = GetTickCount();
+    if (lastTick != 0 && now - lastTick < 4) {
+        return lastResult;
+    }
+    lastTick = now;
+    bool down = false;
+    for (int vk = 0x08; vk <= 0x0D && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    for (int vk = 0x10; vk <= 0x12 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    for (int vk = 0x1B; vk <= 0x28 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    if (!down) {
+        down = ((GetAsyncKeyState(0x2D) | GetAsyncKeyState(0x2E)) & 0x8000) != 0;
+    }
+    for (int vk = 0x30; vk <= 0x39 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    for (int vk = 0x41; vk <= 0x5C && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;   /* A-Z, Win keys */
+    }
+    for (int vk = 0x60; vk <= 0x6F && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;   /* numpad */
+    }
+    for (int vk = 0x70; vk <= 0x87 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;   /* F1-F24 */
+    }
+    for (int vk = 0x90; vk <= 0x92 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    for (int vk = 0xA0; vk <= 0xA5 && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;   /* L/R Shift/Ctrl/Alt */
+    }
+    for (int vk = 0xBA; vk <= 0xDF && !down; ++vk) {
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;   /* OEM punctuation */
+    }
+    lastResult = down;
+    return down;
+}
+
 /* Mouse or keyboard activity since the previous poll. The main mouse source
    is the game's own DirectInput mouse stream (see NoteMenuMouseActivity near
    the DirectInput detours): it sees every movement and click even when the
    game clips, hides or warps the Windows cursor while the pad is in control.
-   Cursor position and GetKeyboardState are kept as fallbacks. A two-pixel
-   threshold filters single-pixel jitter/aliasing, while any real mouse
-   movement switches the menu on the very next poll. The cursor is only
-   sampled while the game is foreground so an Alt+Tabbed pointer or another
-   window's typing never switches the game's input mode. */
+   Cursor position is kept as a fallback. A two-pixel threshold filters
+   single-pixel jitter/aliasing, while any real mouse movement switches the
+   menu on the very next poll. The cursor is only sampled while the game is
+   foreground so an Alt+Tabbed pointer or another window's typing never
+   switches the game's input mode. */
 volatile LONG g_menuMouseAccum = 0;
 POINT g_kbmLastCursor = { 0, 0 };
 bool g_kbmHaveCursor = false;
 int g_kbmCursorAccum = 0;
+bool g_kbmLastMouse = false;   /* last KeyboardOrMouseActive() was mouse-driven */
 
 void ResetKeyboardMouseTracking() {
     g_kbmHaveCursor = false;
     g_kbmCursorAccum = 0;
+    g_kbmLastMouse = false;
     InterlockedExchange(&g_menuMouseAccum, 0);
 }
 
 bool KeyboardOrMouseActive() {
-    bool active = false;
+    bool mouseActive = false;
 
     const LONG rawMouse = InterlockedCompareExchange(&g_menuMouseAccum, 0, 0);
     if (rawMouse >= 2) {
         InterlockedExchange(&g_menuMouseAccum, 0);
-        active = true;
+        mouseActive = true;
     }
 
     POINT cursor;
@@ -255,20 +322,16 @@ bool KeyboardOrMouseActive() {
             g_kbmCursorAccum += dx + dy;
             g_kbmLastCursor = cursor;
             if (g_kbmCursorAccum >= 2) {
-                active = true;
+                mouseActive = true;
             }
         }
     }
 
-    BYTE keys[256];
-    if (!active && GetKeyboardState(keys)) {
-        for (int vk = 1; vk < 256; ++vk) {
-            if (keys[vk] & 0x80) {
-                active = true;
-                break;
-            }
-        }
+    bool active = mouseActive;
+    if (!active && AnyKeyboardKeyDown()) {
+        active = true;
     }
+    g_kbmLastMouse = mouseActive;
     if (active) {
         g_kbmCursorAccum = 0;
         InterlockedExchange(&g_menuMouseAccum, 0);
@@ -472,6 +535,7 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     if (g_active == ActiveKeyboard) bits |= EE_INPUT_UI_HOTSWAP_MOUSE;
     if (g_active == ActivePad) bits |= EE_INPUT_UI_HOTSWAP_PAD;
     if (g_settings.menuMouseEnabled) bits |= EE_INPUT_UI_MENU_MOUSE_ON;
+    if (g_padSwitchPending || g_cursorParked) bits |= EE_INPUT_UI_CURSOR_SUPPRESSED;
     if (g_padConnected) bits |= EE_INPUT_UI_PAD_CONNECTED;
     if (GameIsForeground()) bits |= EE_INPUT_UI_FOREGROUND;
     if (g_blockMask != 0) bits |= EE_INPUT_UI_BLOCKED;
@@ -587,19 +651,118 @@ bool PollRealPadForHotswap(XInputState* outState) {
     return true;
 }
 
+/* ---- menu cursor parking (mouse -> pad hover clearing) -------------------
+   The frontend pointer indicator (chevron + line + ring notch) follows the
+   mouse-hovered item, while the highlight bar follows the pad selection.
+   After hovering an item, switching to pad with the cursor still over it
+   leaves the indicator pinned to that item when the D-pad moves the
+   highlight. Moving the cursor off the item while the game is still in mouse
+   mode clears the hover; so the hub parks the Windows cursor on a blank
+   corner as soon as pad input is seen, lets one frame pass (the game clears
+   its hover while still in mouse mode), then completes the switch on the next
+   DirectInput poll and forces the XInput re-poll. The cursor stays parked
+   while the pad owns the menus (the game hides the system cursor and the
+   overlay cursor is suppressed via EE_INPUT_UI_CURSOR_SUPPRESSED; extra mouse
+   motion is accumulated), and is restored to its original position plus
+   parked motion when the mouse takes over again / the menu closes / the
+   window loses focus. */
+void CancelPadSwitch() {
+    g_padSwitchPending = false;
+    g_padSwitchTick = 0;
+}
+
+bool MenuParkPoint(POINT* out) {
+    HWND window = GameWindow();
+    if (!window || !out) return false;
+    POINT pt = { 8, 8 };
+    if (!ClientToScreen(window, &pt)) return false;
+    *out = pt;
+    return true;
+}
+
+void ParkMenuCursor() {
+    if (g_cursorParked) return;
+    POINT cur;
+    if (!GetCursorPos(&cur)) return;
+    POINT park;
+    if (!MenuParkPoint(&park)) return;
+    g_cursorRestorePos = cur;
+    g_cursorParkPos = park;
+    g_cursorParked = true;
+    SetCursorPos(park.x, park.y);
+}
+
+void KeepMenuCursorParked() {
+    if (!g_cursorParked) return;
+    POINT cur;
+    if (!GetCursorPos(&cur)) return;
+    if (cur.x != g_cursorParkPos.x || cur.y != g_cursorParkPos.y) {
+        g_cursorRestorePos.x += cur.x - g_cursorParkPos.x;
+        g_cursorRestorePos.y += cur.y - g_cursorParkPos.y;
+        SetCursorPos(g_cursorParkPos.x, g_cursorParkPos.y);
+    }
+}
+
+void UnparkMenuCursor() {
+    if (!g_cursorParked) return;
+    g_cursorParked = false;
+    POINT cur;
+    if (GetCursorPos(&cur) &&
+        (cur.x != g_cursorParkPos.x || cur.y != g_cursorParkPos.y)) {
+        /* Include motion made while the pad or keyboard owned the menus (the
+           cursor may have moved freely from the park point). */
+        g_cursorRestorePos.x += cur.x - g_cursorParkPos.x;
+        g_cursorRestorePos.y += cur.y - g_cursorParkPos.y;
+    }
+    SetCursorPos(g_cursorRestorePos.x, g_cursorRestorePos.y);
+}
+
+/* Completes a mouse -> pad switch once at least one frame has passed with
+   the cursor parked: the game's UI has cleared its mouse hover by then. If
+   the pad tap ended before the switch completed, the pending state is
+   cancelled and the cursor restored. */
+void CompletePendingPadSwitch(DWORD now) {
+    g_padSwitchPending = false;
+    XInputState pad;
+    const bool connected = PollRealPadForHotswap(&pad);
+    g_padConnected = connected;
+    if (!connected || !PadIsActive(&pad)) {
+        UnparkMenuCursor();
+        UpdateUiStateCache(now, true);
+        return;
+    }
+    g_active = ActivePad;
+    InterlockedExchange(&g_menuMouseAccum, 0);
+    KeepMenuCursorParked();
+    ForceGamepadRepoll();
+    UpdateUiStateCache(now, true);
+    Log(EE_LEVEL_INFO, "input: hotswap: controller is active - reporting it "
+        "connected");
+}
+
 /* Runs from the DirectInput detours (every frame in menus) while mouse-in-menus
    is on. Keeps the UI state cache fresh, notices a controller when the game's
-   XInput retry is slow, and restores the pad immediately when a menu session
-   ends (e.g., gameplay started with the mouse) so the controller is not left
-   reported absent for up to 2 s. */
+   XInput retry is slow (clearing the mouse hover first), and restores the pad
+   immediately when a menu session ends (e.g., gameplay started with the
+   mouse) so the controller is not left reported absent for up to 2 s. */
 void ServiceMenuHotswap() {
-    if (!g_settings.menuMouseEnabled) return;
+    if (!g_settings.menuMouseEnabled) {
+        CancelPadSwitch();
+        UnparkMenuCursor();
+        return;
+    }
     const DWORD now = GetTickCount();
     UpdateUiStateCache(now);
     const LONG uiBits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
     const bool menuContext = (uiBits & EE_INPUT_UI_RENDER_CURSOR) != 0;
-    if (!GameIsForeground()) return;
+    if (!GameIsForeground()) {
+        CancelPadSwitch();
+        UnparkMenuCursor();
+        return;
+    }
     if (g_active == ActiveKeyboard && !menuContext) {
+        CancelPadSwitch();
+        UnparkMenuCursor();
         g_active = ActiveUnknown;
         ForceGamepadRepoll();
         UpdateUiStateCache(now, true);
@@ -607,8 +770,41 @@ void ServiceMenuHotswap() {
             "reported connected");
         return;
     }
-    if (g_active != ActiveKeyboard) return;
     if (!menuContext) return;
+    if (g_active == ActivePad) {
+        KeepMenuCursorParked();
+        return;
+    }
+    if (g_active != ActiveKeyboard) return;
+    if (g_padSwitchPending) {
+        if (now - g_padSwitchTick >= 12) {
+            CompletePendingPadSwitch(now);
+        }
+        return;
+    }
+    if (g_cursorParked) {
+        /* Keyboard owns the menus with the cursor parked; bring the cursor
+           back only when the mouse is actually moved or clicked so keyboard
+           navigation is not overridden by hover at the restored position. */
+        bool mouseMoved = false;
+        const LONG rawMouse = InterlockedCompareExchange(&g_menuMouseAccum, 0, 0);
+        if (rawMouse >= 2) {
+            InterlockedExchange(&g_menuMouseAccum, 0);
+            mouseMoved = true;
+        }
+        POINT cur;
+        if (!mouseMoved && GetCursorPos(&cur)) {
+            int dx = cur.x - g_cursorParkPos.x;
+            int dy = cur.y - g_cursorParkPos.y;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (dx + dy >= 2) mouseMoved = true;
+        }
+        if (mouseMoved) {
+            UnparkMenuCursor();
+            UpdateUiStateCache(now, true);
+        }
+    }
     static DWORD lastPoll = 0;
     static bool lastConnected = false;
     const DWORD interval = lastConnected ? 4u : 100u;
@@ -619,12 +815,13 @@ void ServiceMenuHotswap() {
     lastConnected = connected;
     g_padConnected = connected;
     if (!connected || !PadIsActive(&pad)) return;
-    g_active = ActivePad;
-    InterlockedExchange(&g_menuMouseAccum, 0);
-    ForceGamepadRepoll();
+    /* Pad input while the mouse owns the menus: park the cursor on the blank
+       corner now and complete the switch on the next call (>= 12 ms later),
+       after the game cleared its hover while still in mouse mode. */
+    ParkMenuCursor();
+    g_padSwitchPending = true;
+    g_padSwitchTick = now;
     UpdateUiStateCache(now, true);
-    Log(EE_LEVEL_INFO, "input: hotswap: controller is active - reporting it "
-        "connected");
 }
 
 /* ---- chord routing (Phase 3 Wave 1) --------------------------------------
@@ -1600,6 +1797,8 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             memset(&state->Gamepad, 0, sizeof(state->Gamepad));
             state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
         }
+        CancelPadSwitch();
+        UnparkMenuCursor();
         ResetKeyboardMouseTracking();
         UpdateUiStateCache(now);
         return result;
@@ -1716,6 +1915,8 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     bool hotswapChanged = false;
     if (!g_settings.menuMouseEnabled) {
         g_active = ActiveUnknown;
+        CancelPadSwitch();
+        UnparkMenuCursor();
         ResetKeyboardMouseTracking();
     } else if (userIndex == 0 && realConnected) {
         /* Hotswap acts only while the UI scene is asking for the mouse cursor
@@ -1725,22 +1926,38 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         const bool menuContext = (uiBits & EE_INPUT_UI_RENDER_CURSOR) != 0;
         if (!menuContext) {
             g_active = ActiveUnknown;
+            CancelPadSwitch();
+            UnparkMenuCursor();
             /* Drop the cursor baseline outside menus so pointer movement in
                gameplay (or while the menu is closed) is never mistaken for a
                menu switch on the first poll back. */
             ResetKeyboardMouseTracking();
+        } else if (GameIsForeground() && g_padSwitchPending) {
+            /* Mouse -> pad switch waiting for its hover-clearing frame;
+               ServiceMenuHotswap completes or cancels it on the next
+               DirectInput poll. Give up if that never happens. */
+            if (now - g_padSwitchTick >= 200) {
+                CancelPadSwitch();
+                UnparkMenuCursor();
+                hotswapChanged = true;
+            }
         } else if (GameIsForeground()) {
             /* Strict last-device-wins in menus: a controller input wins the
                poll it arrives on, and genuine mouse/keyboard activity wins
-               the poll it is noticed on. There is deliberately no wait after
-               the last pad input: moving the mouse right after using the pad
-               switches the menu immediately. */
+               the poll it is noticed on. Going to the pad from mouse mode
+               first parks the cursor (see ServiceMenuHotswap) so the game
+               clears its mouse hover before the pad press is delivered. */
             const bool kbm = KeyboardOrMouseActive();
             if (padActive) {
                 /* Drop any sub-threshold mouse residue so leftover 1 px
                    jitter cannot complete the threshold after the pad input. */
                 InterlockedExchange(&g_menuMouseAccum, 0);
-                if (g_active != ActivePad) {
+                if (g_active == ActiveKeyboard && menuContext) {
+                    ParkMenuCursor();
+                    g_padSwitchPending = true;
+                    g_padSwitchTick = now;
+                    hotswapChanged = true;
+                } else if (g_active != ActivePad) {
                     g_active = ActivePad;
                     hotswapChanged = true;
                     Log(EE_LEVEL_INFO, "input: hotswap: controller is active - "
@@ -1749,9 +1966,18 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             } else if (kbm) {
                 if (g_active != ActiveKeyboard) {
                     g_active = ActiveKeyboard;
+                    /* Mouse movement restores the parked cursor; a keyboard
+                       key leaves it parked (on the blank corner) so hover at
+                       the old position cannot override keyboard navigation. */
+                    if (g_kbmLastMouse) {
+                        UnparkMenuCursor();
+                    }
                     hotswapChanged = true;
                     Log(EE_LEVEL_INFO, "input: hotswap: mouse/keyboard is active - "
                         "reporting the controller as disconnected");
+                } else if (g_kbmLastMouse && g_cursorParked) {
+                    UnparkMenuCursor();
+                    hotswapChanged = true;
                 }
             }
         }

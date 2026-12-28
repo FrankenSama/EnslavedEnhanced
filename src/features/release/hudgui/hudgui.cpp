@@ -4680,6 +4680,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         (uiState & EE_INPUT_UI_MENU_MOUSE_ON) &&
         (uiState & EE_INPUT_UI_FOREGROUND) &&
         !(uiState & EE_INPUT_UI_BLOCKED) &&
+        !(uiState & EE_INPUT_UI_CURSOR_SUPPRESSED) &&
         mouseIsUiDevice &&
         (uiState & EE_INPUT_UI_RENDER_CURSOR);
     /* Hidden-panel fast path: with the panel closed, the stats box off and no
