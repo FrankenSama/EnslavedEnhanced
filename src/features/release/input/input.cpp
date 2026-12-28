@@ -28,6 +28,9 @@
      (hudscale's HUD tick updating recently) leaves the pad completely alone.
    - the menu cursor itself is drawn scaled by hudgui.asi from the UI state
      bits exported here (EEInputGetUiState).
+   - menu mouse clicks: on prompt-only confirmation dialogs left-click =
+     Enter (OK) and right-click = Escape (Back); right-click also acts as
+     Back in every other menu scene (see PollMenuMouseClicks).
    --------------------------------------------------------------------------- */
 #include <windows.h>
 #define DIRECTINPUT_VERSION 0x0800
@@ -406,6 +409,9 @@ struct UiLookup {
     int renderCursorOff, renderCursorMask;
     int displayingCursorOff, displayingCursorMask;
     int cinematicOff, cinematicMask;
+    int activeScenesOff;      /* GameUISceneClient.ActiveScenes (TArray<UIScene*>) */
+    int childrenOff;          /* UIObject.Children (TArray<UIObject*>) */
+    int positionOff;          /* UIObject.Position (X, Y, W, H screen fractions) */
 };
 
 UiLookup g_ui = { 0 };
@@ -523,7 +529,10 @@ bool ReadBoolProperty(void* obj, int offset, int mask) {
     return (value & (unsigned)mask) != 0;
 }
 
+void PollMenuMouseClicks();
+
 void UpdateUiStateCache(DWORD now, bool force = false) {
+    PollMenuMouseClicks();
     if (!g_mainBase) {
         return;
     }
@@ -822,6 +831,182 @@ void ServiceMenuHotswap() {
     g_padSwitchPending = true;
     g_padSwitchTick = now;
     UpdateUiStateCache(now, true);
+}
+
+/* ---- menu mouse clicks: confirm OK / right-click Back ---------------------
+   The game's UI takes mouse buttons from the Windows message stream, not from
+   the DirectInput mouse data we wrap, so the hub watches the physical buttons
+   with GetAsyncKeyState (the API the keyboard takeover uses as well) and,
+   while the mouse owns a menu:
+   - on a prompt-only confirmation dialog (TopSceneIsPromptOnlyConfirm)
+     left-click = Enter (OK) and right-click = Escape (Back);
+   - in every other menu scene right-click = Escape (Back), mirroring the
+     controller's B button.
+   The keys are injected as real keyboard input (keybd_event) on a short-lived
+   worker thread so the game thread never blocks. This lets the mouse finish
+   the pause menu's EXIT TO MAIN MENU warning dialog (it used to answer only
+   Enter/A and Escape/B). Clicks in gameplay, Photo Mode, the F10 panel or
+   while the pad owns the menus are left alone. */
+
+/* Prompt-only confirmation dialogs (the pause menu's warning dialogs for
+   EXIT TO MAIN MENU / RESTART FROM LAST CHECKPOINT and the main-menu
+   confirmations) are instances of the generic FEAH confirm scene: it has a
+   "btnConfirm" UIButton wired to the scene's confirm handler, but the button
+   is parked below the screen (Position.Y >= 1.0), so only the prompt bar shows
+   (ENTER OK / ESCAPE BACK). With the mouse there is nothing to hover or
+   click: the dialog only answers Enter (accept) and Escape (back). */
+bool TopSceneIsPromptOnlyConfirm() {
+    if (!g_mainBase ||
+        !InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass)) {
+        return false;
+    }
+    bool confirm = false;
+    __try {
+        if (g_ui.activeScenesOff == 0 &&
+            !FindProperty(g_ui.uiSceneClientClass, "ActiveScenes",
+                          &g_ui.activeScenesOff, NULL)) {
+            return false;
+        }
+        const unsigned char* client = (const unsigned char*)g_ui.uiSceneClient;
+        void** scenes = *(void** const*)(client + g_ui.activeScenesOff);
+        const unsigned sceneCount =
+            *(const unsigned*)(client + g_ui.activeScenesOff + 4);
+        if (!scenes || sceneCount == 0 || sceneCount > 64) {
+            return false;
+        }
+        void* top = scenes[sceneCount - 1];
+        if (!top) {
+            return false;
+        }
+        void* sceneClass = *(void* const*)((const unsigned char*)top + 0x30);
+        if (!sceneClass) {
+            return false;
+        }
+        if (g_ui.childrenOff == 0) {
+            int off = 0;
+            if (!FindProperty(sceneClass, "Children", &off, NULL)) {
+                return false;
+            }
+            g_ui.childrenOff = off;
+        }
+        void** children =
+            *(void** const*)((const unsigned char*)top + g_ui.childrenOff);
+        const unsigned childCount =
+            *(const unsigned*)((const unsigned char*)top + g_ui.childrenOff + 4);
+        if (!children || childCount == 0 || childCount > 256) {
+            return false;
+        }
+        for (unsigned i = 0; i < childCount && !confirm; ++i) {
+            void* child = children[i];
+            if (!child) continue;
+            char name[128];
+            if (!ReadObjectName(child, name, sizeof(name)) ||
+                strcmp(name, "btnConfirm") != 0) {
+                continue;
+            }
+            void* widgetClass =
+                *(void* const*)((const unsigned char*)child + 0x30);
+            if (!widgetClass) continue;
+            if (g_ui.positionOff == 0) {
+                int off = 0;
+                if (!FindProperty(widgetClass, "Position", &off, NULL)) {
+                    continue;
+                }
+                g_ui.positionOff = off;
+            }
+            const float y =
+                *(const float*)((const unsigned char*)child + g_ui.positionOff + 4);
+            if (y >= 1.0f) {
+                confirm = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        confirm = false;
+    }
+    return confirm;
+}
+
+bool MenuClickTranslationActive(bool* confirmModal) {
+    if (!g_settings.menuMouseEnabled || g_blockMask != 0) return false;
+    /* The mouse owns the menus when the pad does not: ActiveKeyboard with a
+       controller present, or ActiveUnknown when no pad is connected at all
+       (the game is natively in keyboard/mouse mode then). */
+    if (g_active == ActivePad || g_cursorParked || g_padSwitchPending) {
+        return false;
+    }
+    if (!GameIsForeground()) return false;
+    const LONG uiBits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+    if ((uiBits & EE_INPUT_UI_RENDER_CURSOR) == 0) return false;
+    if (confirmModal) *confirmModal = TopSceneIsPromptOnlyConfirm();
+    return true;
+}
+
+DWORD WINAPI MenuKeyInjectThread(LPVOID param) {
+    const BYTE vk = (BYTE)((uintptr_t)param & 0xFF);
+    const BYTE scan = (BYTE)(((uintptr_t)param >> 8) & 0xFF);
+    keybd_event(vk, scan, 0, 0);
+    Sleep(60);
+    keybd_event(vk, scan, KEYEVENTF_KEYUP, 0);
+    return 0;
+}
+
+void InjectMenuKey(BYTE vk, BYTE scan) {
+    const uintptr_t param = ((uintptr_t)scan << 8) | (uintptr_t)vk;
+    HANDLE thread = CreateThread(NULL, 0, &MenuKeyInjectThread, (LPVOID)param,
+                                 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+    }
+}
+
+DWORD g_lastMenuClickInjectTick = 0;
+
+void FlushMenuClickKeys(bool leftAccept, bool rightBack) {
+    if (!leftAccept && !rightBack) {
+        return;
+    }
+    g_lastMenuClickInjectTick = GetTickCount();
+    if (leftAccept) {
+        Log(EE_LEVEL_INFO, "input: menu mouse left-click confirms the prompt "
+            "dialog (Enter)");
+        InjectMenuKey(VK_RETURN, 0x1C);
+    }
+    if (rightBack) {
+        Log(EE_LEVEL_INFO, "input: menu mouse right-click acts as Back (Escape)");
+        InjectMenuKey(VK_ESCAPE, 0x01);
+    }
+}
+
+/* Called on every game-thread poll (XInput / DirectInput). The low bit of
+   GetAsyncKeyState reports a press since the previous call, so even a click
+   shorter than a frame is not missed; the high bit covers the case where
+   another caller already consumed the low bit. A short cooldown after an
+   injected key keeps the second half of a double-click from activating
+   whatever the scene shows once the first press has done its job. */
+bool g_prevLeftDown = false;
+bool g_prevRightDown = false;
+
+void PollMenuMouseClicks() {
+    const SHORT left = GetAsyncKeyState(VK_LBUTTON);
+    const SHORT right = GetAsyncKeyState(VK_RBUTTON);
+    const bool leftDown = (left & 0x8000) != 0;
+    const bool rightDown = (right & 0x8000) != 0;
+    const bool leftEdge = ((left & 0x0001) != 0) || (leftDown && !g_prevLeftDown);
+    const bool rightEdge = ((right & 0x0001) != 0) || (rightDown && !g_prevRightDown);
+    g_prevLeftDown = leftDown;
+    g_prevRightDown = rightDown;
+    if (!leftEdge && !rightEdge) {
+        return;
+    }
+    if (g_lastMenuClickInjectTick != 0 &&
+        GetTickCount() - g_lastMenuClickInjectTick < 350) {
+        return;
+    }
+    bool confirmModal = false;
+    if (!MenuClickTranslationActive(&confirmModal)) {
+        return;
+    }
+    FlushMenuClickKeys(leftEdge && confirmModal, rightEdge);
 }
 
 /* ---- chord routing (Phase 3 Wave 1) --------------------------------------
