@@ -142,18 +142,18 @@ const DWORD kDynamicHudFadeInMs = 180;
 const DWORD kDynamicHudFadeOutMs = 450;
 
 bool g_dynHudMode = false;     /* enabled && HudMode == Dynamic */
-DWORD g_dynEnableTick = 0;     /* when Dynamic mode became active (initial grace) */
 DWORD g_dynLastStateTick = 0;  /* previous dynamic state update */
 float g_dynFadeInternal = 1.0f;
 bool g_dynLoggedHidden = false;
 bool g_dynLoggedShown = false;
 
 void ResetDynamicHudRuntime() {
-    g_dynEnableTick = GetTickCount();
-    g_dynLastStateTick = g_dynEnableTick;
-    g_dynFadeInternal = 1.0f;
-    g_dynHudFade = 1.0f;
-    g_dynHudHide = 0;
+    /* Dynamic mode starts hidden: only aiming, combat or damage reveals the
+       HUD (F-349 owner feedback - raw keyboard/mouse/pad input must not). */
+    g_dynLastStateTick = GetTickCount();
+    g_dynFadeInternal = 0.0f;
+    g_dynHudFade = 0.0f;
+    g_dynHudHide = 1;
     g_dynLoggedHidden = false;
     g_dynLoggedShown = false;
 }
@@ -2734,66 +2734,28 @@ void ApplyBarMaterialScalars(void* self) {
        alpha around the DrawText helper call;
      - once faded out (g_dynHudHide) TileDetour/TextDetour skip the HUD canvas
        draws entirely, exactly like the Always Off hide path.
-   Input activity, combat (MKPawn_Monkey.InCombat), aiming (the active movement
-   type is MKMovementType_Monkey_Aim) and health drops come from the shared
-   input hub, which already polls every frame and owns the pawn lookups.
+   The only Dynamic HUD triggers are combat (MKPawn_Monkey.InCombat), aiming
+   (the active movement type is MKMovementType_Monkey_Aim) and damage (an
+   NTPawn.m_Health drop). They come from the shared input hub, which already
+   polls every frame and owns the pawn lookups. Raw keyboard/mouse/controller
+   input does NOT reveal the HUD (owner feedback F-349): once a trigger ends,
+   the HUD stays for the idle delay and then fades out again.
    Player-facing precedence stays: Photo Mode (g_hideUi) > Dynamic > mode. */
 
 typedef unsigned long (__cdecl *GetTickExportFn)(void);
-typedef unsigned (__cdecl *GetUiStateExportFn)(void);
-GetTickExportFn g_inputActivityFn = NULL;
 GetTickExportFn g_inputCombatFn = NULL;
-GetUiStateExportFn g_inputUiStateFn = NULL;
-bool g_hubAvailable = false;
-DWORD g_fallbackKeyTick = 0;
 
 bool DynamicHubResolve() {
+    if (g_inputCombatFn) {
+        return true;
+    }
     HMODULE hub = GetModuleHandleA("input.asi");
     if (!hub) {
         return false;
     }
-    if (!g_inputActivityFn) {
-        g_inputActivityFn = (GetTickExportFn)GetProcAddress(
-            hub, "EEInputGetLastActivityTick");
-    }
-    if (!g_inputCombatFn) {
-        g_inputCombatFn = (GetTickExportFn)GetProcAddress(
-            hub, "EEInputGetLastCombatTick");
-    }
-    if (!g_inputUiStateFn) {
-        g_inputUiStateFn = (GetUiStateExportFn)GetProcAddress(
-            hub, "EEInputGetUiState");
-    }
-    g_hubAvailable = (g_inputActivityFn != NULL);
-    return g_hubAvailable;
-}
-
-/* Fallback only when the input hub is unavailable (.off): enough keyboard,
-   mouse and cursor checks to keep Dynamic HUD usable without it. */
-bool FallbackActivity() {
-    static const int kKeys[] = {
-        VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_RETURN, VK_ESCAPE, VK_SPACE,
-        VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LEFT, VK_RIGHT,
-        VK_UP, VK_DOWN, 'W', 'A', 'S', 'D', 'Q', 'E', 'F', 'R', 'C', 'Z', 'X'
-    };
-    for (unsigned i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
-        if (GetAsyncKeyState(kKeys[i]) & 0x8000) {
-            return true;
-        }
-    }
-    static POINT lastCursor = { 0, 0 };
-    static bool haveCursor = false;
-    POINT cur;
-    if (GetCursorPos(&cur)) {
-        if (haveCursor &&
-            (abs(cur.x - lastCursor.x) + abs(cur.y - lastCursor.y) >= 2)) {
-            lastCursor = cur;
-            return true;
-        }
-        lastCursor = cur;
-        haveCursor = true;
-    }
-    return false;
+    g_inputCombatFn = (GetTickExportFn)GetProcAddress(
+        hub, "EEInputGetLastCombatTick");
+    return g_inputCombatFn != NULL;
 }
 
 void UpdateDynamicHudState() {
@@ -2807,32 +2769,15 @@ void UpdateDynamicHudState() {
     if (g_dynLastStateTick == 0) {
         g_dynLastStateTick = now;
     }
-    DWORD active = g_dynEnableTick ? g_dynEnableTick : now;
-    if (DynamicHubResolve()) {
-        if (g_inputActivityFn) {
-            const DWORD t = (DWORD)g_inputActivityFn();
-            if (t != 0 && (LONG)(t - active) > 0) {
-                active = t;
-            }
-        }
-        if (g_inputCombatFn) {
-            const DWORD t = (DWORD)g_inputCombatFn();
-            if (t != 0 && (LONG)(t - active) > 0) {
-                active = t;
-            }
-        }
-        if (g_inputUiStateFn) {
-            const unsigned ui = g_inputUiStateFn();
-            if (ui & (EE_INPUT_UI_CINEMATIC | EE_INPUT_UI_DEBUG_MODE1)) {
-                active = now;
-            }
-        }
-    } else if (FallbackActivity()) {
-        active = now;
-        g_fallbackKeyTick = now;
+    /* Combat clock advanced by the input hub while InCombat, aiming or after
+       a health drop. With no trigger yet it stays 0 and the HUD stays hidden. */
+    DWORD active = 0;
+    if (DynamicHubResolve() && g_inputCombatFn) {
+        active = (DWORD)g_inputCombatFn();
     }
     const DWORD delay = g_settings.dynamicHudDelayMs;
-    const bool wantVisible = (DWORD)(now - active) < delay;
+    const bool wantVisible =
+        active != 0 && (DWORD)(now - active) < delay;
     DWORD dt = now - g_dynLastStateTick;
     g_dynLastStateTick = now;
     if (dt > 250) {
@@ -2869,8 +2814,8 @@ void UpdateDynamicHudState() {
         } else if (!g_dynLoggedShown) {
             g_dynLoggedShown = true;
             g_dynLoggedHidden = false;
-            Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (input, aim, "
-                "combat or damage)");
+            Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (aim, combat or "
+                "damage)");
         }
     }
 }
