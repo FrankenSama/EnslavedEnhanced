@@ -68,10 +68,9 @@ volatile LONG g_blockMask = 0;
 struct HubSettings {
     int menuMouseEnabled;
     int cursorSize;
-    unsigned padIdleMs;
 };
 
-HubSettings g_settings = { 0, 150, 250 };
+HubSettings g_settings = { 0, 150 };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
@@ -80,14 +79,13 @@ const char* kDefaultIni =
     "[MenuMouse]\r\n"
     "; 0 = stock input behaviour (controller wins while connected; no menu cursor overlay).\r\n"
     "; 1 = last device used wins in menus: moving the mouse switches the game to\r\n"
-    ";     keyboard/mouse menus (with a scaled menu cursor in every window mode)\r\n"
-    ";     and a controller button switches back. Gameplay keeps the pad untouched.\r\n"
+    ";     keyboard/mouse menus immediately (with a scaled menu cursor in every\r\n"
+    ";     window mode) and the first controller input switches back. Gameplay\r\n"
+    ";     keeps the pad untouched.\r\n"
     "Enabled=0\r\n"
     "; Menu cursor height in percent of the 1080p design (100 = 18 px at 1080p,\r\n"
     "; 36 px at 4K); scales with the render height.\r\n"
     "CursorSize=150\r\n"
-    "; Controller keeps priority for this many milliseconds after its last input.\r\n"
-    "PadIdleMs=250\r\n"
     "; Hotswap only acts while a menu is waiting for the mouse, so gameplay always\r\n"
     "; keeps the controller exactly as the game intends.\r\n";
 
@@ -131,18 +129,15 @@ void LoadSettings() {
         GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
     if (next.cursorSize < 25) next.cursorSize = 25;
     if (next.cursorSize > 400) next.cursorSize = 400;
-    next.padIdleMs = (unsigned)GetPrivateProfileIntA("MenuMouse", "PadIdleMs", 250, ini);
-    if (next.padIdleMs > 5000) next.padIdleMs = 5000;
     const bool changed = !g_loggedSettingsValid ||
         next.menuMouseEnabled != g_settings.menuMouseEnabled ||
-        next.cursorSize != g_settings.cursorSize ||
-        next.padIdleMs != g_settings.padIdleMs;
+        next.cursorSize != g_settings.cursorSize;
     g_settings = next;
     if (changed) {
         g_loggedSettingsValid = 1;
-        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%, pad idle %u ms)",
+        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%)",
             g_settings.menuMouseEnabled ? "on" : "off",
-            g_settings.cursorSize, g_settings.padIdleMs);
+            g_settings.cursorSize);
     }
 }
 
@@ -198,8 +193,6 @@ volatile LONG g_fakeXInputPacket = 0;
 
 enum ActiveDevice { ActiveUnknown, ActivePad, ActiveKeyboard };
 ActiveDevice g_active = ActiveUnknown;
-DWORD g_lastPadActivity = 0;
-DWORD g_lastKbmActivity = 0;
 DWORD g_lastUiCacheTick = 0;
 bool g_padConnected = false;
 volatile LONG g_uiStateBits = 0;
@@ -219,22 +212,51 @@ bool PadIsActive(const XInputState* state) {
            p.rightY > threshold || p.rightY < -threshold;
 }
 
-/* Mouse or keyboard activity since the previous poll. The cursor is only
+/* Mouse or keyboard activity since the previous poll. The main mouse source
+   is the game's own DirectInput mouse stream (see NoteMenuMouseActivity near
+   the DirectInput detours): it sees every movement and click even when the
+   game clips, hides or warps the Windows cursor while the pad is in control.
+   Cursor position and GetKeyboardState are kept as fallbacks. A two-pixel
+   threshold filters single-pixel jitter/aliasing, while any real mouse
+   movement switches the menu on the very next poll. The cursor is only
    sampled while the game is foreground so an Alt+Tabbed pointer or another
    window's typing never switches the game's input mode. */
+volatile LONG g_menuMouseAccum = 0;
+POINT g_kbmLastCursor = { 0, 0 };
+bool g_kbmHaveCursor = false;
+int g_kbmCursorAccum = 0;
+
+void ResetKeyboardMouseTracking() {
+    g_kbmHaveCursor = false;
+    g_kbmCursorAccum = 0;
+    InterlockedExchange(&g_menuMouseAccum, 0);
+}
+
 bool KeyboardOrMouseActive() {
-    static POINT lastCursor = { 0, 0 };
-    static bool haveCursor = false;
     bool active = false;
+
+    const LONG rawMouse = InterlockedCompareExchange(&g_menuMouseAccum, 0, 0);
+    if (rawMouse >= 2) {
+        InterlockedExchange(&g_menuMouseAccum, 0);
+        active = true;
+    }
 
     POINT cursor;
     if (GetCursorPos(&cursor)) {
-        if (!haveCursor) {
-            haveCursor = true;
-            lastCursor = cursor;
-        } else if (cursor.x != lastCursor.x || cursor.y != lastCursor.y) {
-            lastCursor = cursor;
-            active = true;
+        if (!g_kbmHaveCursor) {
+            g_kbmHaveCursor = true;
+            g_kbmLastCursor = cursor;
+        } else if (cursor.x != g_kbmLastCursor.x ||
+                   cursor.y != g_kbmLastCursor.y) {
+            int dx = cursor.x - g_kbmLastCursor.x;
+            int dy = cursor.y - g_kbmLastCursor.y;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            g_kbmCursorAccum += dx + dy;
+            g_kbmLastCursor = cursor;
+            if (g_kbmCursorAccum >= 2) {
+                active = true;
+            }
         }
     }
 
@@ -246,6 +268,10 @@ bool KeyboardOrMouseActive() {
                 break;
             }
         }
+    }
+    if (active) {
+        g_kbmCursorAccum = 0;
+        InterlockedExchange(&g_menuMouseAccum, 0);
     }
     return active;
 }
@@ -434,11 +460,11 @@ bool ReadBoolProperty(void* obj, int offset, int mask) {
     return (value & (unsigned)mask) != 0;
 }
 
-void UpdateUiStateCache(DWORD now) {
+void UpdateUiStateCache(DWORD now, bool force = false) {
     if (!g_mainBase) {
         return;
     }
-    if (now - g_lastUiCacheTick < 40) {
+    if (!force && now - g_lastUiCacheTick < 40) {
         return;
     }
     g_lastUiCacheTick = now;
@@ -1497,6 +1523,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             memset(&state->Gamepad, 0, sizeof(state->Gamepad));
             state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
         }
+        ResetKeyboardMouseTracking();
         UpdateUiStateCache(now);
         return result;
     }
@@ -1609,8 +1636,10 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     }
 
     UpdateUiStateCache(now);
+    bool hotswapChanged = false;
     if (!g_settings.menuMouseEnabled) {
         g_active = ActiveUnknown;
+        ResetKeyboardMouseTracking();
     } else if (userIndex == 0 && realConnected) {
         /* Hotswap acts only while the UI scene is asking for the mouse cursor
            (frontend, pause and other menus). In gameplay bRenderCursor is
@@ -1619,29 +1648,41 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         const bool menuContext = (uiBits & EE_INPUT_UI_RENDER_CURSOR) != 0;
         if (!menuContext) {
             g_active = ActiveUnknown;
+            /* Drop the cursor baseline outside menus so pointer movement in
+               gameplay (or while the menu is closed) is never mistaken for a
+               menu switch on the first poll back. */
+            ResetKeyboardMouseTracking();
         } else if (GameIsForeground()) {
+            /* Strict last-device-wins in menus: a controller input wins the
+               poll it arrives on, and genuine mouse/keyboard activity wins
+               the poll it is noticed on. There is deliberately no wait after
+               the last pad input: moving the mouse right after using the pad
+               switches the menu immediately. */
             const bool kbm = KeyboardOrMouseActive();
-            if (kbm) {
-                g_lastKbmActivity = now;
-            }
             if (padActive) {
-                g_lastPadActivity = now;
+                /* Drop any sub-threshold mouse residue so leftover 1 px
+                   jitter cannot complete the threshold after the pad input. */
+                InterlockedExchange(&g_menuMouseAccum, 0);
                 if (g_active != ActivePad) {
                     g_active = ActivePad;
+                    hotswapChanged = true;
                     Log(EE_LEVEL_INFO, "input: hotswap: controller is active - "
                         "reporting it connected");
                 }
-            } else if (g_lastKbmActivity != 0 &&
-                       g_lastKbmActivity >= g_lastPadActivity &&
-                       (g_active != ActivePad ||
-                        now - g_lastPadActivity > g_settings.padIdleMs)) {
+            } else if (kbm) {
                 if (g_active != ActiveKeyboard) {
                     g_active = ActiveKeyboard;
+                    hotswapChanged = true;
                     Log(EE_LEVEL_INFO, "input: hotswap: mouse/keyboard is active - "
                         "reporting the controller as disconnected");
                 }
             }
         }
+    }
+    if (hotswapChanged) {
+        /* Refresh the exported UI bits in this same poll so the overlay cursor
+           and the hotswap state flip together (no 40 ms cache lag). */
+        UpdateUiStateCache(now, true);
     }
     bool reportDisconnected = (g_active == ActiveKeyboard);
 
@@ -1858,6 +1899,39 @@ void NoteDevicePoll(IDirectInputDevice8A* device, DWORD stateSize) {
     }
 }
 
+/* Record mouse movement / button presses from the game's own DirectInput
+   reads for the menu hotswap (two-pixel threshold in KeyboardOrMouseActive).
+   The game's polled mouse stream keeps running in menus even while the pad is
+   in control, when the Windows cursor may be clipped/warped. */
+void NoteMenuMouseActivity(IDirectInputDevice8A* device, DWORD size,
+                           const void* data) {
+    if (!data || !IsMouseDevice(device) || size < 12) {
+        return;
+    }
+    const LONG* axes = (const LONG*)data;
+    long move = 0;
+    for (int i = 0; i < 2; ++i) {
+        const LONG value = axes[i];
+        move += (value < 0) ? (long)(-(long long)value) : (long)value;
+    }
+    if (move > 1000) move = 1000;
+    if (move > 0) {
+        InterlockedExchangeAdd(&g_menuMouseAccum, (LONG)move);
+    }
+    /* DIMOUSESTATE: lX, lY, lZ then rgbButtons[4] at byte 12; the 8-button
+       DIMOUSESTATE2 adds four more bytes. Any button held counts. */
+    if (size >= 16) {
+        const unsigned char* buttons = (const unsigned char*)data + 12;
+        const DWORD buttonCount = size >= 20 ? 8 : 4;
+        for (DWORD i = 0; i < buttonCount; ++i) {
+            if (buttons[i] & 0x80) {
+                InterlockedExchangeAdd(&g_menuMouseAccum, 2);
+                break;
+            }
+        }
+    }
+}
+
 HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
                                                DWORD size, LPVOID data) {
     if (!g_realGetDeviceState) {
@@ -1868,12 +1942,17 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
     if (SUCCEEDED(result) && data) {
         if (g_blockMask != 0) {
             memset(data, 0, size);   /* nothing pressed, camera still */
-        } else if (g_photoActive && IsMouseDevice(self) && size >= 12) {
-            LONG* axes = (LONG*)data;   /* DIMOUSESTATE: lX, lY, lZ, ... */
-            axes[1] = -axes[1];
-            if (axes[2] != 0) {
-                InterlockedExchangeAdd(&g_photoWheelDelta, axes[2]);
-                axes[2] = 0;
+        } else {
+            if (IsMouseDevice(self)) {
+                NoteMenuMouseActivity(self, size, data);
+            }
+            if (g_photoActive && IsMouseDevice(self) && size >= 12) {
+                LONG* axes = (LONG*)data;   /* DIMOUSESTATE: lX, lY, lZ, ... */
+                axes[1] = -axes[1];
+                if (axes[2] != 0) {
+                    InterlockedExchangeAdd(&g_photoWheelDelta, axes[2]);
+                    axes[2] = 0;
+                }
             }
         }
     }
@@ -1892,15 +1971,31 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
     if (SUCCEEDED(result) && count) {
         if (g_blockMask != 0) {
             *count = 0;
-        } else if (g_photoActive && data && IsMouseDevice(self)) {
+        } else if (data && IsMouseDevice(self)) {
             for (DWORD i = 0; i < *count; ++i) {
-                if (data[i].dwOfs == DIMOFS_Y) {
-                    data[i].dwData = (DWORD)(-(LONG)data[i].dwData);
-                } else if (data[i].dwOfs == DIMOFS_Z) {
+                const DWORD ofs = data[i].dwOfs;
+                if (ofs == DIMOFS_X || ofs == DIMOFS_Y) {
                     const LONG delta = (LONG)data[i].dwData;
-                    if (delta != 0) {
-                        InterlockedExchangeAdd(&g_photoWheelDelta, delta);
-                        data[i].dwData = 0;
+                    long mag = (delta < 0) ? (long)(-(long long)delta) : (long)delta;
+                    if (mag > 1000) mag = 1000;
+                    if (mag > 0) {
+                        InterlockedExchangeAdd(&g_menuMouseAccum, (LONG)mag);
+                    }
+                } else if (ofs >= DIMOFS_BUTTON0 &&
+                           ofs < DIMOFS_BUTTON0 + 8) {
+                    if (data[i].dwData & 0x80) {
+                        InterlockedExchangeAdd(&g_menuMouseAccum, 2);
+                    }
+                }
+                if (g_photoActive) {
+                    if (data[i].dwOfs == DIMOFS_Y) {
+                        data[i].dwData = (DWORD)(-(LONG)data[i].dwData);
+                    } else if (data[i].dwOfs == DIMOFS_Z) {
+                        const LONG delta = (LONG)data[i].dwData;
+                        if (delta != 0) {
+                            InterlockedExchangeAdd(&g_photoWheelDelta, delta);
+                            data[i].dwData = 0;
+                        }
                     }
                 }
             }
