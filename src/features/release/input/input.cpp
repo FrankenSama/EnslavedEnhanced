@@ -12,9 +12,11 @@
 
    Chords (Wave 1 swap, 2026-12-27):
    - F10 panel: L3 + R3 (hidden from the game while both are held).
-   - Debug camera: LB + RB (LB/RB hidden; a synthetic L3 -> L3+R3 press
-     sequence is fed to the game's own chord so the built-in debug camera
-     enters/exits exactly as before).
+   - Debug camera: LB + RB (LB/RB hidden). Entering calls
+     NTPlayerController.EnableDebugCamera() and leaving mode 1 calls
+     NTCam_DebugCamController.disableDebugCam() directly, so the game's
+     static debug-camera mode 2 is never entered; the synthetic L3 ->
+     L3+R3 chord pulses remain as a fallback if those calls fail.
    - Photo Mode: View/Back + R3 (hidden from the game; hudgui takes the toggle
      through EEInputTakePhotoChord). EEInputInjectDebugCamToggle lets Photo
      Mode toggle the debug camera from any input device.
@@ -353,6 +355,30 @@ bool FindProperty(const void* cls, const char* name, int* outOffset, int* outMas
     return false;
 }
 
+void* FindFunctionOnClass(void* cls, const char* name) {
+    const unsigned char* cur = (const unsigned char*)cls;
+    for (int depth = 0; cur && depth < 40; ++depth) {
+        const unsigned char* field = *(const unsigned char* const*)(cur + 0x48);
+        for (int index = 0; field && index < 8192; ++index) {
+            char fieldName[128];
+            if (ReadObjectName(field, fieldName, sizeof(fieldName)) &&
+                strcmp(fieldName, name) == 0) {
+                const unsigned char* fieldClass =
+                    *(const unsigned char* const*)(field + 0x30);
+                char className[64];
+                if (fieldClass &&
+                    ReadObjectName(fieldClass, className, sizeof(className)) &&
+                    strcmp(className, "Function") == 0) {
+                    return (void*)field;
+                }
+            }
+            field = *(const unsigned char* const*)(field + 0x3C);
+        }
+        cur = *(const unsigned char* const*)(cur + 0x38);
+    }
+    return NULL;
+}
+
 void* FindClassObject(const char* className) {
     ObjectArrayView view = { 0, 0 };
     if (!ReadObjectArray(&view)) {
@@ -393,6 +419,8 @@ void* FindInstanceOf(void* classObject) {
 }
 
 int DebugCameraModeFromCache();
+bool TryDirectDebugCameraEnter(const char** reason);
+bool TryDirectDebugCameraExit(const char** reason);
 
 bool InstanceValid(void* obj, void* classObject) {
     if (!obj || !classObject) return false;
@@ -619,6 +647,40 @@ float g_photoStepDelta = 0.0f;
 bool g_photoStepActive = false;
 float g_photoStepStartTime = 0.0f;
 
+void StartDebugCameraToggle(DWORD now) {
+    const int mode = DebugCameraModeFromCache();
+    if (mode == 1) {
+        const char* reason = "unknown";
+        if (TryDirectDebugCameraExit(&reason)) {
+            g_debugInjectStart = 0;
+            g_debugInjectChords = 0;
+            Log(EE_LEVEL_INFO, "input: debug camera exit mode 1 -> off "
+                "(disableDebugCam called directly; mode now %d)",
+                DebugCameraModeFromCache());
+            return;
+        }
+        Log(EE_LEVEL_WARN, "input: direct debug camera exit unavailable (%s) "
+            "- falling back to two chord pulses", reason);
+        g_debugInjectChords = 2;
+    } else if (mode == 0) {
+        const char* reason = "unknown";
+        if (TryDirectDebugCameraEnter(&reason)) {
+            g_debugInjectStart = 0;
+            g_debugInjectChords = 0;
+            Log(EE_LEVEL_INFO, "input: debug camera enter mode 0 -> 1 "
+                "(EnableDebugCamera called directly)");
+            return;
+        }
+        Log(EE_LEVEL_WARN, "input: direct debug camera enter unavailable (%s) "
+            "- falling back to one chord pulse", reason);
+        g_debugInjectChords = 1;
+    } else {
+        /* Unexpected external static debug camera: one chord pulse exits it. */
+        g_debugInjectChords = 1;
+    }
+    g_debugInjectStart = now ? now : 1;
+}
+
 /* Freeze: the engine's own pause. WorldInfo.Pauser set to the debug camera
    controller pauses the whole game world (time, AI, animations, physics,
    shaders) while the pausing PlayerController keeps ticking at real time, so
@@ -744,6 +806,102 @@ void ReadObjectPointer(unsigned char* obj, int offset, void** out) {
     *out = offset > 0 ? *(void**)(obj + offset) : NULL;
 }
 
+/* ---- direct debug-camera exit (strip static debug camera mode 2) ---------
+   Enslaved's L3+R3 chord handler (MKExecFunctions.CheckDebugCamChord) calls
+   NTExecFunctions.TogglePMDebugCam, whose UnrealScript cycles
+   off -> free debug camera (mode 1) -> static debug camera (mode 2) -> off:
+   while MKCam_DebugCamController is active it calls disableDebugCam() and
+   then NTCam_CameraController.startStaticDebugCamera(). To keep our LB+RB and
+   Photo Mode toggles two-state, leaving mode 1 calls the controller's own
+   script function NTCam_DebugCamController.disableDebugCam() directly via
+   UObject::ProcessEvent instead of feeding two chord pulses. UObject vtable
+   slot 64 (+0x100) is ProcessEvent on this engine family (thiscall:
+   Function, Parms, Result); script functions have no native index. The
+   double-pulse chord injection remains the fallback if the function or
+   vtable cannot be resolved or the call faults. */
+typedef void (__fastcall *ProcessEventFn)(void* self, void* edx, void* function,
+                                          void* parms, void* result);
+
+bool TryDirectDebugCameraEnter(const char** reason) {
+    if (reason) *reason = "unknown";
+    __try {
+        void* pc = g_photoGame.playerController;
+        if (!pc) {
+            if (reason) *reason = "player controller not found";
+            return false;
+        }
+        void* cls = *(void* const*)((const unsigned char*)pc + 0x30);
+        if (!cls) {
+            if (reason) *reason = "player controller class missing";
+            return false;
+        }
+        void* function = FindFunctionOnClass(cls, "EnableDebugCamera");
+        if (!function) {
+            if (reason) *reason = "EnableDebugCamera UFunction not found";
+            return false;
+        }
+        void* const* vtable = *(void* const* const*)pc;
+        if (!vtable || !vtable[64]) {
+            if (reason) *reason = "ProcessEvent vtable slot unavailable";
+            return false;
+        }
+        unsigned char params[64];
+        memset(params, 0, sizeof(params));
+        ((ProcessEventFn)vtable[64])(pc, NULL, function, params, NULL);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (reason) *reason = "exception calling EnableDebugCamera";
+        return false;
+    }
+}
+
+bool TryDirectDebugCameraExit(const char** reason) {
+    if (reason) *reason = "unknown";
+    __try {
+        void* debugCam = g_photoGame.debugCam;
+        if (!debugCam && g_photoGame.debugCamClass) {
+            debugCam = FindInstanceOfExact(g_photoGame.debugCamClass);
+            g_photoGame.debugCam = debugCam;
+        }
+        if (!debugCam) {
+            if (reason) *reason = "debug controller not found";
+            return false;
+        }
+        void* cls = *(void* const*)((const unsigned char*)debugCam + 0x30);
+        if (!cls) {
+            if (reason) *reason = "debug controller class missing";
+            return false;
+        }
+        if (g_photoGame.origControllerOff <= 0) {
+            FindProperty(cls, "m_OriginalController",
+                         &g_photoGame.origControllerOff, NULL);
+        }
+        if (g_photoGame.origControllerOff > 0 &&
+            *(void**)((const unsigned char*)debugCam +
+                      g_photoGame.origControllerOff) == NULL) {
+            /* Not in mode 1 (the static camera is the controller's job). */
+            return true;
+        }
+        void* function = FindFunctionOnClass(cls, "disableDebugCam");
+        if (!function) {
+            if (reason) *reason = "disableDebugCam UFunction not found";
+            return false;
+        }
+        void* const* vtable = *(void* const* const*)debugCam;
+        if (!vtable || !vtable[64]) {
+            if (reason) *reason = "ProcessEvent vtable slot unavailable";
+            return false;
+        }
+        unsigned char params[64];
+        memset(params, 0, sizeof(params));
+        ((ProcessEventFn)vtable[64])(debugCam, NULL, function, params, NULL);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (reason) *reason = "exception calling disableDebugCam";
+        return false;
+    }
+}
+
 void ApplyPhotoState(DWORD now) {
     (void)now;
     const bool active = g_photoActive != 0;
@@ -858,7 +1016,13 @@ void ApplyPhotoState(DWORD now) {
         bool debugActive = false;
         if (g_photoGame.debugCam) {
             unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
-            debugActive = ReadBoolProperty(dbg, g_photoGame.activeOff,
+            /* m_bIsActive is not cleared by disableDebugCam(), so the
+               authoritative "free camera is driving the player" test is
+               m_OriginalController != NULL (mode 1) without the static
+               debug camera (mode 2). Stale m_bIsActive after a direct exit
+               must not make Photo Mode think the free camera is active. */
+            debugActive = DebugCameraModeFromCache() == 1 &&
+                          ReadBoolProperty(dbg, g_photoGame.activeOff,
                                            g_photoGame.activeMask);
             if (!g_photoGame.camClass) {
                 int camOff = 0;
@@ -1384,16 +1548,15 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     bool reportDisconnected = (g_active == ActiveKeyboard);
 
     /* Chords are driven by the real device state only.
-       The built-in debug camera cycles off -> free camera (mode 1) -> static
-       camera (mode 2) -> off. We keep it to a true mode 0 <-> mode 1 toggle:
-       when mode 1 is active, two chord pulses are sent back-to-back so the
-       static mode 2 is skipped on the way out. */
+       The game's built-in debug-camera chord cycles off -> free camera
+       (mode 1) -> static camera (mode 2) -> off via NTExecFunctions.
+       TogglePMDebugCam. StartDebugCameraToggle keeps it to mode 0 <-> mode 1
+       by calling EnableDebugCamera / disableDebugCam directly; the chord
+       pulses remain the fallback if a direct call is unavailable. */
     bool debugInjectActive = false;
     if (userIndex == 0 && g_debugInjectRequested) {
-        const int mode = DebugCameraModeFromCache();
-        g_debugInjectChords = (mode == 1) ? 2 : 1;
-        g_debugInjectStart = now ? now : 1;
         g_debugInjectRequested = false;
+        StartDebugCameraToggle(now);
     }
     if (userIndex == 0) {
         /* While Photo Mode is active LB/RB are hidden from the game and drive
@@ -1402,9 +1565,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             (realButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
             (realButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
         if (lbRb && !g_lbRbChordHeld) {
-            const int mode = DebugCameraModeFromCache();
-            g_debugInjectChords = (mode == 1) ? 2 : 1;
-            g_debugInjectStart = now ? now : 1;
+            StartDebugCameraToggle(now);
         }
         g_lbRbChordHeld = lbRb;
         if (g_debugInjectStart) {
