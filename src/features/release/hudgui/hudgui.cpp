@@ -84,6 +84,8 @@ std::string g_inputIniPath;
 std::string g_photoIniPath;
 std::string g_logFolder;
 std::string g_logPath;
+ImFont* g_fontPhoto = NULL;
+ImFont* g_fontPhotoBold = NULL;
 
 /* Shared input hub exports, resolved lazily (input.asi loads after hudgui). */
 EEInputSetBlockFn g_inputSetBlock = NULL;
@@ -3664,6 +3666,31 @@ void CreateImGuiContext(HWND window) {
                         "font for translated panel text");
                 }
             }
+            /* Photo Mode overlay: a matching regular/bold pair so button and
+               key prompts stand out from their functions. Falls back to the
+               panel font when the Windows fonts are unavailable. */
+            auto loadPhotoFont = [&](const char* fileName) -> ImFont* {
+                const std::string path =
+                    std::string(winDir) + "\\Fonts\\" + fileName;
+                if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    return NULL;
+                }
+                ImFontConfig cfg;
+                cfg.Flags |= ImFontFlags_NoLoadError;
+                return io.Fonts->AddFontFromFileTTF(path.c_str(), 13.0f, &cfg);
+            };
+            g_fontPhoto = loadPhotoFont("segoeui.ttf");
+            g_fontPhotoBold = loadPhotoFont("segoeuib.ttf");
+            if (!g_fontPhotoBold) {
+                g_fontPhotoBold = loadPhotoFont("seguisb.ttf");
+            }
+            if (!g_fontPhotoBold) {
+                g_fontPhotoBold = loadPhotoFont("arialbd.ttf");
+            }
+            if (!g_fontPhotoBold) {
+                Log(EE_LEVEL_WARN, "hudgui: no bold font found for the Photo "
+                    "Mode prompts; prompts will use regular weight");
+            }
         }
     }
 
@@ -4086,6 +4113,114 @@ void TakePhotoCapture(IDXGISwapChain* swapChain10) {
     }
 }
 
+/* Photo Mode overlay rich text. Prompts use **bold** markers and separators
+   use ~~dim~~ markers so button/key names stand apart from their functions. */
+enum PhotoInlineStyle {
+    kPhotoInlineNormal = 0,
+    kPhotoInlineBold,
+    kPhotoInlineDim
+};
+
+struct PhotoInlineRun {
+    ImFont* font;
+    const char* begin;
+    const char* end;
+    float width;
+    int style;
+};
+
+ImFont* PhotoRegularFont() {
+    return g_fontPhoto ? g_fontPhoto : ImGui::GetFont();
+}
+
+ImFont* PhotoBoldFont() {
+    return g_fontPhotoBold ? g_fontPhotoBold : PhotoRegularFont();
+}
+
+float PhotoLineHeight(float fontSize) {
+    ImFont* regular = PhotoRegularFont();
+    ImFont* bold = PhotoBoldFont();
+    float height = regular->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "Ag").y;
+    const float boldHeight = bold->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "Ag").y;
+    if (boldHeight > height) height = boldHeight;
+    return height;
+}
+
+int LayoutPhotoInline(const char* text, float fontSize, PhotoInlineRun* runs,
+                      int maxRuns, float* outWidth, float* outHeight) {
+    ImFont* regular = PhotoRegularFont();
+    ImFont* bold = PhotoBoldFont();
+    int count = 0;
+    float width = 0.0f;
+    const char* segment = text;
+    const char* p = text;
+    int style = kPhotoInlineNormal;
+    for (;;) {
+        int nextStyle = style;
+        bool marker = false;
+        if (p[0] == '*' && p[1] == '*') {
+            nextStyle = style == kPhotoInlineBold ? kPhotoInlineNormal
+                                                  : kPhotoInlineBold;
+            marker = true;
+        } else if (p[0] == '~' && p[1] == '~') {
+            nextStyle = style == kPhotoInlineDim ? kPhotoInlineNormal
+                                                 : kPhotoInlineDim;
+            marker = true;
+        }
+        if (marker || p[0] == '\0') {
+            if (p > segment && count < maxRuns) {
+                ImFont* font = style == kPhotoInlineBold ? bold : regular;
+                const float runWidth = font->CalcTextSizeA(
+                    fontSize, FLT_MAX, 0.0f, segment, p).x;
+                PhotoInlineRun& run = runs[count++];
+                run.font = font;
+                run.begin = segment;
+                run.end = p;
+                run.width = runWidth;
+                run.style = style;
+                width += runWidth;
+            }
+            if (p[0] == '\0') break;
+            p += 2;
+            segment = p;
+            style = nextStyle;
+        } else {
+            ++p;
+        }
+    }
+    if (outWidth) *outWidth = width;
+    if (outHeight) *outHeight = PhotoLineHeight(fontSize);
+    return count;
+}
+
+void DrawPhotoRichLine(ImDrawList* dl, const char* text, float anchorX,
+                       float topY, bool centered, float uiScale,
+                       ImU32 bgColor, ImU32 normalColor, ImU32 boldColor,
+                       ImU32 dimColor) {
+    const float fontSize = ImGui::GetFontSize();
+    PhotoInlineRun runs[128];
+    float width = 0.0f;
+    float height = 0.0f;
+    const int count = LayoutPhotoInline(text, fontSize, runs, 128, &width,
+                                        &height);
+    if (count <= 0) return;
+    const float padX = 12.0f * uiScale;
+    const float padY = 5.0f * uiScale;
+    const float left = centered ? anchorX - width * 0.5f : anchorX;
+    dl->AddRectFilled(ImVec2(left - padX, topY - padY),
+                      ImVec2(left + width + padX, topY + height + padY),
+                      bgColor, 4.0f * uiScale);
+    float x = left;
+    for (int i = 0; i < count; ++i) {
+        const ImU32 color = runs[i].style == kPhotoInlineBold ? boldColor :
+                            (runs[i].style == kPhotoInlineDim ? dimColor :
+                                                                normalColor);
+        dl->AddText(runs[i].font, fontSize, ImVec2(x, topY), color,
+                    runs[i].begin, runs[i].end);
+        x += runs[i].width;
+    }
+}
+
 void DrawPhotoOverlay() {
     if (!g_photoActive) return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -4114,45 +4249,51 @@ void DrawPhotoOverlay() {
     const float uiScale = g_autoScale > 0.1f ? g_autoScale : 1.0f;
     const char* gridName = g_photoValues.grid == 1 ? "Thirds" :
                            (g_photoValues.grid == 2 ? "Golden" : "Off");
+    const ImU32 normalColor = IM_COL32(214, 224, 238, 238);
+    const ImU32 boldColor = IM_COL32(250, 252, 255, 255);
+    const ImU32 dimColor = IM_COL32(140, 156, 178, 190);
+    const ImU32 barColor = IM_COL32(0, 0, 0, 145);
+
     char info[256];
     _snprintf_s(info, sizeof(info), _TRUNCATE,
-                "PHOTO MODE   FOV %d deg (~%d mm)   grid: %s   speed %d%%",
+                "**PHOTO MODE**   FOV %d deg (~%d mm)   Grid: %s   Speed %d%%",
                 g_photoValues.fov, PhotoFocalFromFov(g_photoValues.fov),
                 gridName, g_photoValues.moveSpeed);
-    const ImVec2 infoPos(24.0f * uiScale, 24.0f * uiScale);
-    const ImVec2 infoSize = ImGui::CalcTextSize(info);
-    dl->AddRectFilled(ImVec2(infoPos.x - 10.0f * uiScale, infoPos.y - 6.0f * uiScale),
-                      ImVec2(infoPos.x + infoSize.x + 10.0f * uiScale,
-                             infoPos.y + infoSize.y + 6.0f * uiScale),
-                      IM_COL32(0, 0, 0, 150), 4.0f * uiScale);
-    dl->AddText(infoPos, IM_COL32(248, 250, 252, 255), info);
-    const char* help =
-        "WASD/QE move | Mouse/right stick look | Shift faster | Enter capture | "
-        "G grid | Wheel / [ ] FOV | 1-4 24/35/50/85 mm | R reset FOV | P exit";
+    DrawPhotoRichLine(dl, info, 24.0f * uiScale, 24.0f * uiScale, false,
+                      uiScale, barColor, normalColor, boldColor, dimColor);
+
     const char* padHelp =
-        "Pad: L-stick move | R-stick look | LT/RT down/up | D-pad up/down FOV "
-        "(X fine) | D-pad left/right mm | B reset FOV | Y faster | A capture | "
-        "RB grid";
-    const char* lines[2] = { padHelp, help };
-    const float lineY[2] = { H - 66.0f * uiScale, H - 34.0f * uiScale };
-    for (int i = 0; i < 2; ++i) {
-        const ImVec2 sz = ImGui::CalcTextSize(lines[i]);
-        const ImVec2 pos((W - sz.x) * 0.5f, lineY[i]);
-        dl->AddRectFilled(ImVec2(pos.x - 10.0f * uiScale, pos.y - 5.0f * uiScale),
-                          ImVec2(pos.x + sz.x + 10.0f * uiScale,
-                                 pos.y + sz.y + 5.0f * uiScale),
-                          IM_COL32(0, 0, 0, 130), 4.0f * uiScale);
-        dl->AddText(pos, IM_COL32(220, 228, 240, 230), lines[i]);
-    }
+        "**Gamepad:**  **L-stick** move  ~~|~~  **R-stick** look  ~~|~~  "
+        "**LT/RT** down/up  ~~|~~  **D-pad \xE2\x86\x91/\xE2\x86\x93** FOV "
+        "(**X** fine)  ~~|~~  **D-pad \xE2\x86\x90/\xE2\x86\x92** focal length  ~~|~~  "
+        "**B** reset FOV  ~~|~~  **Y** faster  ~~|~~  **A** capture  ~~|~~  **RB** grid";
+    const char* kbHelp =
+        "**KB/M:**  **WASD/\xE2\x86\x91\xE2\x86\x93** move  ~~|~~  **Q/E** down/up  ~~|~~  "
+        "**\xE2\x86\x90/\xE2\x86\x92** turn  ~~|~~  **Mouse** look  ~~|~~  **Shift** faster  ~~|~~  "
+        "**Enter** capture  ~~|~~  **G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  "
+        "**1-4** 24/35/50/85 mm  ~~|~~  **R** reset FOV  ~~|~~  **P** exit";
+
+    /* Stack the two prompt bars from the bottom edge up so they never overlap
+       at any resolution or UI scale. */
+    const float fontSize = ImGui::GetFontSize();
+    const float lineH = PhotoLineHeight(fontSize);
+    const float padY = 5.0f * uiScale;
+    const float barH = lineH + padY * 2.0f;
+    const float gap = 6.0f * uiScale;
+    const float bottomMargin = 20.0f * uiScale;
+    const float kbBarTop = H - bottomMargin - barH;
+    const float padBarTop = kbBarTop - gap - barH;
+    DrawPhotoRichLine(dl, padHelp, W * 0.5f, padBarTop + padY, true, uiScale,
+                      barColor, normalColor, boldColor, dimColor);
+    DrawPhotoRichLine(dl, kbHelp, W * 0.5f, kbBarTop + padY, true, uiScale,
+                      barColor, normalColor, boldColor, dimColor);
     if (g_photoStatus[0] && GetTickCount() - g_photoStatusTick < 3500) {
-        const ImVec2 statusSize = ImGui::CalcTextSize(g_photoStatus);
-        const ImVec2 statusPos((W - statusSize.x) * 0.5f, H - 104.0f * uiScale);
-        dl->AddRectFilled(
-            ImVec2(statusPos.x - 10.0f * uiScale, statusPos.y - 5.0f * uiScale),
-            ImVec2(statusPos.x + statusSize.x + 10.0f * uiScale,
-                   statusPos.y + statusSize.y + 5.0f * uiScale),
-            IM_COL32(0, 0, 0, 160), 4.0f * uiScale);
-        dl->AddText(statusPos, IM_COL32(190, 240, 190, 255), g_photoStatus);
+        const float statusBarTop = padBarTop - gap - barH;
+        DrawPhotoRichLine(dl, g_photoStatus, W * 0.5f, statusBarTop + padY,
+                          true, uiScale, IM_COL32(0, 0, 0, 160),
+                          IM_COL32(190, 240, 190, 255),
+                          IM_COL32(190, 240, 190, 255),
+                          IM_COL32(150, 200, 150, 220));
     }
 }
 
