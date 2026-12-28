@@ -102,6 +102,9 @@ EEInputPhotoGameplayFovFn g_inputPhotoGameplayFov = NULL;
 EEInputPhotoSetActiveFn g_inputPhotoSetActive = NULL;
 EEInputPhotoConfigureFn g_inputPhotoConfigure = NULL;
 EEInputPhotoGetStateFn g_inputPhotoGetState = NULL;
+EEInputPhotoRequestStepFn g_inputPhotoRequestStep = NULL;
+EEInputPhotoGetStepCountFn g_inputPhotoStepCount = NULL;
+EEInputPhotoGetStepDeltaFn g_inputPhotoStepDelta = NULL;
 
 /* Panel-only translations (English source strings are lookup keys). */
 #include "hudgui_i18n.inl"
@@ -1240,6 +1243,18 @@ void ResolveInputHub() {
     if (!g_inputPhotoGetState) {
         g_inputPhotoGetState = (EEInputPhotoGetStateFn)GetProcAddress(
             hub, "EEInputPhotoGetState");
+    }
+    if (!g_inputPhotoRequestStep) {
+        g_inputPhotoRequestStep = (EEInputPhotoRequestStepFn)GetProcAddress(
+            hub, "EEInputPhotoRequestStep");
+    }
+    if (!g_inputPhotoStepCount) {
+        g_inputPhotoStepCount = (EEInputPhotoGetStepCountFn)GetProcAddress(
+            hub, "EEInputPhotoGetStepCount");
+    }
+    if (!g_inputPhotoStepDelta) {
+        g_inputPhotoStepDelta = (EEInputPhotoGetStepDeltaFn)GetProcAddress(
+            hub, "EEInputPhotoGetStepDelta");
     }
     if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
         g_inputHubWarned = true;
@@ -2478,6 +2493,8 @@ void DrawPhotoPage() {
     Hint(Tr("Gamepad: D-pad up/down adjusts FOV (hold X for fine steps), "
             "D-pad left/right cycles 24/35/50/85 mm, B resets FOV, Y moves "
             "faster, A captures, RB cycles the grid."));
+    Hint(Tr("Frame stepping: F (keyboard) or LB (gamepad) advances the paused "
+            "simulation by one frame, for impacts, animation or effects."));
 
     SectionHeader(Tr("Framing"));
     int gridChoice = g_photoValues.grid;
@@ -3842,7 +3859,9 @@ bool g_photoGWasDown = false;
 bool g_photoBracketLWasDown = false;
 bool g_photoBracketRWasDown = false;
 bool g_photoRWasDown = false;
+bool g_photoFWasDown = false;
 bool g_photoNumWasDown[4] = { false, false, false, false };
+int g_photoLastStepCount = -1;
 
 bool KeyPressedEdge(int vk, bool* wasDown) {
     const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -3898,6 +3917,7 @@ void EnterPhotoMode() {
     g_photoActive = true;
     g_photoEnterTick = GetTickCount();
     g_photoStatus[0] = '\0';
+    g_photoLastStepCount = -1;
     if (g_hudSetHideUi && (!g_hudGetHideUi || !g_hudGetHideUi())) {
         g_photoPrevHideUi = false;
         g_hudSetHideUi(1);
@@ -3914,6 +3934,7 @@ void ExitPhotoMode(bool automatic) {
     if (!g_photoActive) return;
     g_photoActive = false;
     g_photoStatus[0] = '\0';
+    g_photoLastStepCount = -1;
     ResolveInputHub();
     ResolveHudScale();
     if (g_hudSetHideUi && g_photoHidGameUi) {
@@ -4266,11 +4287,12 @@ void DrawPhotoOverlay() {
         "**Gamepad:**  **L-stick** move  ~~|~~  **R-stick** look  ~~|~~  "
         "**LT/RT** down/up  ~~|~~  **D-pad \xE2\x86\x91/\xE2\x86\x93** FOV "
         "(**X** fine)  ~~|~~  **D-pad \xE2\x86\x90/\xE2\x86\x92** focal length  ~~|~~  "
-        "**B** reset FOV  ~~|~~  **Y** faster  ~~|~~  **A** capture  ~~|~~  **RB** grid";
+        "**B** reset FOV  ~~|~~  **Y** faster  ~~|~~  **A** capture  ~~|~~  "
+        "**LB** step frame  ~~|~~  **RB** grid";
     const char* kbHelp =
         "**KB/M:**  **WASD/\xE2\x86\x91\xE2\x86\x93** move  ~~|~~  **Q/E** down/up  ~~|~~  "
         "**\xE2\x86\x90/\xE2\x86\x92** turn  ~~|~~  **Mouse** look  ~~|~~  **Shift** faster  ~~|~~  "
-        "**Enter** capture  ~~|~~  **G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  "
+        "**Enter** capture  ~~|~~  **F** step frame  ~~|~~  **G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  "
         "**1-4** 24/35/50/85 mm  ~~|~~  **R** reset FOV  ~~|~~  **P** exit";
 
     /* Stack the two prompt bars from the bottom edge up so they never overlap
@@ -4297,11 +4319,35 @@ void DrawPhotoOverlay() {
     }
 }
 
+void PollPhotoFrameSteps() {
+    if (!g_photoActive || !g_inputPhotoStepCount) return;
+    const int count = g_inputPhotoStepCount();
+    if (g_photoLastStepCount < 0) {
+        g_photoLastStepCount = count;
+        return;
+    }
+    if (count > g_photoLastStepCount) {
+        g_photoLastStepCount = count;
+        const float delta = g_inputPhotoStepDelta ? g_inputPhotoStepDelta() : 0.0f;
+        if (delta > 0.0005f && delta < 1.0f) {
+            PhotoSetStatus("Frame %d  (+%.3f s)", count, delta);
+        } else {
+            PhotoSetStatus("Frame %d", count);
+        }
+    } else if (count < g_photoLastStepCount) {
+        /* The hub resets its counter when Photo Mode is applied. */
+        g_photoLastStepCount = count;
+    }
+}
+
 void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
     if (!g_photoActive || g_open) return;
     bool changed = false;
     if (KeyPressedEdge(VK_RETURN, &g_photoEnterWasDown)) {
         TakePhotoCapture(swapChain10);
+    }
+    if (KeyPressedEdge('F', &g_photoFWasDown) && g_inputPhotoRequestStep) {
+        g_inputPhotoRequestStep();
     }
     if (KeyPressedEdge('G', &g_photoGWasDown)) {
         g_photoValues.grid = (g_photoValues.grid + 1) % 3;
@@ -4474,6 +4520,9 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     }
     if (g_photoActive && foreground) {
         HandlePhotoHotkeys(swapChain10);
+    }
+    if (g_photoActive) {
+        PollPhotoFrameSteps();
     }
 
     /* Menu-in-menus cursor overlay (Wave 1): shown while the game's UI is in

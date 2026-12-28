@@ -562,6 +562,7 @@ struct PhotoGameObjects {
     void* worldInfoClass;
     int tdOff;
     int pauserOff;
+    int timeSecondsOff;
     void* debugCamClass;
     void* debugCam;
     int activeOff, activeMask;
@@ -605,6 +606,19 @@ bool g_photoOrigDrawDebugHudValid = false;
 float g_photoAppliedFov = -1.0f;
 float g_photoAppliedSpeed = -1.0f;
 
+/* Photo Mode frame stepping. While paused (g_photoFrozen with Pauser set to
+   the debug camera controller), a step request releases Pauser back to its
+   original value and watches WorldInfo.TimeSeconds. The first XInput poll that
+   sees TimeSeconds advance (exactly one world tick) re-applies the pause, so
+   the simulation advances one frame per request. Requests are queued from the
+   keyboard (hudgui calls EEInputPhotoRequestStep) and from gamepad LB (edge
+   detected in the hub). */
+volatile LONG g_photoStepRequests = 0;
+volatile LONG g_photoStepCount = 0;
+float g_photoStepDelta = 0.0f;
+bool g_photoStepActive = false;
+float g_photoStepStartTime = 0.0f;
+
 /* Freeze: the engine's own pause. WorldInfo.Pauser set to the debug camera
    controller pauses the whole game world (time, AI, animations, physics,
    shaders) while the pausing PlayerController keeps ticking at real time, so
@@ -630,6 +644,8 @@ void RestorePhotoFreeze() {
     g_photoFrozen = false;
     g_photoPausedWorldInfo = NULL;
     g_photoOrigPauser = NULL;
+    g_photoStepActive = false;
+    InterlockedExchange(&g_photoStepRequests, 0);
 }
 
 /* The debug camera attaches its DrawFrustumComponent while it is active and
@@ -767,6 +783,7 @@ void ApplyPhotoState(DWORD now) {
             g_photoGame.worldInfoClass = NULL;
             g_photoGame.tdOff = 0;
             g_photoGame.pauserOff = 0;
+            g_photoGame.timeSecondsOff = 0;
         }
         if (g_photoGame.playerController && g_photoGame.worldInfoRefOff > 0) {
             void* wi = *(void**)((unsigned char*)g_photoGame.playerController +
@@ -779,8 +796,11 @@ void ApplyPhotoState(DWORD now) {
                     g_photoGame.worldInfoClass = wiClass;
                     g_photoGame.tdOff = 0;
                     g_photoGame.pauserOff = 0;
+                    g_photoGame.timeSecondsOff = 0;
                     FindProperty(wiClass, "TimeDilation", &g_photoGame.tdOff, NULL);
                     FindProperty(wiClass, "Pauser", &g_photoGame.pauserOff, NULL);
+                    FindProperty(wiClass, "TimeSeconds",
+                                 &g_photoGame.timeSecondsOff, NULL);
                 }
             }
         }
@@ -951,6 +971,10 @@ void ApplyPhotoState(DWORD now) {
                 g_photoAppliedFov = -1.0f;
                 g_photoAppliedSpeed = -1.0f;
                 g_photoApplied = true;
+                InterlockedExchange(&g_photoStepRequests, 0);
+                InterlockedExchange(&g_photoStepCount, 0);
+                g_photoStepDelta = 0.0f;
+                g_photoStepActive = false;
             }
             if (g_photoApplied) {
                 unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
@@ -994,17 +1018,51 @@ void ApplyPhotoState(DWORD now) {
                 }
                 HidePhotoFrustum();
                 if (g_photoGame.worldInfo) {
+                    unsigned char* wi = (unsigned char*)g_photoGame.worldInfo;
                     if (g_photoGame.pauserOff > 0 && g_photoGame.debugCam) {
                         /* Pause the world with the debug camera controller as
                            the pauser: the world stops completely while the
-                           free camera keeps full-speed movement and look. */
-                        *(void**)((unsigned char*)g_photoGame.worldInfo +
-                                  g_photoGame.pauserOff) = g_photoGame.debugCam;
+                           free camera keeps full-speed movement and look.
+                           Frame stepping releases Pauser until the next poll
+                           sees TimeSeconds advance by one tick, then pauses
+                           again. */
+                        void** pauser = (void**)(wi + g_photoGame.pauserOff);
+                        float worldTime = 0.0f;
+                        if (g_photoGame.timeSecondsOff > 0) {
+                            worldTime = *(float*)(wi + g_photoGame.timeSecondsOff);
+                        }
+                        if (g_photoStepActive) {
+                            if (g_photoGame.timeSecondsOff > 0 &&
+                                worldTime != g_photoStepStartTime) {
+                                *pauser = g_photoGame.debugCam;
+                                const float delta =
+                                    worldTime - g_photoStepStartTime;
+                                g_photoStepActive = false;
+                                g_photoStepDelta =
+                                    (delta > 0.0f && delta < 1.0f) ? delta : 0.0f;
+                                InterlockedIncrement(&g_photoStepCount);
+                            } else {
+                                /* Keep the world released until its tick. */
+                                *pauser = g_photoOrigPauser;
+                            }
+                        } else {
+                            *pauser = g_photoGame.debugCam;
+                            if (g_photoGame.timeSecondsOff > 0 &&
+                                g_photoOrigPauser == NULL &&
+                                g_debugInjectStart == 0 &&
+                                InterlockedCompareExchange(
+                                    &g_photoStepRequests, 0, 0) > 0) {
+                                InterlockedDecrement(&g_photoStepRequests);
+                                g_photoStepStartTime = worldTime;
+                                g_photoStepDelta = 0.0f;
+                                g_photoStepActive = true;
+                                *pauser = g_photoOrigPauser;
+                            }
+                        }
                         g_photoPausedWorldInfo = g_photoGame.worldInfo;
                         g_photoFrozen = true;
                     } else if (g_photoGame.tdOff > 0) {
-                        *(float*)((unsigned char*)g_photoGame.worldInfo +
-                                  g_photoGame.tdOff) = 0.0f;
+                        *(float*)(wi + g_photoGame.tdOff) = 0.0f;
                         g_photoPausedWorldInfo = g_photoGame.worldInfo;
                         g_photoFrozen = true;
                     }
@@ -1271,6 +1329,10 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             if (pressed & XINPUT_GAMEPAD_A) flags |= EE_PHOTO_PAD_FLAG_CAPTURE;
             if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
                 flags |= EE_PHOTO_PAD_FLAG_GRID;
+            }
+            if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) {
+                /* LB = advance the paused simulation one frame. */
+                InterlockedIncrement(&g_photoStepRequests);
             }
             if (flags) {
                 InterlockedExchangeAdd(&g_photoPadFlags, flags);
@@ -1731,6 +1793,20 @@ extern "C" __declspec(dllexport) void __cdecl EEInputPhotoConfigure(
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputPhotoGetState(void) {
     return (unsigned)InterlockedCompareExchange(&g_photoStateBits, 0, 0);
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputPhotoRequestStep(void) {
+    if (g_photoActive) {
+        InterlockedIncrement(&g_photoStepRequests);
+    }
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputPhotoGetStepCount(void) {
+    return (int)InterlockedCompareExchange(&g_photoStepCount, 0, 0);
+}
+
+extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetStepDelta(void) {
+    return g_photoStepDelta;
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(

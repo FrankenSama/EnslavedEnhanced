@@ -62,6 +62,9 @@ typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
 typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
                                                 int hideDebugHud);
 typedef unsigned (__cdecl *EEInputPhotoGetStateFn)(void);
+typedef void (__cdecl *EEInputPhotoRequestStepFn)(void);
+typedef int (__cdecl *EEInputPhotoGetStepCountFn)(void);
+typedef float (__cdecl *EEInputPhotoGetStepDeltaFn)(void);
 
 #define EE_INPUT_PHOTO_STATE_FROZEN      0x0001u
 #define EE_INPUT_PHOTO_STATE_DEBUG_ACTIVE 0x0002u
