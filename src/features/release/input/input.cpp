@@ -206,6 +206,7 @@ volatile LONG g_uiStateBits = 0;
    the last clean combat/aim/damage signal read from the player pawn. */
 volatile LONG g_lastActivityTick = 0;
 volatile LONG g_lastCombatTick = 0;
+volatile LONG g_lastLocatorTick = 0;   /* LB locator ring / UsingTripMenu */
 
 void NotePlayerActivity() {
     InterlockedExchange(&g_lastActivityTick, (LONG)GetTickCount());
@@ -445,6 +446,8 @@ struct UiLookup {
     int nextControllerOff;    /* Controller.NextController */
     int combatTargetOff;      /* NTAIController.CombatTarget */
     int controllerPawnOff;    /* NTAIController.m_NTPawn */
+    int lookAtTripOff;        /* MKPlayerController_Monkey.m_bIsLookingAtTrip */
+    int lookAtTripMask;
 };
 
 UiLookup g_ui = { 0 };
@@ -790,6 +793,8 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                 }
                 FindProperty(g_ui.playerControllerClass, "WorldInfo",
                              &g_ui.worldInfoOff, NULL);
+                FindProperty(g_ui.playerControllerClass, "m_bIsLookingAtTrip",
+                             &g_ui.lookAtTripOff, &g_ui.lookAtTripMask);
             }
         }
         if (!g_ui.worldInfoClass) {
@@ -860,6 +865,13 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
         if (ReadBoolProperty(g_ui.playerController, g_ui.cinematicOff,
                              g_ui.cinematicMask)) {
             bits |= EE_INPUT_UI_CINEMATIC;
+        }
+        /* LB locator ring: m_bIsLookingAtTrip is set for the whole
+           UsingTripMenu state (any binding, not only raw LB), so Dynamic HUD
+           can bring the ring and HUD back on the same press. */
+        if (ReadBoolProperty(g_ui.playerController, g_ui.lookAtTripOff,
+                             g_ui.lookAtTripMask)) {
+            InterlockedExchange(&g_lastLocatorTick, (LONG)now);
         }
         /* Clean Dynamic HUD combat signals: MKPawn_Monkey.InCombat,
            IsAiming()'s active movement type, and a drop in NTPawn.m_Health. */
@@ -2303,6 +2315,10 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     if (userIndex == 0 && padActive) {
         NotePlayerActivity();
     }
+    if (userIndex == 0 && realConnected &&
+        (realButtons & XINPUT_GAMEPAD_LEFT_SHOULDER)) {
+        InterlockedExchange(&g_lastLocatorTick, (LONG)now);
+    }
 
     /* Photo Mode gamepad mapping (hub side; see the notes at the counters). */
     if (userIndex == 0) {
@@ -2935,6 +2951,12 @@ extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastActivityTic
 
 extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastCombatTick(void) {
     return (unsigned long)InterlockedCompareExchange(&g_lastCombatTick, 0, 0);
+}
+
+/* LB locator-ring clock: raw XInput LB down and the game's own
+   m_bIsLookingAtTrip flag (set for the whole UsingTripMenu state). */
+extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastLocatorTick(void) {
+    return (unsigned long)InterlockedCompareExchange(&g_lastLocatorTick, 0, 0);
 }
 
 /* The game's native UI cursor texture (Cursors.Arrow, held in

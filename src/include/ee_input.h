@@ -17,6 +17,7 @@
      EEInputTakePhotoChord()           consume a View/Back+R3 Photo Mode press
      EEInputGetLastActivityTick()      GetTickCount of the last raw player input
      EEInputGetLastCombatTick()        GetTickCount of the last combat/aim/damage signal
+     EEInputGetLastLocatorTick()       GetTickCount of the last LB locator-ring signal
 
    `source` is one bit from EE_INPUT_BLOCK_*; each owner toggles only its own
    bit, so one feature closing can never release another feature's capture.
@@ -58,6 +59,7 @@ typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
 typedef unsigned long (__cdecl *EEInputGetLastActivityTickFn)(void);
 typedef unsigned long (__cdecl *EEInputGetLastCombatTickFn)(void);
+typedef unsigned long (__cdecl *EEInputGetLastLocatorTickFn)(void);
 typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadFovFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadPresetFn)(void);

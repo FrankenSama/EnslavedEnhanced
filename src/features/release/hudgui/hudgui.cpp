@@ -1876,7 +1876,7 @@ void DrawHudPage() {
     }
     if (g_values.hudMode == 1) {
         RowSliderInt(Tr("Idle delay"), &g_values.dynamicHudDelayMs, 500, 15000, "%d ms", "live");
-        Hint(Tr("Fades out after this idle time and returns on aiming, combat or damage. Photo Mode still hides everything; subtitles never hide."));
+        Hint(Tr("Fades out after this idle time and returns on aiming, combat, damage or the LB locator ring. Photo Mode still hides everything; subtitles never hide."));
     } else if (g_values.hudMode == 2) {
         Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
     } else {

@@ -2734,28 +2734,37 @@ void ApplyBarMaterialScalars(void* self) {
        alpha around the DrawText helper call;
      - once faded out (g_dynHudHide) TileDetour/TextDetour skip the HUD canvas
        draws entirely, exactly like the Always Off hide path.
-   The only Dynamic HUD triggers are combat (MKPawn_Monkey.InCombat), aiming
-   (the active movement type is MKMovementType_Monkey_Aim) and damage (an
-   NTPawn.m_Health drop). They come from the shared input hub, which already
-   polls every frame and owns the pawn lookups. Raw keyboard/mouse/controller
-   input does NOT reveal the HUD (owner feedback F-349): once a trigger ends,
-   the HUD stays for the idle delay and then fades out again.
-   Player-facing precedence stays: Photo Mode (g_hideUi) > Dynamic > mode. */
+   The only Dynamic HUD triggers are aiming (the active movement type is
+   MKMovementType_Monkey_Aim), combat/damage (input hub combat clock, now
+   backed by enemy encounter tracking and health drops) and the LB locator
+   ring (m_bIsLookingAtTrip / raw LB, hub locator clock). They come from the
+   shared input hub, which already polls every frame and owns the lookups.
+   Raw keyboard/mouse/controller input does NOT reveal the HUD (owner feedback
+   F-349): once a trigger ends, the HUD stays for the idle delay and then
+   fades out again. Player-facing precedence stays: Photo Mode (g_hideUi) >
+   Dynamic > mode. */
 
 typedef unsigned long (__cdecl *GetTickExportFn)(void);
 GetTickExportFn g_inputCombatFn = NULL;
+GetTickExportFn g_inputLocatorFn = NULL;
 
 bool DynamicHubResolve() {
-    if (g_inputCombatFn) {
+    if (g_inputCombatFn && g_inputLocatorFn) {
         return true;
     }
     HMODULE hub = GetModuleHandleA("input.asi");
     if (!hub) {
         return false;
     }
-    g_inputCombatFn = (GetTickExportFn)GetProcAddress(
-        hub, "EEInputGetLastCombatTick");
-    return g_inputCombatFn != NULL;
+    if (!g_inputCombatFn) {
+        g_inputCombatFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastCombatTick");
+    }
+    if (!g_inputLocatorFn) {
+        g_inputLocatorFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastLocatorTick");
+    }
+    return g_inputCombatFn != NULL || g_inputLocatorFn != NULL;
 }
 
 void UpdateDynamicHudState() {
@@ -2769,11 +2778,22 @@ void UpdateDynamicHudState() {
     if (g_dynLastStateTick == 0) {
         g_dynLastStateTick = now;
     }
-    /* Combat clock advanced by the input hub while InCombat, aiming or after
-       a health drop. With no trigger yet it stays 0 and the HUD stays hidden. */
+    /* Latest combat/aim/damage or locator-ring clock from the input hub. With
+       no trigger yet both stay 0 and the HUD stays hidden. */
     DWORD active = 0;
-    if (DynamicHubResolve() && g_inputCombatFn) {
-        active = (DWORD)g_inputCombatFn();
+    if (DynamicHubResolve()) {
+        if (g_inputCombatFn) {
+            const DWORD t = (DWORD)g_inputCombatFn();
+            if (t != 0) {
+                active = t;
+            }
+        }
+        if (g_inputLocatorFn) {
+            const DWORD t = (DWORD)g_inputLocatorFn();
+            if (t != 0 && (active == 0 || (LONG)(t - active) > 0)) {
+                active = t;
+            }
+        }
     }
     const DWORD delay = g_settings.dynamicHudDelayMs;
     const bool wantVisible =
@@ -2814,8 +2834,8 @@ void UpdateDynamicHudState() {
         } else if (!g_dynLoggedShown) {
             g_dynLoggedShown = true;
             g_dynLoggedHidden = false;
-            Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (aim, combat or "
-                "damage)");
+            Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (aim, combat, "
+                "damage or locator ring)");
         }
     }
 }
