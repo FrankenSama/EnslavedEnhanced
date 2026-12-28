@@ -435,6 +435,16 @@ struct UiLookup {
     int activeMoveTypeOff;    /* MovementComponent.ActiveMovementType */
     void* trackedPawn;
     float trackedHealth;
+    /* Combat encounter tracking (F-350): enemies currently fighting the party. */
+    void* worldInfoClass;     /* NTWorldInfo / WorldInfo */
+    void* ntaiControllerClass;/* NTAIController */
+    void* foeControllerClass; /* MKAIController_Foe */
+    void* friendPawnClass;    /* MKPawn_Friend (Monkey, Trip, Pigsy) */
+    int worldInfoOff;         /* PlayerController.WorldInfo */
+    int controllerListOff;    /* WorldInfo.ControllerList */
+    int nextControllerOff;    /* Controller.NextController */
+    int combatTargetOff;      /* NTAIController.CombatTarget */
+    int controllerPawnOff;    /* NTAIController.m_NTPawn */
 };
 
 UiLookup g_ui = { 0 };
@@ -554,6 +564,167 @@ bool ReadBoolProperty(void* obj, int offset, int mask) {
 
 void PollMenuMouseClicks();
 
+/* ---- combat encounter tracking (F-350) ------------------------------------
+   MKPawn_Monkey.InCombat is only a short event timer (onStrikeImpactedOnMe,
+   onStrikeBlockedByMe, onEnemySpottedYou -> SetTimer(CombatTimeout,
+   StopCombat)). In a longer fight the timer expires while enemies are still
+   alive and attacking, which made Dynamic HUD fade out mid-encounter.
+
+   The AI already knows who it is fighting: NTAIController.CombatTarget points
+   at the actor it is fighting (player pawn, Trip or Pigsy - all MKPawn_Friend
+   subclasses) and is cleared by the controller on death / lost target. The
+   hub walks WorldInfo.ControllerList (Controller.NextController) every UI
+   cache update, latches every alive MKAIController_Foe enemy whose
+   CombatTarget is a living friend, and keeps the combat clock alive while any
+   latched encounter enemy is still alive. Latches drop immediately when the
+   pawn dies/disappears, or after kCombatEnemyLatchLostTargetMs without a
+   target (so fleeing an encounter cannot pin the HUD forever). While this
+   tracker is available the timer-only InCombat flag is no longer used as a
+   Dynamic HUD trigger; aiming and health drops still are. */
+
+const DWORD kCombatEnemyLatchLostTargetMs = 6000;
+struct CombatEnemyLatch {
+    void* controller;
+    void* pawn;
+    DWORD lastTargetTick;
+    DWORD lastSeenPass;
+};
+CombatEnemyLatch g_combatEnemies[64];
+int g_combatEnemyCount = 0;
+DWORD g_combatPass = 0;
+bool g_combatLogged = false;
+
+void PollCombatEncounter(DWORD now, bool* trackingReady) {
+    if (trackingReady) {
+        *trackingReady = false;
+    }
+    if (!g_ui.playerController || g_ui.worldInfoOff <= 0 ||
+        g_ui.controllerListOff <= 0 || g_ui.nextControllerOff <= 0 ||
+        g_ui.combatTargetOff <= 0 || g_ui.controllerPawnOff <= 0 ||
+        !g_ui.foeControllerClass || !g_ui.friendPawnClass) {
+        return;
+    }
+    __try {
+        void* world = *(void* const*)((const unsigned char*)g_ui.playerController +
+                                      g_ui.worldInfoOff);
+        if (!world) {
+            return;
+        }
+        void* controller = *(void* const*)((const unsigned char*)world +
+                                           g_ui.controllerListOff);
+        ++g_combatPass;
+        if (g_combatPass == 0) {
+            g_combatPass = 1;
+        }
+        const DWORD pass = g_combatPass;
+        bool anyTargeting = false;
+        unsigned visited = 0;
+        while (controller && visited++ < 512) {
+            void* cls = *(void* const*)((const unsigned char*)controller + 0x30);
+            if (cls && ClassChainContains(cls, g_ui.foeControllerClass)) {
+                void* pawn = *(void* const*)((const unsigned char*)controller +
+                                             g_ui.controllerPawnOff);
+                bool alive = false;
+                if (pawn) {
+                    float hp = 1.0f;
+                    if (g_ui.healthOff > 0) {
+                        hp = *(const float*)((const unsigned char*)pawn + g_ui.healthOff);
+                    }
+                    alive = hp > 0.01f;
+                }
+                if (!alive) {
+                    pawn = NULL;
+                }
+                CombatEnemyLatch* latch = NULL;
+                for (int i = 0; i < g_combatEnemyCount; ++i) {
+                    if (g_combatEnemies[i].controller == controller) {
+                        latch = &g_combatEnemies[i];
+                        break;
+                    }
+                }
+                if (pawn) {
+                    void* target = *(void* const*)((const unsigned char*)controller +
+                                                   g_ui.combatTargetOff);
+                    bool targetFriend = false;
+                    if (target) {
+                        void* targetCls = *(void* const*)((const unsigned char*)target + 0x30);
+                        if (targetCls && ClassChainContains(targetCls, g_ui.friendPawnClass)) {
+                            float thp = 1.0f;
+                            if (g_ui.healthOff > 0) {
+                                thp = *(const float*)((const unsigned char*)target + g_ui.healthOff);
+                            }
+                            targetFriend = thp > 0.01f;
+                        }
+                    }
+                    if (latch) {
+                        latch->pawn = pawn;
+                        latch->lastSeenPass = pass;
+                        if (targetFriend) {
+                            latch->lastTargetTick = now;
+                            anyTargeting = true;
+                        }
+                    } else if (targetFriend) {
+                        anyTargeting = true;
+                        if (g_combatEnemyCount < 64) {
+                            CombatEnemyLatch& e = g_combatEnemies[g_combatEnemyCount++];
+                            e.controller = controller;
+                            e.pawn = pawn;
+                            e.lastTargetTick = now;
+                            e.lastSeenPass = pass;
+                        }
+                    }
+                }
+            }
+            void* next = *(void* const*)((const unsigned char*)controller +
+                                         g_ui.nextControllerOff);
+            if (!next || next == controller) {
+                break;
+            }
+            controller = next;
+        }
+        bool latchActive = false;
+        for (int i = 0; i < g_combatEnemyCount;) {
+            CombatEnemyLatch& e = g_combatEnemies[i];
+            bool alive = false;
+            if (e.lastSeenPass == pass && e.pawn) {
+                float hp = 1.0f;
+                if (g_ui.healthOff > 0) {
+                    hp = *(const float*)((const unsigned char*)e.pawn + g_ui.healthOff);
+                }
+                alive = hp > 0.01f;
+            }
+            const bool lostTooLong =
+                (DWORD)(now - e.lastTargetTick) > kCombatEnemyLatchLostTargetMs;
+            if (!alive || lostTooLong) {
+                g_combatEnemies[i] = g_combatEnemies[g_combatEnemyCount - 1];
+                --g_combatEnemyCount;
+                continue;
+            }
+            latchActive = true;
+            ++i;
+        }
+        const bool active = anyTargeting || latchActive;
+        if (active) {
+            InterlockedExchange(&g_lastCombatTick, (LONG)now);
+        }
+        if (trackingReady) {
+            *trackingReady = true;
+        }
+        if (active && !g_combatLogged) {
+            g_combatLogged = true;
+            Log(EE_LEVEL_INFO, "input: combat encounter active (%d enemies tracked)",
+                g_combatEnemyCount);
+        } else if (!active && g_combatLogged) {
+            g_combatLogged = false;
+            Log(EE_LEVEL_INFO, "input: combat encounter cleared");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (trackingReady) {
+            *trackingReady = false;
+        }
+    }
+}
+
 void UpdateUiStateCache(DWORD now, bool force = false) {
     PollMenuMouseClicks();
     if (g_blockMask == 0 && AnyKeyboardKeyDown()) {
@@ -617,7 +788,41 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                     FindProperty(g_ui.playerControllerClass, "Pawn",
                                  &g_ui.pawnOff, NULL);
                 }
+                FindProperty(g_ui.playerControllerClass, "WorldInfo",
+                             &g_ui.worldInfoOff, NULL);
             }
+        }
+        if (!g_ui.worldInfoClass) {
+            g_ui.worldInfoClass = FindClassObject("NTWorldInfo");
+            if (!g_ui.worldInfoClass) {
+                g_ui.worldInfoClass = FindClassObject("WorldInfo");
+            }
+            if (g_ui.worldInfoClass) {
+                FindProperty(g_ui.worldInfoClass, "ControllerList",
+                             &g_ui.controllerListOff, NULL);
+            }
+        }
+        if (g_ui.nextControllerOff <= 0) {
+            void* controllerBase = FindClassObject("Controller");
+            if (controllerBase) {
+                FindProperty(controllerBase, "NextController",
+                             &g_ui.nextControllerOff, NULL);
+            }
+        }
+        if (!g_ui.ntaiControllerClass) {
+            g_ui.ntaiControllerClass = FindClassObject("NTAIController");
+            if (g_ui.ntaiControllerClass) {
+                FindProperty(g_ui.ntaiControllerClass, "CombatTarget",
+                             &g_ui.combatTargetOff, NULL);
+                FindProperty(g_ui.ntaiControllerClass, "m_NTPawn",
+                             &g_ui.controllerPawnOff, NULL);
+            }
+        }
+        if (!g_ui.foeControllerClass) {
+            g_ui.foeControllerClass = FindClassObject("MKAIController_Foe");
+        }
+        if (!g_ui.friendPawnClass) {
+            g_ui.friendPawnClass = FindClassObject("MKPawn_Friend");
         }
         if (!g_ui.mkPawnClass) {
             g_ui.mkPawnClass = FindClassObject("MKPawn_Monkey");
@@ -662,9 +867,6 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             void* pawn = *(void* const*)((const unsigned char*)g_ui.playerController +
                                          g_ui.pawnOff);
             if (pawn && InstanceValid(pawn, g_ui.mkPawnClass)) {
-                if (ReadBoolProperty(pawn, g_ui.inCombatOff, g_ui.inCombatMask)) {
-                    InterlockedExchange(&g_lastCombatTick, (LONG)now);
-                }
                 if (g_ui.healthOff > 0) {
                     const float health = *(const float*)((const unsigned char*)pawn +
                                                          g_ui.healthOff);
@@ -693,8 +895,19 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                         }
                     }
                 }
+                /* F-350: keep the combat clock alive while any enemy of the
+                   encounter is still alive and fighting the party. When this
+                   tracker is operational it replaces the timer-only InCombat
+                   flag, so the HUD only ends once the encounter is over. */
+                bool encounterTrackingReady = false;
+                PollCombatEncounter(now, &encounterTrackingReady);
+                if (!encounterTrackingReady &&
+                    ReadBoolProperty(pawn, g_ui.inCombatOff, g_ui.inCombatMask)) {
+                    InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                }
             } else {
                 g_ui.trackedPawn = NULL;
+                PollCombatEncounter(now, NULL);
             }
         }
         const int debugMode = DebugCameraModeFromCache();
