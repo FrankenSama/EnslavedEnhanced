@@ -550,6 +550,83 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     InterlockedExchange(&g_uiStateBits, bits);
 }
 
+/* ---- forced gamepad re-poll (instant mouse -> controller hotswap) --------
+   The game's input update loops over its four gamepad slots (array pointer at
+   main+RVA 0x206C4D4, count at +0x206C4D8, 0x1F0 bytes per slot). A slot with
+   no device object (the XInput slots) only calls XInputGetState while its
+   probe flag at slot+0x1EC is nonzero. A failed poll writes 0 there and the
+   game then re-probes only occasionally (~every 2 s), which made the first
+   controller press in mouse mode take up to 2 s to be noticed. While the hub
+   reports the pad absent in mouse mode it polls the real pad from the
+   DirectInput hooks (the game still polls mouse/keyboard every frame in
+   menus), switches to the pad and sets the probe flag back to 1 so the next
+   input update calls XInputGetState immediately and gets the connected state. */
+const uintptr_t kRvaGamepadSlots = 0x0206C4D4;
+const uintptr_t kRvaGamepadSlotCount = 0x0206C4D8;
+
+void ForceGamepadRepoll() {
+    if (!g_mainBase) return;
+    __try {
+        unsigned char* slots = *(unsigned char**)(g_mainBase + kRvaGamepadSlots);
+        const int count = *(const int*)(g_mainBase + kRvaGamepadSlotCount);
+        if (!slots || count <= 0) return;
+        if (*(void**)slots == NULL) {
+            *(int*)(slots + 0x1EC) = 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool PollRealPadForHotswap(XInputState* outState) {
+    memset(outState, 0, sizeof(*outState));
+    if (!g_realGetState) return false;
+    XINPUT_STATE state;
+    memset(&state, 0, sizeof(state));
+    if (g_realGetState(0, &state) != ERROR_SUCCESS) return false;
+    memcpy(outState, &state, sizeof(*outState));
+    return true;
+}
+
+/* Runs from the DirectInput detours (every frame in menus) while mouse-in-menus
+   is on. Keeps the UI state cache fresh, notices a controller when the game's
+   XInput retry is slow, and restores the pad immediately when a menu session
+   ends (e.g., gameplay started with the mouse) so the controller is not left
+   reported absent for up to 2 s. */
+void ServiceMenuHotswap() {
+    if (!g_settings.menuMouseEnabled) return;
+    const DWORD now = GetTickCount();
+    UpdateUiStateCache(now);
+    const LONG uiBits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+    const bool menuContext = (uiBits & EE_INPUT_UI_RENDER_CURSOR) != 0;
+    if (!GameIsForeground()) return;
+    if (g_active == ActiveKeyboard && !menuContext) {
+        g_active = ActiveUnknown;
+        ForceGamepadRepoll();
+        UpdateUiStateCache(now, true);
+        Log(EE_LEVEL_INFO, "input: hotswap: left menu context - controller "
+            "reported connected");
+        return;
+    }
+    if (g_active != ActiveKeyboard) return;
+    if (!menuContext) return;
+    static DWORD lastPoll = 0;
+    static bool lastConnected = false;
+    const DWORD interval = lastConnected ? 4u : 100u;
+    if (now - lastPoll < interval) return;
+    lastPoll = now;
+    XInputState pad;
+    const bool connected = PollRealPadForHotswap(&pad);
+    lastConnected = connected;
+    g_padConnected = connected;
+    if (!connected || !PadIsActive(&pad)) return;
+    g_active = ActivePad;
+    InterlockedExchange(&g_menuMouseAccum, 0);
+    ForceGamepadRepoll();
+    UpdateUiStateCache(now, true);
+    Log(EE_LEVEL_INFO, "input: hotswap: controller is active - reporting it "
+        "connected");
+}
+
 /* ---- chord routing (Phase 3 Wave 1) --------------------------------------
    Panel chord  : L3 + R3  (hidden from the game while both are held).
    Debug camera : LB + RB  (LB/RB hidden; a synthetic L3 -> L3+R3 press sequence
@@ -1938,6 +2015,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
         return DIERR_NOTINITIALIZED;
     }
     NoteDevicePoll(self, size);
+    if (g_blockMask == 0 && IsMouseDevice(self)) {
+        ServiceMenuHotswap();
+    }
     HRESULT result = g_realGetDeviceState(self, size, data);
     if (SUCCEEDED(result) && data) {
         if (g_blockMask != 0) {
@@ -1967,6 +2047,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
         return DIERR_NOTINITIALIZED;
     }
     NoteDevicePoll(self, 0);
+    if (g_blockMask == 0 && IsMouseDevice(self)) {
+        ServiceMenuHotswap();
+    }
     HRESULT result = g_realGetDeviceData(self, size, data, count, flags);
     if (SUCCEEDED(result) && count) {
         if (g_blockMask != 0) {
