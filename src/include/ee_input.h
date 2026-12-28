@@ -15,6 +15,8 @@
      EEInputReloadSettings()           re-read plugins\input.ini now
      EEInputInjectDebugCamToggle()     toggle the built-in debug camera (L3+R3)
      EEInputTakePhotoChord()           consume a View/Back+R3 Photo Mode press
+     EEInputGetLastActivityTick()      GetTickCount of the last raw player input
+     EEInputGetLastCombatTick()        GetTickCount of the last combat/aim/damage signal
 
    `source` is one bit from EE_INPUT_BLOCK_*; each owner toggles only its own
    bit, so one feature closing can never release another feature's capture.
@@ -54,6 +56,8 @@ typedef int (__cdecl *EEInputGetGameViewportFullscreenFn)(void);
 typedef void (__cdecl *EEInputReloadSettingsFn)(void);
 typedef void (__cdecl *EEInputInjectDebugCamToggleFn)(void);
 typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
+typedef unsigned long (__cdecl *EEInputGetLastActivityTickFn)(void);
+typedef unsigned long (__cdecl *EEInputGetLastCombatTickFn)(void);
 typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadFovFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadPresetFn)(void);

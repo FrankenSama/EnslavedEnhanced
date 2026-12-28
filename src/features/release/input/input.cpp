@@ -202,6 +202,15 @@ DWORD g_lastUiCacheTick = 0;
 bool g_padConnected = false;
 volatile LONG g_uiStateBits = 0;
 
+/* Dynamic HUD activity clocks (GetTickCount): the last raw player input and
+   the last clean combat/aim/damage signal read from the player pawn. */
+volatile LONG g_lastActivityTick = 0;
+volatile LONG g_lastCombatTick = 0;
+
+void NotePlayerActivity() {
+    InterlockedExchange(&g_lastActivityTick, (LONG)GetTickCount());
+}
+
 /* Menu cursor parking for mouse -> pad switches (see ServiceMenuHotswap): the
    frontend pointer indicator follows the mouse-hovered item while the
    highlight bar follows the pad selection, so the cursor is parked on a blank
@@ -415,6 +424,17 @@ struct UiLookup {
     int childrenOff;          /* UIObject.Children (TArray<UIObject*>) */
     int positionOff;          /* UIObject.Position (X, Y, W, H screen fractions) */
     int cursorTextureOff;     /* UISceneClient.CurrentMouseCursor (UITexture*) */
+    /* Dynamic HUD signals: player pawn combat/aim/health state. */
+    void* mkPawnClass;        /* MKPawn_Monkey */
+    void* moveComponentClass; /* MKMovementComponentMonkey */
+    void* aimMoveTypeClass;   /* MKMovementType_Monkey_Aim */
+    int pawnOff;              /* Controller.Pawn */
+    int inCombatOff, inCombatMask;
+    int healthOff;            /* NTPawn.m_Health */
+    int movementComponentOff; /* Pawn.MovementComponent */
+    int activeMoveTypeOff;    /* MovementComponent.ActiveMovementType */
+    void* trackedPawn;
+    float trackedHealth;
 };
 
 UiLookup g_ui = { 0 };
@@ -536,6 +556,9 @@ void PollMenuMouseClicks();
 
 void UpdateUiStateCache(DWORD now, bool force = false) {
     PollMenuMouseClicks();
+    if (g_blockMask == 0 && AnyKeyboardKeyDown()) {
+        NotePlayerActivity();
+    }
     if (!g_mainBase) {
         return;
     }
@@ -586,7 +609,36 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             if (g_ui.playerControllerClass) {
                 FindProperty(g_ui.playerControllerClass, "bCinematicMode",
                              &g_ui.cinematicOff, &g_ui.cinematicMask);
+                /* This controller keeps the active pawn in m_NTPawn; the
+                   generic Controller.Pawn is left null. Fall back to Pawn for
+                   stock controllers. */
+                if (!FindProperty(g_ui.playerControllerClass, "m_NTPawn",
+                                  &g_ui.pawnOff, NULL) || g_ui.pawnOff <= 0) {
+                    FindProperty(g_ui.playerControllerClass, "Pawn",
+                                 &g_ui.pawnOff, NULL);
+                }
             }
+        }
+        if (!g_ui.mkPawnClass) {
+            g_ui.mkPawnClass = FindClassObject("MKPawn_Monkey");
+            if (g_ui.mkPawnClass) {
+                FindProperty(g_ui.mkPawnClass, "InCombat",
+                             &g_ui.inCombatOff, &g_ui.inCombatMask);
+                FindProperty(g_ui.mkPawnClass, "m_Health",
+                             &g_ui.healthOff, NULL);
+                FindProperty(g_ui.mkPawnClass, "MovementComponent",
+                             &g_ui.movementComponentOff, NULL);
+            }
+        }
+        if (!g_ui.moveComponentClass) {
+            g_ui.moveComponentClass = FindClassObject("MKMovementComponentMonkey");
+            if (g_ui.moveComponentClass) {
+                FindProperty(g_ui.moveComponentClass, "ActiveMovementType",
+                             &g_ui.activeMoveTypeOff, NULL);
+            }
+        }
+        if (!g_ui.aimMoveTypeClass) {
+            g_ui.aimMoveTypeClass = FindClassObject("MKMovementType_Monkey_Aim");
         }
         if (!InstanceValid(g_ui.mkInput, g_ui.mkInputClass)) {
             g_ui.mkInput = FindInstanceOf(g_ui.mkInputClass);
@@ -603,6 +655,47 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
         if (ReadBoolProperty(g_ui.playerController, g_ui.cinematicOff,
                              g_ui.cinematicMask)) {
             bits |= EE_INPUT_UI_CINEMATIC;
+        }
+        /* Clean Dynamic HUD combat signals: MKPawn_Monkey.InCombat,
+           IsAiming()'s active movement type, and a drop in NTPawn.m_Health. */
+        if (g_ui.playerController && g_ui.pawnOff > 0 && g_ui.mkPawnClass) {
+            void* pawn = *(void* const*)((const unsigned char*)g_ui.playerController +
+                                         g_ui.pawnOff);
+            if (pawn && InstanceValid(pawn, g_ui.mkPawnClass)) {
+                if (ReadBoolProperty(pawn, g_ui.inCombatOff, g_ui.inCombatMask)) {
+                    InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                }
+                if (g_ui.healthOff > 0) {
+                    const float health = *(const float*)((const unsigned char*)pawn +
+                                                         g_ui.healthOff);
+                    if (g_ui.trackedPawn != pawn) {
+                        g_ui.trackedPawn = pawn;
+                        g_ui.trackedHealth = health;
+                    } else {
+                        if (health < g_ui.trackedHealth - 0.01f) {
+                            InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                        }
+                        g_ui.trackedHealth = health;
+                    }
+                }
+                if (g_ui.movementComponentOff > 0 && g_ui.activeMoveTypeOff > 0) {
+                    void* move = *(void* const*)((const unsigned char*)pawn +
+                                                 g_ui.movementComponentOff);
+                    if (move) {
+                        void* active = *(void* const*)((const unsigned char*)move +
+                                                       g_ui.activeMoveTypeOff);
+                        if (active) {
+                            void* activeClass = *(void* const*)((const unsigned char*)active + 0x30);
+                            if (activeClass && g_ui.aimMoveTypeClass &&
+                                ClassChainContains(activeClass, g_ui.aimMoveTypeClass)) {
+                                InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                            }
+                        }
+                    }
+                }
+            } else {
+                g_ui.trackedPawn = NULL;
+            }
         }
         const int debugMode = DebugCameraModeFromCache();
         if (debugMode == 1) bits |= EE_INPUT_UI_DEBUG_MODE1;
@@ -1994,6 +2087,10 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         return result;
     }
 
+    if (userIndex == 0 && padActive) {
+        NotePlayerActivity();
+    }
+
     /* Photo Mode gamepad mapping (hub side; see the notes at the counters). */
     if (userIndex == 0) {
         if (g_photoActive && realConnected && state) {
@@ -2410,6 +2507,7 @@ void NoteMenuMouseActivity(IDirectInputDevice8A* device, DWORD size,
     if (move > 1000) move = 1000;
     if (move > 0) {
         InterlockedExchangeAdd(&g_menuMouseAccum, (LONG)move);
+        NotePlayerActivity();
     }
     /* DIMOUSESTATE: lX, lY, lZ then rgbButtons[4] at byte 12; the 8-button
        DIMOUSESTATE2 adds four more bytes. Any button held counts. */
@@ -2419,6 +2517,7 @@ void NoteMenuMouseActivity(IDirectInputDevice8A* device, DWORD size,
         for (DWORD i = 0; i < buttonCount; ++i) {
             if (buttons[i] & 0x80) {
                 InterlockedExchangeAdd(&g_menuMouseAccum, 2);
+                NotePlayerActivity();
                 break;
             }
         }
@@ -2441,6 +2540,17 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
         } else {
             if (IsMouseDevice(self)) {
                 NoteMenuMouseActivity(self, size, data);
+            } else {
+                /* Keyboard (or another non-mouse DirectInput device): any
+                   non-zero state byte is real gameplay input for the HUD. */
+                const unsigned char* bytes = (const unsigned char*)data;
+                const DWORD limit = size < 256 ? size : 256;
+                for (DWORD i = 0; i < limit; ++i) {
+                    if (bytes[i] != 0) {
+                        NotePlayerActivity();
+                        break;
+                    }
+                }
             }
             if (g_photoActive && IsMouseDevice(self) && size >= 12) {
                 LONG* axes = (LONG*)data;   /* DIMOUSESTATE: lX, lY, lZ, ... */
@@ -2479,11 +2589,13 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
                     if (mag > 1000) mag = 1000;
                     if (mag > 0) {
                         InterlockedExchangeAdd(&g_menuMouseAccum, (LONG)mag);
+                        NotePlayerActivity();
                     }
                 } else if (ofs >= DIMOFS_BUTTON0 &&
                            ofs < DIMOFS_BUTTON0 + 8) {
                     if (data[i].dwData & 0x80) {
                         InterlockedExchangeAdd(&g_menuMouseAccum, 2);
+                        NotePlayerActivity();
                     }
                 }
                 if (g_photoActive) {
@@ -2496,6 +2608,13 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
                             data[i].dwData = 0;
                         }
                     }
+                }
+            }
+        } else if (data && !IsMouseDevice(self)) {
+            for (DWORD i = 0; i < *count; ++i) {
+                if (data[i].dwData != 0) {
+                    NotePlayerActivity();
+                    break;
                 }
             }
         }
@@ -2593,6 +2712,16 @@ extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetRawState(
 
 extern "C" __declspec(dllexport) unsigned __cdecl EEInputGetUiState(void) {
     return (unsigned)InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+}
+
+/* Dynamic HUD clocks: GetTickCount of the last raw input (pad/keyboard/mouse)
+   and of the last clean combat/aim/damage signal on the player pawn. */
+extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastActivityTick(void) {
+    return (unsigned long)InterlockedCompareExchange(&g_lastActivityTick, 0, 0);
+}
+
+extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastCombatTick(void) {
+    return (unsigned long)InterlockedCompareExchange(&g_lastCombatTick, 0, 0);
 }
 
 /* The game's native UI cursor texture (Cursors.Arrow, held in

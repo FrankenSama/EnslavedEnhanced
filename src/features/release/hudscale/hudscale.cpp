@@ -46,6 +46,7 @@
 #include "core/hook.h"
 #include "core/pe.h"
 #include "include/eeloader_api.h"
+#include "include/ee_input.h"
 
 void PushMenuFrameOffset();
 
@@ -111,12 +112,51 @@ struct Settings {
     int      debugOrbValue;     /* the number it shows while held */
     bool     logBlitter;        /* diagnostic: name every text caller */
     bool     logScale;          /* diagnostic: log base adoption at a toggle */
-    bool     hideHud;           /* skip the gameplay HUD draws */
+    int      hudMode;           /* 0 always on, 1 dynamic (auto-hide), 2 always off */
+    unsigned dynamicHudDelayMs; /* dynamic mode idle delay before fading out */
+    bool     hideHud;           /* legacy key / resolved: skip the gameplay HUD draws */
     unsigned materialBrightness; /* HUD material HUDAlpha, percent (100 = game) */
+};
+
+enum HudVisibilityMode {
+    kHudAlwaysOn = 0,
+    kHudDynamic = 1,
+    kHudAlwaysOff = 2
 };
 
 /* Read by the naked text detour, which cannot touch the struct directly. */
 extern "C" { unsigned g_hideHud = 0; }
+
+/* Dynamic HUD draw gates read by the detours and the material fade pass.
+   g_dynHudHide skips the HUD canvas draws completely once faded out;
+   g_dynHudFade is the 0..1 alpha multiplier applied to HUD materials and
+   plain HUD text while fading. */
+extern "C" {
+    unsigned g_dynHudHide = 0;
+    float g_dynHudFade = 1.0f;
+    void* g_fadeTextCanvas = NULL;
+    void* g_textReturnAddr = NULL;
+}
+
+const DWORD kDynamicHudFadeInMs = 180;
+const DWORD kDynamicHudFadeOutMs = 450;
+
+bool g_dynHudMode = false;     /* enabled && HudMode == Dynamic */
+DWORD g_dynEnableTick = 0;     /* when Dynamic mode became active (initial grace) */
+DWORD g_dynLastStateTick = 0;  /* previous dynamic state update */
+float g_dynFadeInternal = 1.0f;
+bool g_dynLoggedHidden = false;
+bool g_dynLoggedShown = false;
+
+void ResetDynamicHudRuntime() {
+    g_dynEnableTick = GetTickCount();
+    g_dynLastStateTick = g_dynEnableTick;
+    g_dynFadeInternal = 1.0f;
+    g_dynHudFade = 1.0f;
+    g_dynHudHide = 0;
+    g_dynLoggedHidden = false;
+    g_dynLoggedShown = false;
+}
 
 /* Photo-mode switch: skips every canvas UI draw (HUD, menus, pause overlay) so
    a paused frame shows the frozen world and nothing else. Toggled live from the
@@ -131,7 +171,7 @@ extern "C" { unsigned g_hideUi = 0; }
 Settings g_settings = { true, 720, 8, 92, false, false,
                         -3, -7, 68, 100, 81, 100, 0, 0, 0, 0, 0,
                         100, 100, 720, 100, 1440, 100, 720, 130, 0, 50, 39,
-                        false, 1234, false, false, false, 100 };
+                        false, 1234, false, false, 0, 3000, false, 100 };
 
 void Log(int level, const char* format, ...);
 
@@ -167,6 +207,10 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                }
 void LoadSettings(const std::string& path);
 void SyncMenuCaptureDivider();
+void ApplyDynamicHudWidget(void* self);
+void UpdateDynamicHudState();
+extern "C" void ApplyTextDrawFade();
+extern "C" void RestoreDynamicTextAlpha();
 FILETIME g_iniLastWrite = { 0, 0 };   /* hudscale.ini as last loaded */
 extern unsigned g_textPairCount;
 
@@ -974,6 +1018,12 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
         g_realUpdateTransitions(self, edx);
     }
 
+    /* Wave 2 Dynamic HUD: right after the engine's transition update, apply
+       the dynamic fade to this widget's material HUDAlpha scalars (or restore
+       the game's own alpha when the mode was switched off). Runs before the
+       early returns below so every gameplay widget is covered. */
+    ApplyDynamicHudWidget(self);
+
     static bool loggedSubtitleFont = false;
     if (!loggedSubtitleFont) {
         loggedSubtitleFont = true;
@@ -1277,10 +1327,16 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
                 ::PushMenuFrameOffset();
                 Log(EE_LEVEL_INFO, "hudscale: settings reloaded from disk "
                     "(HUD %u%%, icons %d%%, subtitles %u%%, ring %u%%, "
-                    "command icons %u%%)",
+                    "command icons %u%%, visibility mode %d, idle delay %u ms)",
                     g_settings.scalePercent, g_settings.barIconScale,
                     g_settings.subtitleScale, g_settings.overlayScale,
-                    g_settings.overlayIconScale);
+                    g_settings.overlayIconScale, g_settings.hudMode,
+                    g_settings.dynamicHudDelayMs);
+                if (g_dynHudMode) {
+                    Log(EE_LEVEL_INFO, "hudscale: dynamic HUD on (idle delay %u ms, "
+                        "fade out %u ms)", g_settings.dynamicHudDelayMs,
+                        (unsigned)kDynamicHudFadeOutMs);
+                }
             }
         }
     }
@@ -1585,7 +1641,11 @@ const char* kDefaultIni =
     "\r\n"
     "; Master switch: 0 leaves the HUD exactly as the game draws it.\r\n"
     "Enabled=1\r\n"
-    "; 1 = hide the gameplay HUD; menus, the F10 panel and subtitles stay.\r\n"
+    "; HUD visibility: 0 = always on, 1 = dynamic (auto-hide when idle), 2 = always off.\r\n"
+    "HudMode=0\r\n"
+    "; Dynamic HUD idle delay in milliseconds before the fade-out starts (500-30000).\r\n"
+    "DynamicHudDelayMs=3000\r\n"
+    "; Legacy key kept in sync by the panel: 1 is the same as HudMode=2.\r\n"
     "HideHud=0\r\n"
     "\r\n"
     "; Whole-HUD size, percent of the authored proportion (92 = console look).\r\n"
@@ -1715,12 +1775,36 @@ void LoadSettings(const std::string& path) {
     const char* ini = path.empty() ? NULL : path.c_str();
     g_settings.enabled =
         GetPrivateProfileIntA("HUD", "Enabled", 1, ini) != 0;
-    const bool hideHud =
+    const bool legacyHide =
         GetPrivateProfileIntA("HUD", "HideHud", 0, ini) != 0;
-    g_settings.hideHud = hideHud;
+    int mode = GetPrivateProfileIntA("HUD", "HudMode", -1, ini);
+    if (mode < kHudAlwaysOn || mode > kHudAlwaysOff) {
+        /* Older files only had the HideHud checkbox. */
+        mode = legacyHide ? kHudAlwaysOff : kHudAlwaysOn;
+    }
+    g_settings.hudMode = mode;
+    g_settings.hideHud = (mode == kHudAlwaysOff);
+    g_settings.dynamicHudDelayMs = (unsigned)GetPrivateProfileIntA(
+        "HUD", "DynamicHudDelayMs", 3000, ini);
+    if (g_settings.dynamicHudDelayMs < 500) {
+        g_settings.dynamicHudDelayMs = 500;
+    }
+    if (g_settings.dynamicHudDelayMs > 30000) {
+        g_settings.dynamicHudDelayMs = 30000;
+    }
     /* The master switch stays authoritative: with HUD fixes off the game's
-       HUD is drawn exactly as shipped, including no hide. */
-    g_hideHud = (g_settings.enabled && hideHud) ? 1u : 0u;
+       HUD is drawn exactly as shipped, including no hide and no dynamic fade. */
+    g_hideHud = (g_settings.enabled && mode == kHudAlwaysOff) ? 1u : 0u;
+    const bool dynamicNow = g_settings.enabled && mode == kHudDynamic;
+    if (dynamicNow && !g_dynHudMode) {
+        ResetDynamicHudRuntime();
+    }
+    if (!dynamicNow) {
+        g_dynFadeInternal = 1.0f;
+        g_dynHudFade = 1.0f;
+        g_dynHudHide = 0;
+    }
+    g_dynHudMode = dynamicNow;
     g_settings.referenceHeight =
         (unsigned)GetPrivateProfileIntA("HUD", "ReferenceHeight", 720, ini);
     if (g_settings.referenceHeight < 360) {
@@ -2584,6 +2668,12 @@ void ApplyBarMaterialScalars(void* self) {
     if (!self) {
         return;
     }
+    /* In Dynamic HUD mode ApplyDynamicHudWidget owns HUDAlpha on every widget
+       material (including these bar/glow materials) and folds MaterialBrightness
+       in, so the legacy pass must not overwrite the faded value afterwards. */
+    if (g_dynHudMode) {
+        return;
+    }
     /* With the master switch off the brightness is the game's (100). If a lower
        value was already applied, it is written back as 1.0 rather than left. */
     const unsigned brightness =
@@ -2628,6 +2718,356 @@ void ApplyBarMaterialScalars(void* self) {
         Log(EE_LEVEL_INFO,
             "hudscale: HUDAlpha=%g applied to %d bar/glow materials "
             "(FName index %d)", value, applied, index);
+    }
+}
+
+/* ---- Wave 2 Dynamic HUD (F-348) -------------------------------------------
+   The gameplay HUD is drawn by UMKHUDWidget instances on the HUD UCanvas. The
+   engine's native UpdateWidgetMaterials writes each widget material's HUDAlpha
+   scalar from MKGameHUD.GetHUDAlpha() * widget.Alpha, and the script renderers
+   read GetHUDAlpha() directly for their text colours. The dynamic mode keeps
+   all of that untouched:
+     - after the engine's UpdateTransitions, every widget material's HUDAlpha
+       is overwritten with base * dynamicFade (and MaterialBrightness for the
+       health-bar materials, whose legacy pass is skipped in this mode);
+     - plain HUD text is faded in TextDetour by scaling the canvas DrawColor
+       alpha around the DrawText helper call;
+     - once faded out (g_dynHudHide) TileDetour/TextDetour skip the HUD canvas
+       draws entirely, exactly like the Always Off hide path.
+   Input activity, combat (MKPawn_Monkey.InCombat), aiming (the active movement
+   type is MKMovementType_Monkey_Aim) and health drops come from the shared
+   input hub, which already polls every frame and owns the pawn lookups.
+   Player-facing precedence stays: Photo Mode (g_hideUi) > Dynamic > mode. */
+
+typedef unsigned long (__cdecl *GetTickExportFn)(void);
+typedef unsigned (__cdecl *GetUiStateExportFn)(void);
+GetTickExportFn g_inputActivityFn = NULL;
+GetTickExportFn g_inputCombatFn = NULL;
+GetUiStateExportFn g_inputUiStateFn = NULL;
+bool g_hubAvailable = false;
+DWORD g_fallbackKeyTick = 0;
+
+bool DynamicHubResolve() {
+    HMODULE hub = GetModuleHandleA("input.asi");
+    if (!hub) {
+        return false;
+    }
+    if (!g_inputActivityFn) {
+        g_inputActivityFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastActivityTick");
+    }
+    if (!g_inputCombatFn) {
+        g_inputCombatFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastCombatTick");
+    }
+    if (!g_inputUiStateFn) {
+        g_inputUiStateFn = (GetUiStateExportFn)GetProcAddress(
+            hub, "EEInputGetUiState");
+    }
+    g_hubAvailable = (g_inputActivityFn != NULL);
+    return g_hubAvailable;
+}
+
+/* Fallback only when the input hub is unavailable (.off): enough keyboard,
+   mouse and cursor checks to keep Dynamic HUD usable without it. */
+bool FallbackActivity() {
+    static const int kKeys[] = {
+        VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_RETURN, VK_ESCAPE, VK_SPACE,
+        VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LEFT, VK_RIGHT,
+        VK_UP, VK_DOWN, 'W', 'A', 'S', 'D', 'Q', 'E', 'F', 'R', 'C', 'Z', 'X'
+    };
+    for (unsigned i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+        if (GetAsyncKeyState(kKeys[i]) & 0x8000) {
+            return true;
+        }
+    }
+    static POINT lastCursor = { 0, 0 };
+    static bool haveCursor = false;
+    POINT cur;
+    if (GetCursorPos(&cur)) {
+        if (haveCursor &&
+            (abs(cur.x - lastCursor.x) + abs(cur.y - lastCursor.y) >= 2)) {
+            lastCursor = cur;
+            return true;
+        }
+        lastCursor = cur;
+        haveCursor = true;
+    }
+    return false;
+}
+
+void UpdateDynamicHudState() {
+    if (!g_dynHudMode) {
+        g_dynFadeInternal = 1.0f;
+        g_dynHudFade = 1.0f;
+        g_dynHudHide = 0;
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (g_dynLastStateTick == 0) {
+        g_dynLastStateTick = now;
+    }
+    DWORD active = g_dynEnableTick ? g_dynEnableTick : now;
+    if (DynamicHubResolve()) {
+        if (g_inputActivityFn) {
+            const DWORD t = (DWORD)g_inputActivityFn();
+            if (t != 0 && (LONG)(t - active) > 0) {
+                active = t;
+            }
+        }
+        if (g_inputCombatFn) {
+            const DWORD t = (DWORD)g_inputCombatFn();
+            if (t != 0 && (LONG)(t - active) > 0) {
+                active = t;
+            }
+        }
+        if (g_inputUiStateFn) {
+            const unsigned ui = g_inputUiStateFn();
+            if (ui & (EE_INPUT_UI_CINEMATIC | EE_INPUT_UI_DEBUG_MODE1)) {
+                active = now;
+            }
+        }
+    } else if (FallbackActivity()) {
+        active = now;
+        g_fallbackKeyTick = now;
+    }
+    const DWORD delay = g_settings.dynamicHudDelayMs;
+    const bool wantVisible = (DWORD)(now - active) < delay;
+    DWORD dt = now - g_dynLastStateTick;
+    g_dynLastStateTick = now;
+    if (dt > 250) {
+        dt = 250;
+    }
+    float fade = g_dynFadeInternal;
+    if (wantVisible) {
+        if (dt > 0) {
+            fade += (float)dt / (float)kDynamicHudFadeInMs;
+        }
+        if (fade > 1.0f) {
+            fade = 1.0f;
+        }
+    } else {
+        if (dt > 0) {
+            fade -= (float)dt / (float)kDynamicHudFadeOutMs;
+        }
+        if (fade < 0.0f) {
+            fade = 0.0f;
+        }
+    }
+    g_dynFadeInternal = fade;
+    g_dynHudFade = fade;
+    const unsigned hide = (fade <= 0.002f) ? 1u : 0u;
+    if (hide != g_dynHudHide) {
+        g_dynHudHide = hide;
+        if (hide) {
+            if (!g_dynLoggedHidden) {
+                g_dynLoggedHidden = true;
+                g_dynLoggedShown = false;
+                Log(EE_LEVEL_INFO, "hudscale: dynamic HUD faded out (idle %lu ms, "
+                    "delay %u ms)", (unsigned long)(now - active), delay);
+            }
+        } else if (!g_dynLoggedShown) {
+            g_dynLoggedShown = true;
+            g_dynLoggedHidden = false;
+            Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (input, aim, "
+                "combat or damage)");
+        }
+    }
+}
+
+struct DynMatValue {
+    void* material;
+    float last;
+};
+DynMatValue g_dynMatValues[128];
+int g_dynMatValueCount = 0;
+
+DynMatValue* FindDynMatValue(void* mi, bool create) {
+    for (int i = 0; i < g_dynMatValueCount; ++i) {
+        if (g_dynMatValues[i].material == mi) {
+            return &g_dynMatValues[i];
+        }
+    }
+    if (!create || g_dynMatValueCount >= 128) {
+        return NULL;
+    }
+    DynMatValue* entry = &g_dynMatValues[g_dynMatValueCount++];
+    entry->material = mi;
+    entry->last = -1.0f;
+    return entry;
+}
+
+struct DynWidgetTouch {
+    void* widget;
+    bool touched;
+};
+DynWidgetTouch g_dynWidgetTouches[128];
+int g_dynWidgetTouchCount = 0;
+
+DynWidgetTouch* FindDynWidgetTouch(void* widget, bool create) {
+    for (int i = 0; i < g_dynWidgetTouchCount; ++i) {
+        if (g_dynWidgetTouches[i].widget == widget) {
+            return &g_dynWidgetTouches[i];
+        }
+    }
+    if (!create || g_dynWidgetTouchCount >= 128) {
+        return NULL;
+    }
+    DynWidgetTouch* entry = &g_dynWidgetTouches[g_dynWidgetTouchCount++];
+    entry->widget = widget;
+    entry->touched = false;
+    return entry;
+}
+
+void ApplyDynamicHudWidget(void* self) {
+    if (!self) {
+        return;
+    }
+    UpdateDynamicHudState();
+    DynWidgetTouch* touch = FindDynWidgetTouch(self, true);
+    if (!g_dynHudMode) {
+        /* Leaving Dynamic mode: invalidate the widget's cached material alpha
+           so the engine's next UpdateWidgetMaterials writes the game's own
+           HUDAlpha back over whatever the fade last applied. */
+        if (touch && touch->touched) {
+            __try {
+                *(float*)((unsigned char*)self + 0x16c) = -1.0f;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            touch->touched = false;
+        }
+        return;
+    }
+    const int hudAlphaIndex = ResolveHudAlphaIndex();
+    if (hudAlphaIndex < 0) {
+        return;
+    }
+    float base = 1.0f;
+    __try {
+        void* hud = *(void**)((unsigned char*)self + 0x4c);
+        const float hudAlpha = hud
+            ? *(const float*)((const unsigned char*)hud + 0x59c) : 1.0f;
+        const float widgetAlpha = *(const float*)((const unsigned char*)self + 0x40);
+        base = hudAlpha * widgetAlpha;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        base = 1.0f;
+    }
+    if (base < 0.0f) base = 0.0f;
+    if (base > 1.0f) base = 1.0f;
+
+    void* barHealth = NULL;
+    void* barShield = NULL;
+    void* barHealthGlow = NULL;
+    void* barShieldGlow = NULL;
+    const bool checkBrightness = g_settings.materialBrightness < 100 &&
+        g_healthBarsClass != NULL && ObjectClass(self) == g_healthBarsClass;
+    if (checkBrightness) {
+        __try {
+            barHealth = *(void**)((unsigned char*)self + 0x1C4);
+            barShield = *(void**)((unsigned char*)self + 0x1CC);
+            barHealthGlow = *(void**)((unsigned char*)self + 0x1D4);
+            barShieldGlow = *(void**)((unsigned char*)self + 0x1DC);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            barHealth = barShield = barHealthGlow = barShieldGlow = NULL;
+        }
+    }
+
+    void** materials = NULL;
+    int count = 0;
+    __try {
+        materials = *(void***)((unsigned char*)self + 0x60);
+        count = *(const int*)((unsigned char*)self + 0x64);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        materials = NULL;
+        count = 0;
+    }
+    if (!materials || count <= 0) {
+        return;
+    }
+    if (count > 64) {
+        count = 64;
+    }
+    const float fade = g_dynFadeInternal;
+    const float brightness = (float)g_settings.materialBrightness / 100.0f;
+    UEScalarName name;
+    name.index = hudAlphaIndex;
+    name.number = 0;
+    bool wrote = false;
+    for (int i = 0; i < count; ++i) {
+        void* mi = materials[i];
+        if (!mi) {
+            continue;
+        }
+        float factor = fade;
+        if (checkBrightness &&
+            (mi == barHealth || mi == barShield ||
+             mi == barHealthGlow || mi == barShieldGlow)) {
+            factor *= brightness;
+        }
+        float desired = base * factor;
+        if (desired < 0.0f) desired = 0.0f;
+        if (desired > 1.0f) desired = 1.0f;
+        DynMatValue* cached = FindDynMatValue(mi, true);
+        if (cached && fabsf(cached->last - desired) < 0.0008f) {
+            continue;
+        }
+        if (SetRingScalar(mi, name, desired)) {
+            if (cached) {
+                cached->last = desired;
+            }
+            wrote = true;
+        }
+    }
+    if (wrote && touch) {
+        touch->touched = true;
+    } else if (touch && !touch->touched) {
+        /* Cached values already match the desired fade; still mark the widget
+           so a later switch away from Dynamic mode invalidates its alpha. */
+        touch->touched = true;
+    }
+}
+
+unsigned char g_textAlphaSaved = 0;
+bool g_textAlphaActive = false;
+
+extern "C" void ApplyTextDrawFade() {
+    g_textAlphaActive = false;
+    if (!g_dynHudMode) {
+        return;
+    }
+    void* canvas = g_fadeTextCanvas;
+    if (!canvas || canvas != g_hudCanvas) {
+        return;
+    }
+    if (g_dynHudFade >= 0.999f) {
+        return;
+    }
+    __try {
+        unsigned char* alpha = (unsigned char*)canvas + 0x5b;
+        g_textAlphaSaved = *alpha;
+        unsigned value = (unsigned)((float)g_textAlphaSaved * g_dynHudFade + 0.5f);
+        if (value > 255) {
+            value = 255;
+        }
+        *alpha = (unsigned char)value;
+        g_textAlphaActive = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_textAlphaActive = false;
+    }
+}
+
+extern "C" void RestoreDynamicTextAlpha() {
+    if (!g_textAlphaActive) {
+        return;
+    }
+    g_textAlphaActive = false;
+    void* canvas = g_fadeTextCanvas;
+    if (!canvas) {
+        return;
+    }
+    __try {
+        *((unsigned char*)canvas + 0x5b) = g_textAlphaSaved;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -3580,6 +4020,10 @@ void __fastcall TileDetour(void* canvas, void* edx, void* material,
             }
             return;
         }
+        UpdateDynamicHudState();
+        if (g_dynHudHide) {
+            return;
+        }
         if (g_settings.logTiles) {
             RecordTile(material, x, y, w, h, u, v, ul, vl);
         }
@@ -3798,7 +4242,10 @@ extern "C" __declspec(naked) void TextDetour() {
         cmp eax, dword ptr [g_hudCanvas]
         jne text_visible
         cmp dword ptr [g_hideHud], 0
+        jne text_hide
+        cmp dword ptr [g_dynHudHide], 0
         je text_visible
+    text_hide:
         call NoteTextHidden
         pop ecx
         pop eax
@@ -3831,9 +4278,27 @@ extern "C" __declspec(naked) void TextDetour() {
         mulss xmm0, dword ptr [g_textFactor]
         movss dword ptr [esp + 28], xmm0
     pass:
+        /* Call the real helper ourselves so the canvas DrawColor alpha can be
+           faded for Dynamic HUD and restored right after it returns. The call
+           site entered us with [return address][nine args]; the helper cleans
+           its own nine args with ret 0x24, so pop the original return address
+           first, call the helper with the expected stack shape, then jump
+           back to the original caller. Only the HUD canvas scales its alpha;
+           menus and subtitles are left alone. */
         pop ecx
         pop eax
-        jmp dword ptr [g_realTextHelper]
+        pop dword ptr [g_textReturnAddr]
+        mov dword ptr [g_fadeTextCanvas], ecx
+        push eax
+        push ecx
+        call ApplyTextDrawFade
+        pop ecx
+        pop eax
+        call dword ptr [g_realTextHelper]
+        push eax
+        call RestoreDynamicTextAlpha
+        pop eax
+        jmp dword ptr [g_textReturnAddr]
     }
 }
 
@@ -6474,6 +6939,11 @@ extern "C" __declspec(dllexport) int __cdecl EEGetHideUi(void) {
 
 extern "C" __declspec(dllexport) void __cdecl EESetHideUi(int enabled) {
     g_hideUi = enabled ? 1u : 0u;
+    /* Leaving Photo Mode: give Dynamic HUD its full idle delay again so the
+       HUD does not pop straight back out or stay hidden after the photo. */
+    if (!enabled && g_dynHudMode) {
+        ResetDynamicHudRuntime();
+    }
     Log(EE_LEVEL_INFO, "hudscale: hide all UI %s", enabled ? "on" : "off");
 }
 
@@ -6747,6 +7217,14 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     }
     LoadSettings(g_iniPath);
     PushMenuFrameOffset();
+    Log(EE_LEVEL_INFO, "hudscale: HUD visibility mode %d (0 always on, 1 dynamic, "
+        "2 always off), dynamic idle delay %u ms",
+        g_settings.hudMode, g_settings.dynamicHudDelayMs);
+    if (g_dynHudMode) {
+        Log(EE_LEVEL_INFO, "hudscale: dynamic HUD on (idle delay %u ms, fade out "
+            "%u ms)", g_settings.dynamicHudDelayMs,
+            (unsigned)kDynamicHudFadeOutMs);
+    }
 
     if (g_settings.referenceHeight == 0) {
         Log(EE_LEVEL_WARN, "hudscale: ReferenceHeight=0 has no meaning; using 720");

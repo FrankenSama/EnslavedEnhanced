@@ -349,6 +349,8 @@ struct HudValues {
     int overlayScale;
     int overlayOffsetX, overlayOffsetY, overlayIconScale;
     int commandOffsetX, commandOffsetY;
+    int hudMode;
+    int dynamicHudDelayMs;
     int hideHud;
 };
 
@@ -402,7 +404,14 @@ void LoadHudValues() {
     }
     g_values.commandOffsetX = ReadKey("CommandOffsetX", 0);
     g_values.commandOffsetY = ReadKey("CommandOffsetY", 0);
-    g_values.hideHud        = ReadKey("HideHud", 0) != 0 ? 1 : 0;
+    g_values.hudMode        = ReadKey("HudMode", -1);
+    if (g_values.hudMode < 0 || g_values.hudMode > 2) {
+        g_values.hudMode = ReadKey("HideHud", 0) != 0 ? 2 : 0;
+    }
+    g_values.dynamicHudDelayMs = ReadKey("DynamicHudDelayMs", 3000);
+    if (g_values.dynamicHudDelayMs < 500) g_values.dynamicHudDelayMs = 500;
+    if (g_values.dynamicHudDelayMs > 15000) g_values.dynamicHudDelayMs = 15000;
+    g_values.hideHud        = g_values.hudMode == 2 ? 1 : 0;
     g_written = g_values;
 }
 
@@ -467,6 +476,10 @@ bool FlushHudValues(bool force) {
         ok &= WriteKey("CommandOffsetX", g_values.commandOffsetX);
     if (g_values.commandOffsetY != g_written.commandOffsetY)
         ok &= WriteKey("CommandOffsetY", g_values.commandOffsetY);
+    if (g_values.hudMode != g_written.hudMode)
+        ok &= WriteKey("HudMode", g_values.hudMode);
+    if (g_values.dynamicHudDelayMs != g_written.dynamicHudDelayMs)
+        ok &= WriteKey("DynamicHudDelayMs", g_values.dynamicHudDelayMs);
     if (g_values.hideHud != g_written.hideHud)
         ok &= WriteKey("HideHud", g_values.hideHud);
     g_hudFlushFailed = !ok;
@@ -1849,11 +1862,26 @@ void DrawHudPage() {
     if (!hudOn) {
         Hint(Tr("Off: the game's original HUD is drawn."));
     }
-    bool hideHud = g_values.hideHud != 0;
-    if (RowCheckbox(Tr("Hide the gameplay HUD"), &hideHud, "live")) {
-        g_values.hideHud = hideHud ? 1 : 0;
+    {
+        const char* visibilityItems[] = {
+            Tr("Always on"), Tr("Dynamic (auto-hide)"), Tr("Always off")
+        };
+        int mode = g_values.hudMode;
+        if (RowCombo(Tr("HUD visibility"), &mode, visibilityItems, 3, "live")) {
+            if (mode < 0) mode = 0;
+            if (mode > 2) mode = 2;
+            g_values.hudMode = mode;
+            g_values.hideHud = (mode == 2) ? 1 : 0;
+        }
     }
-    Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
+    if (g_values.hudMode == 1) {
+        RowSliderInt(Tr("Idle delay"), &g_values.dynamicHudDelayMs, 500, 15000, "%d ms", "live");
+        Hint(Tr("Fades out after this idle time and returns on input, aiming, combat or damage. Photo Mode still hides everything; subtitles never hide."));
+    } else if (g_values.hudMode == 2) {
+        Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
+    } else {
+        Hint(Tr("The HUD is always visible."));
+    }
 
     SectionHeader(Tr("Size"));
     RowSliderInt(Tr("Whole HUD %"), &g_values.scalePercent, 10, 400, "%d%%", "live");
@@ -1932,6 +1960,8 @@ void DrawHudPage() {
         g_values.overlayIconScale = 300;
         g_values.commandOffsetX = 0;
         g_values.commandOffsetY = 0;
+        g_values.hudMode = 0;
+        g_values.dynamicHudDelayMs = 3000;
         g_values.hideHud = 0;
     }
     Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
