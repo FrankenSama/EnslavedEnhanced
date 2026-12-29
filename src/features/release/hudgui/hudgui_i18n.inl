@@ -325,6 +325,7 @@ static const UiTranslation kUiTranslations[] = {
     { "Walk mode: on", "Modo caminar: activado", "Mode marche : activé", "Gehmodus: ein", "Modalità camminata: attiva", "Modo caminhar: ligado", "Režim chůze: zapnuto", "Sétáló mód: be", "Mode jalan: aktif", "Tryb chodzenia: włączony", "Режим ходьбы: вкл" },
     { "Walk toggle", "Alternar caminar", "Basculer la marche", "Gehen umschalten", "Attiva/disattiva camminata", "Alternar caminhar", "Přepínání chůze", "Sétálás váltása", "Pengalih jalan", "Przełączanie chodzenia", "Переключение ходьбы" },
     { "Walk toggle key", "Tecla de caminar", "Touche de marche", "Gehen-Umschalttaste", "Tasto camminata", "Tecla de caminhar", "Klávesa chůze", "Sétálás váltógomb", "Tombol jalan", "Klawisz chodzenia", "Клавиша ходьбы" },
+    { "Not set", "Sin asignar", "Non d?fini", "Nicht belegt", "Non impostato", "N?o definido", "Nenastaveno", "Nincs be?ll?tva", "Belum diatur", "Nie ustawiono", "?? ??????" },
 };
 
 /* Returns the translation for `key` in the active panel language, or the
