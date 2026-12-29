@@ -1420,10 +1420,13 @@ void CaptureKbmOriginals(void* playerInput, int bindingsOffset,
    changes) ---------------------------------------------------------------- */
 int g_kbmMapToken[kKbmTokenCount];       /* physical token -> emitted token */
 bool g_kbmSwallowToken[kKbmTokenCount];
+void KbmInjectToken(int target, bool down);
+void KbmReleaseInjectedKeys();
 int g_kbmActiveCount = 0;
 char g_kbmRemapLogged[512] = { 0 };
 
 void RebuildKbmRemap() {
+    KbmReleaseInjectedKeys();
     for (int i = 0; i < kKbmTokenCount; ++i) {
         g_kbmMapToken[i] = -1;
         g_kbmSwallowToken[i] = false;
@@ -1586,6 +1589,25 @@ volatile LONG g_kbmHooksReady = 0;
 HHOOK g_kbmKbHook = NULL;
 HHOOK g_kbmMouseHook = NULL;
 
+/* Track canonical keys/buttons injected down for each physical token so a
+   key-up can never be lost when the remap context ends or the map changes.
+   Values are target token index + 1 (0 = nothing injected down), so the
+   zero-initialised array needs no initialisation. */
+SRWLOCK g_kbmInjectLock = SRWLOCK_INIT;
+LONG g_kbmSentTargetPlus1[kKbmTokenCount];
+
+void KbmReleaseInjectedKeys() {
+    AcquireSRWLockExclusive(&g_kbmInjectLock);
+    for (int i = 0; i < kKbmTokenCount; ++i) {
+        const LONG v = g_kbmSentTargetPlus1[i];
+        if (v > 0) {
+            g_kbmSentTargetPlus1[i] = 0;
+            KbmInjectToken((int)(v - 1), false);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+}
+
 void KbmInjectToken(int target, bool down) {
     if (target < 0 || target >= kKbmTokenCount) return;
     const char* tname = kKbmTokens[target].name;
@@ -1643,18 +1665,38 @@ LRESULT CALLBACK KbmLowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
         (wParam == WM_KEYDOWN || wParam == WM_KEYUP ||
          wParam == WM_SYSKEYDOWN || wParam == WM_SYSKEYUP)) {
         const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
-        if (kb->dwExtraInfo != kKbmInjectMagic &&
-            InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
+        if (kb->dwExtraInfo != kKbmInjectMagic) {
             const int token = KbmTokenIndexByVk((int)kb->vkCode);
             if (token >= 0) {
                 const bool down =
                     (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-                const int target = g_kbmMapToken[token];
-                if (target >= 0) {
-                    KbmInjectToken(target, down);
+                const bool active =
+                    InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0;
+                const int target = active ? g_kbmMapToken[token] : -1;
+                if (target >= 0 || (active && g_kbmSwallowToken[token])) {
+                    AcquireSRWLockExclusive(&g_kbmInjectLock);
+                    if (target >= 0) {
+                        const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
+                        const int sent = (sentPlus1 > 0)
+                            ? (int)(sentPlus1 - 1) : -1;
+                        if (down) {
+                            if (sent >= 0 && sent != target) {
+                                KbmInjectToken(sent, false);
+                            }
+                            KbmInjectToken(target, true);
+                            g_kbmSentTargetPlus1[token] = target + 1;
+                        } else {
+                            if (sent >= 0) {
+                                KbmInjectToken(sent, false);
+                            } else {
+                                KbmInjectToken(target, false);
+                            }
+                            g_kbmSentTargetPlus1[token] = 0;
+                        }
+                    }
+                    ReleaseSRWLockExclusive(&g_kbmInjectLock);
                     return 1;
                 }
-                if (g_kbmSwallowToken[token]) return 1;
             }
         }
     }
@@ -1664,18 +1706,38 @@ LRESULT CALLBACK KbmLowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 LRESULT CALLBACK KbmLowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION && lParam) {
         const MSLLHOOKSTRUCT* ms = (const MSLLHOOKSTRUCT*)lParam;
-        if (ms->dwExtraInfo != kKbmInjectMagic &&
-            InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
+        if (ms->dwExtraInfo != kKbmInjectMagic) {
             const int token =
                 KbmTokenForMouseMessage((UINT)wParam, (WORD)HIWORD(ms->mouseData));
             if (token >= 0) {
                 const bool down = KbmMouseMessageIsDown((UINT)wParam);
-                const int target = g_kbmMapToken[token];
-                if (target >= 0) {
-                    KbmInjectToken(target, down);
+                const bool active =
+                    InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0;
+                const int target = active ? g_kbmMapToken[token] : -1;
+                if (target >= 0 || (active && g_kbmSwallowToken[token])) {
+                    AcquireSRWLockExclusive(&g_kbmInjectLock);
+                    if (target >= 0) {
+                        const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
+                        const int sent = (sentPlus1 > 0)
+                            ? (int)(sentPlus1 - 1) : -1;
+                        if (down) {
+                            if (sent >= 0 && sent != target) {
+                                KbmInjectToken(sent, false);
+                            }
+                            KbmInjectToken(target, true);
+                            g_kbmSentTargetPlus1[token] = target + 1;
+                        } else {
+                            if (sent >= 0) {
+                                KbmInjectToken(sent, false);
+                            } else {
+                                KbmInjectToken(target, false);
+                            }
+                            g_kbmSentTargetPlus1[token] = 0;
+                        }
+                    }
+                    ReleaseSRWLockExclusive(&g_kbmInjectLock);
                     return 1;
                 }
-                if (g_kbmSwallowToken[token]) return 1;
             }
         }
     }
@@ -2339,8 +2401,14 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             InterlockedExchange(&g_kbmDirty, 1);
         }
     }
-    InterlockedExchange(&g_kbmContextActive,
-                        KbmRemapContextActive() ? 1 : 0);
+    {
+        const LONG wasActive = InterlockedExchange(&g_kbmContextActive,
+                                KbmRemapContextActive() ? 1 : 0);
+        if (wasActive != 0 &&
+            InterlockedCompareExchange(&g_kbmContextActive, 0, 0) == 0) {
+            KbmReleaseInjectedKeys();
+        }
+    }
     InterlockedExchange(&g_uiStateBits, bits);
 }
 
@@ -2799,6 +2867,8 @@ struct PhotoGameObjects {
     void* playerController;
     int worldInfoRefOff;
     int pcFovAngleOff;
+    int pcPlayerCameraOff;
+    int ntdDebugCamOff;
     void* worldInfoBaseClass;
     void* worldInfo;
     void* worldInfoClass;
@@ -2830,6 +2900,12 @@ int DebugCameraModeFromCache();
 PhotoGameObjects g_photoGame = { 0 };
 bool g_photoApplied = false;
 bool g_photoFrozen = false;
+/* Photo Mode owns the debug camera while active: the hub enters it on
+   EEInputPhotoSetActive(1) and exits it again on EEInputPhotoSetActive(0)
+   (deterministic, game-thread reconciliation; no separate toggle request).
+   g_photoEnterTried prevents retry loops if EnableDebugCamera did nothing. */
+bool g_photoOwnedDebugCam = false;
+bool g_photoEnterTried = false;
 void* g_photoPausedWorldInfo = NULL;
 void* g_photoOrigPauser = NULL;
 float g_photoOrigFov = 0.0f;
@@ -3119,6 +3195,40 @@ bool TryDirectDebugCameraExit(const char** reason) {
     }
 }
 
+void SetPhotoDebugCam(void* resolved) {
+    if (resolved == g_photoGame.debugCam) return;
+    g_photoGame.debugCam = resolved;
+    g_photoGame.cam = NULL;
+    g_photoGame.camClass = NULL;
+    g_photoGame.camLockedFovOff = 0;
+    g_photoGame.camLockedFovMask = 0;
+    g_photoGame.camLockedFovValueOff = 0;
+    g_photoGame.camCacheOff = 0;
+    g_photoGame.hud = NULL;
+    g_photoGame.hudClass = NULL;
+    g_photoGame.hiddenOff = 0;
+    g_photoGame.hiddenMask = 0;
+    g_photoGame.drawDebugHudOff = 0;
+    g_photoGame.drawDebugHudMask = 0;
+}
+
+/* The original player controller's m_NTDebugCamController reference is the
+   exact controller EnableDebugCamera spawns/uses. Resolve the cached debug
+   camera pointer from it (null clears it when no debug camera has been
+   spawned yet or after the original controller changed). */
+void RefreshPhotoDebugCamCache() {
+    if (!g_photoGame.debugCamClass || !g_photoGame.playerController ||
+        g_photoGame.ntdDebugCamOff <= 0) {
+        return;
+    }
+    void* resolved = *(void**)((unsigned char*)g_photoGame.playerController +
+                               g_photoGame.ntdDebugCamOff);
+    if (!ObjectClassIs(resolved, g_photoGame.debugCamClass)) {
+        resolved = NULL;
+    }
+    SetPhotoDebugCam(resolved);
+}
+
 void ApplyPhotoState(DWORD now) {
     (void)now;
     const bool active = g_photoActive != 0;
@@ -3144,6 +3254,11 @@ void ApplyPhotoState(DWORD now) {
                              &g_photoGame.worldInfoRefOff, NULL);
                 FindProperty(g_photoGame.playerControllerClass, "FOVAngle",
                              &g_photoGame.pcFovAngleOff, NULL);
+                FindProperty(g_photoGame.playerControllerClass, "PlayerCamera",
+                             &g_photoGame.pcPlayerCameraOff, NULL);
+                FindProperty(g_photoGame.playerControllerClass,
+                             "m_NTDebugCamController",
+                             &g_photoGame.ntdDebugCamOff, NULL);
             }
         }
         if (!g_photoGame.worldInfoBaseClass) {
@@ -3209,27 +3324,34 @@ void ApplyPhotoState(DWORD now) {
                              &g_photoGame.staticDebugCameraOff, NULL);
             }
         }
-        if (g_photoGame.cameraControllerClass &&
-            !ObjectClassIs(g_photoGame.cameraController,
-                           g_photoGame.cameraControllerClass)) {
-            g_photoGame.cameraController =
-                FindInstanceOfExact(g_photoGame.cameraControllerClass);
+        if (g_photoGame.cameraControllerClass) {
+            /* The original player controller's PlayerCamera is the
+               authoritative MKCam_CameraController (its m_staticDebugCamera
+               field decides mode 2). Fall back to the instance scan only if
+               the property is unavailable or points at another class. */
+            void* pcCam = NULL;
+            if (g_photoGame.playerController &&
+                g_photoGame.pcPlayerCameraOff > 0) {
+                pcCam = *(void**)((unsigned char*)g_photoGame.playerController +
+                                  g_photoGame.pcPlayerCameraOff);
+            }
+            if (pcCam && ObjectClassIs(pcCam, g_photoGame.cameraControllerClass)) {
+                g_photoGame.cameraController = pcCam;
+            } else if (!ObjectClassIs(g_photoGame.cameraController,
+                                      g_photoGame.cameraControllerClass)) {
+                g_photoGame.cameraController =
+                    FindInstanceOfExact(g_photoGame.cameraControllerClass);
+            }
         }
-        if (g_photoGame.debugCamClass &&
-            !ObjectClassIs(g_photoGame.debugCam, g_photoGame.debugCamClass)) {
-            g_photoGame.debugCam = FindInstanceOfExact(g_photoGame.debugCamClass);
-            g_photoGame.cam = NULL;
-            g_photoGame.camClass = NULL;
-            g_photoGame.camLockedFovOff = 0;
-            g_photoGame.camLockedFovMask = 0;
-            g_photoGame.camLockedFovValueOff = 0;
-            g_photoGame.camCacheOff = 0;
-            g_photoGame.hud = NULL;
-            g_photoGame.hudClass = NULL;
-            g_photoGame.hiddenOff = 0;
-            g_photoGame.hiddenMask = 0;
-            g_photoGame.drawDebugHudOff = 0;
-            g_photoGame.drawDebugHudMask = 0;
+        if (g_photoGame.debugCamClass) {
+            if (g_photoGame.playerController &&
+                g_photoGame.ntdDebugCamOff > 0) {
+                RefreshPhotoDebugCamCache();
+            } else if (!ObjectClassIs(g_photoGame.debugCam,
+                                      g_photoGame.debugCamClass)) {
+                SetPhotoDebugCam(
+                    FindInstanceOfExact(g_photoGame.debugCamClass));
+            }
         }
         bool debugActive = false;
         if (g_photoGame.debugCam) {
@@ -3570,6 +3692,122 @@ int DebugCameraModeFromCache() {
     return mode;
 }
 
+/* Reconcile Photo Mode's ownership of the debug camera with the desired
+   Photo Mode state (g_photoActive, set atomically by hudgui through
+   EEInputPhotoSetActive). Runs on the game thread from ServicePhotoMode.
+   Returns true when it changed the debug camera state (enter or exit).
+
+   - Want on, no debug camera: enter it once via EnableDebugCamera and take
+     ownership. If EnableDebugCamera leaves mode 0 (for example m_NTPawn is
+     unavailable) mark the attempt so it is not retried every frame; hudgui's
+     2 s guard then turns Photo Mode off.
+   - Want off while owning mode 1: exit it via disableDebugCam and release
+     ownership. If some other path already closed the debug camera (Alt+C),
+     just drop ownership; Photo Mode is turned off by hudgui's guard (or the
+     next P press).
+   - An external debug camera not owned by Photo Mode is never hijacked. */
+bool ReconcilePhotoDebugCamera(DWORD now) {
+    (void)now;
+    RefreshPhotoDebugCamCache();
+    const bool want = InterlockedCompareExchange(&g_photoActive, 0, 0) != 0;
+    const int mode = DebugCameraModeFromCache();
+    if (!want) {
+        g_photoEnterTried = false;
+        if (!g_photoOwnedDebugCam) {
+            return false;
+        }
+        if (mode == 0) {
+            g_photoOwnedDebugCam = false;
+            return false;
+        }
+        if (mode == 1) {
+            const char* reason = "unknown";
+            if (TryDirectDebugCameraExit(&reason)) {
+                const int after = DebugCameraModeFromCache();
+                if (after != 1) {
+                    g_photoOwnedDebugCam = false;
+                    Log(EE_LEVEL_INFO, "input: photo debug camera exit mode 1 -> "
+                        "%d (disableDebugCam called directly)", after);
+                    return true;
+                }
+                Log(EE_LEVEL_WARN, "input: photo debug camera exit left mode 1");
+                return false;
+            }
+            Log(EE_LEVEL_WARN, "input: photo debug camera exit failed (%s)",
+                reason);
+            return false;
+        }
+        /* Mode 2 while owned should not happen (we never enter mode 2); use
+           the hub's fallback chord pulse once to leave the static camera. */
+        if (g_debugInjectStart == 0) {
+            StartDebugCameraToggle(now ? now : 1);
+            g_photoOwnedDebugCam = false;
+            return true;
+        }
+        return false;
+    }
+    if (g_photoOwnedDebugCam) {
+        if (mode == 0) {
+            /* Closed externally (Alt+C, etc.): stop claiming ownership and
+               keep g_photoEnterTried set so we do not re-enter behind the
+               user's back; hudgui's 2 s guard turns Photo Mode off. */
+            g_photoOwnedDebugCam = false;
+            g_photoEnterTried = true;
+        }
+        return false;
+    }
+    if (mode != 0 || g_photoEnterTried) {
+        return false;
+    }
+    g_photoEnterTried = true;
+    const char* reason = "unknown";
+    if (TryDirectDebugCameraEnter(&reason)) {
+        RefreshPhotoDebugCamCache();
+        const int after = DebugCameraModeFromCache();
+        if (after == 1) {
+            g_photoOwnedDebugCam = true;
+            Log(EE_LEVEL_INFO, "input: photo debug camera enter mode 0 -> 1 "
+                "(EnableDebugCamera called directly)");
+            return true;
+        }
+        Log(EE_LEVEL_WARN, "input: photo debug camera enter call left mode %d "
+            "(EnableDebugCamera did nothing; Photo Mode will close)", after);
+    } else {
+        Log(EE_LEVEL_WARN, "input: photo debug camera enter failed (%s)", reason);
+    }
+    return false;
+}
+
+/* Game-thread Photo Mode service. Called from the XInput and DirectInput
+   detours: with no controller connected the engine only calls XInputGetState
+   sporadically (slot probe), so Photo Mode entry/exit must also be serviced
+   from the every-frame DirectInput polls. ApplyPhotoState first restores the
+   freeze/camera fields on exit; then the debug camera is reconciled; on a
+   transition ApplyPhotoState runs again so entry freezes and applies Photo
+   Mode in the same frame. */
+void ServicePhotoMode(DWORD now) {
+    /* Photo Mode is never a KBM remap context: release any canonical key the
+       remap injected down (for example W->Up held across the P press) so it
+       cannot stay stuck down in the debug camera input. */
+    if (InterlockedCompareExchange(&g_photoActive, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
+        InterlockedExchange(&g_kbmContextActive, 0);
+        KbmReleaseInjectedKeys();
+    }
+    if (InterlockedCompareExchange(&g_photoActive, 0, 0) != 0) {
+        /* Keep the engine polling XInput while Photo Mode drives the debug
+           camera: the hub feeds a synthetic connected pad (keyboard mirroring
+           + LT/RT/Q/E height), so the slot must not fall back to the slow
+           no-controller re-probe. Switching to the debug controller's input
+           system resets the slot's probe flag. */
+        ForceGamepadRepoll();
+    }
+    ApplyPhotoState(now);
+    if (ReconcilePhotoDebugCamera(now)) {
+        ApplyPhotoState(now);
+    }
+}
+
 /* Photo Mode gamepad/keyboard movement for the game.
    In Photo Mode the world is paused with the debug camera controller as the
    pauser. Its pad sticks keep working, but the engine never delivers LT/RT
@@ -3686,7 +3924,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         g_lastSettingsLoad = now;
         LoadSettings();
     }
-    ApplyPhotoState(now);
+    ServicePhotoMode(now);
 
     DWORD result = g_realGetState(userIndex, state);
     if (userIndex == 0) {
@@ -4213,6 +4451,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
             }
         }
     }
+    if (g_photoActive || g_photoOwnedDebugCam) {
+        ServicePhotoMode(GetTickCount());
+    }
     return result;
 }
 
@@ -4287,6 +4528,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
                 }
             }
         }
+    }
+    if (g_photoActive || g_photoOwnedDebugCam) {
+        ServicePhotoMode(GetTickCount());
     }
     return result;
 }
@@ -4474,6 +4718,14 @@ extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetGameplayFov(void) 
 
 extern "C" __declspec(dllexport) void __cdecl EEInputPhotoSetActive(int active) {
     InterlockedExchange(&g_photoActive, active ? 1 : 0);
+    if (active) {
+        /* Leaving gameplay for Photo Mode ends the KBM remap context at once:
+           release any canonical key the low-level remap injected down so a
+           remapped key held across the P press cannot leak into the debug
+           camera input or Photo Mode hotkeys. */
+        InterlockedExchange(&g_kbmContextActive, 0);
+        KbmReleaseInjectedKeys();
+    }
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEInputPhotoConfigure(

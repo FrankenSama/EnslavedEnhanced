@@ -4861,7 +4861,7 @@ void EnterPhotoMode() {
     if (g_photoActive) return;
     ResolveInputHub();
     ResolveHudScale();
-    if (!g_inputPhotoSetActive || !g_inputInjectDebugCam) {
+    if (!g_inputPhotoSetActive) {
         return;
     }
     const unsigned uiState = g_inputGetUiState ? g_inputGetUiState() : 0;
@@ -4892,8 +4892,9 @@ void EnterPhotoMode() {
         g_photoHidGameUi = true;
     }
     PhotoApplyHubConfiguration();
+    /* The hub enters and owns the debug camera from this desired state on its
+       next game-thread service pass (no separate toggle request). */
     g_inputPhotoSetActive(1);
-    g_inputInjectDebugCam();
     Log(EE_LEVEL_INFO, "photo: Photo Mode on (FOV %d, speed %d%%, grid %d)",
         g_photoValues.fov, g_photoValues.moveSpeed, g_photoValues.grid);
 }
@@ -4910,10 +4911,9 @@ void ExitPhotoMode(bool automatic) {
         g_photoHidGameUi = false;
     }
     if (g_inputPhotoSetActive) {
+        /* The hub restores the freeze and exits the debug camera it owns for
+           Photo Mode on its next game-thread service pass. */
         g_inputPhotoSetActive(0);
-    }
-    if (!automatic && g_inputInjectDebugCam) {
-        g_inputInjectDebugCam();
     }
     Log(EE_LEVEL_INFO, "photo: Photo Mode off%s", automatic ? " (debug camera closed)" : "");
 }
