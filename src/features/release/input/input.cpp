@@ -69,13 +69,22 @@ void Log(int level, const char* format, ...) {
 /* ---- capture block mask --------------------------------------------------- */
 volatile LONG g_blockMask = 0;
 
+/* Photo Mode active flag (defined in the Photo Mode section below). */
+extern volatile LONG g_photoActive;
+
+/* Raw mouse input enabled flag (Wave 3, F-356; set from input.ini). */
+volatile LONG g_rawInputEnabled = 0;
+
 /* ---- settings (plugins\input.ini) ---------------------------------------- */
 struct HubSettings {
     int menuMouseEnabled;
     int cursorSize;
+    int rawMouseInput;
+    int rawMouseSensitivity;
+    int rawMouseAcceleration;
 };
 
-HubSettings g_settings = { 0, 150 };
+HubSettings g_settings = { 0, 150, 0, 100, 0 };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
@@ -92,7 +101,18 @@ const char* kDefaultIni =
     "; 1080p, 36 px at 4K); scales with the render height.\r\n"
     "CursorSize=150\r\n"
     "; Hotswap only acts while a menu is waiting for the mouse, so gameplay always\r\n"
-    "; keeps the controller exactly as the game intends.\r\n";
+    "; keeps the controller exactly as the game intends.\r\n"
+    "[Controls]\r\n"
+    "; 1 = raw mouse input for the gameplay camera: Windows Raw Input (unaccelerated,\r\n"
+    "; full report rate) drives the chase camera yaw and vertical curve by mouse\r\n"
+    "; displacement instead of the stock mouse-as-virtual-stick path. 0 = stock.\r\n"
+    "; Menu cursor, aiming, Photo Mode and cutscenes keep their stock mouse input.\r\n"
+    "RawMouseInput=0\r\n"
+    "; Raw mouse look sensitivity in percent (100 = calibrated default). The game's\r\n"
+    "; own Mouse Sensitivity slider still scales the result.\r\n"
+    "RawMouseSensitivity=100\r\n"
+    "; Optional raw mouse acceleration curve in percent (0 = linear, no acceleration).\r\n"
+    "RawMouseAcceleration=0\r\n";
 
 std::string ModuleDirectory() {
     HMODULE self = NULL;
@@ -134,16 +154,34 @@ void LoadSettings() {
         GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
     if (next.cursorSize < 25) next.cursorSize = 25;
     if (next.cursorSize > 400) next.cursorSize = 400;
+    next.rawMouseInput =
+        GetPrivateProfileIntA("Controls", "RawMouseInput", 0, ini) != 0 ? 1 : 0;
+    next.rawMouseSensitivity =
+        GetPrivateProfileIntA("Controls", "RawMouseSensitivity", 100, ini);
+    if (next.rawMouseSensitivity < 10) next.rawMouseSensitivity = 10;
+    if (next.rawMouseSensitivity > 500) next.rawMouseSensitivity = 500;
+    next.rawMouseAcceleration =
+        GetPrivateProfileIntA("Controls", "RawMouseAcceleration", 0, ini);
+    if (next.rawMouseAcceleration < 0) next.rawMouseAcceleration = 0;
+    if (next.rawMouseAcceleration > 100) next.rawMouseAcceleration = 100;
     const bool changed = !g_loggedSettingsValid ||
         next.menuMouseEnabled != g_settings.menuMouseEnabled ||
-        next.cursorSize != g_settings.cursorSize;
+        next.cursorSize != g_settings.cursorSize ||
+        next.rawMouseInput != g_settings.rawMouseInput ||
+        next.rawMouseSensitivity != g_settings.rawMouseSensitivity ||
+        next.rawMouseAcceleration != g_settings.rawMouseAcceleration;
     g_settings = next;
     if (changed) {
         g_loggedSettingsValid = 1;
-        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%)",
+        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%); raw mouse %s "
+            "(sensitivity %d%%, acceleration %d%%)",
             g_settings.menuMouseEnabled ? "on" : "off",
-            g_settings.cursorSize);
+            g_settings.cursorSize,
+            g_settings.rawMouseInput ? "on" : "off",
+            g_settings.rawMouseSensitivity,
+            g_settings.rawMouseAcceleration);
     }
+    InterlockedExchange(&g_rawInputEnabled, g_settings.rawMouseInput ? 1 : 0);
 }
 
 /* ---- foreground game window ---------------------------------------------- */
@@ -418,6 +456,9 @@ struct UiLookup {
     void* gameViewport;
     void* playerController;
     int usingGamepadOff, usingGamepadMask;
+    int invertMouseOff, invertMouseMask;
+    int invertTurnOff, invertTurnMask;
+    int mouseSensOff;         /* NTPlayerController.m_MouseSensitivity */
     int renderCursorOff, renderCursorMask;
     int displayingCursorOff, displayingCursorMask;
     int cinematicOff, cinematicMask;
@@ -566,6 +607,199 @@ bool ReadBoolProperty(void* obj, int offset, int mask) {
 }
 
 void PollMenuMouseClicks();
+
+/* ---- raw mouse input (Wave 3, F-356) --------------------------------------
+   Stock gameplay mouse goes through UE3's virtual right-stick pipeline:
+   DirectInput deltas -> aTurn/aLookUp -> NTInput.NormaliseInput (which clamps
+   any normal movement to a full unit stick deflection) -> camera stick
+   smoothing -> the chase camera turns at its fixed stick rate. Fast swipes
+   therefore under-rotate and slow movements still pivot at full speed.
+
+   With [Controls] RawMouseInput=1 the hub reads the device-level DirectInput
+   mouse deltas itself (inside the existing GetDeviceData / GetDeviceState
+   detours, before the game sees them), hides those X/Y deltas from the game
+   while the gameplay camera is in control, and adds a displacement-
+   proportional yaw delta to the chase camera's GetTweakYaw result
+   (MKCam_Chase vtable slot 0x13C) and a vertical delta to
+   getNewCurvePosition (slot 0x158). Total rotation therefore follows total
+   mouse movement, independent of frame rate. In-game mouse sensitivity still
+   scales the result, Invert X/Y are honoured and an optional acceleration
+   curve (per-frame speed) can be enabled.
+
+   Why not the Windows Raw Input API (WM_INPUT)? Spike F-356: while the game
+   holds its DirectInput mouse acquisition (exclusive), the OS suppresses
+   WM_INPUT delivery to the game process (both a hidden RIDEV_INPUTSINK window
+   and the subclassed game window received nothing, while another process's
+   INPUTSINK window did receive the injected events). The DirectInput buffered
+   stream already carries the device-level deltas the game reads, so the hub
+   uses those directly. Menus, aiming, Photo Mode, cutscenes and the F10 panel
+   keep their stock mouse paths. */
+volatile LONG g_rawHookInstalled = 0;
+volatile LONG g_rawDx = 0;
+volatile LONG g_rawDy = 0;
+volatile LONG g_rawAllowed = 0;
+volatile LONG g_rawInvertX = 0;
+volatile LONG g_rawInvertY = 0;
+volatile LONG g_rawPlayerSensBits = 0;
+volatile LONG g_rawYawLogs = 0;
+volatile LONG g_rawPitchLogs = 0;
+
+const float kRawYawUnitsPerCount = 8.0f;
+const float kRawCurveUnitsPerCount = 0.00065f;
+const float kRawAccelRefSpeed = 4000.0f;
+
+float RawPlayerSensitivity() {
+    const LONG bits = InterlockedCompareExchange(&g_rawPlayerSensBits, 0, 0);
+    float value = 1.0f;
+    memcpy(&value, &bits, sizeof(value));
+    if (!(value > 0.05f) || value > 10.0f) {
+        return 1.0f;
+    }
+    return value;
+}
+
+float RawAccelerationGain(int axisDelta, float dt) {
+    const int pct = g_settings.rawMouseAcceleration;
+    if (pct <= 0 || dt < 0.0005f) {
+        return 1.0f;
+    }
+    float delta = (float)axisDelta;
+    if (delta < 0.0f) delta = -delta;
+    float factor = (delta / dt) / kRawAccelRefSpeed;
+    if (factor > 2.0f) factor = 2.0f;
+    return 1.0f + ((float)pct / 100.0f) * factor;
+}
+
+typedef float (__fastcall *RawGetTweakYawFn)(void* self, void* edx, float dt,
+                                             float stickInput,
+                                             float previousYaw);
+typedef float (__fastcall *RawGetCurvePosFn)(void* self, void* edx,
+                                             float stickInput,
+                                             float oldCurvePosition, float dt);
+RawGetTweakYawFn g_realRawGetTweakYaw = NULL;
+RawGetCurvePosFn g_realRawGetCurvePos = NULL;
+
+float __fastcall RawGetTweakYawDetour(void* self, void* edx, float dt,
+                                      float stickInput, float previousYaw) {
+    const float result = g_realRawGetTweakYaw ?
+        g_realRawGetTweakYaw(self, edx, dt, stickInput, previousYaw) : previousYaw;
+    if (InterlockedCompareExchange(&g_rawInputEnabled, 0, 0) == 0) {
+        return result;
+    }
+    const LONG dx = InterlockedExchange(&g_rawDx, 0);
+    if (InterlockedCompareExchange(&g_rawAllowed, 0, 0) == 0 || dx == 0) {
+        return result;
+    }
+    float delta = (float)dx * kRawYawUnitsPerCount *
+        ((float)g_settings.rawMouseSensitivity / 100.0f) *
+        RawPlayerSensitivity() * RawAccelerationGain((int)dx, dt);
+    if (InterlockedCompareExchange(&g_rawInvertX, 0, 0) != 0) {
+        delta = -delta;
+    }
+    const float adjusted = result + delta;
+    if (InterlockedIncrement(&g_rawYawLogs) <= 3) {
+        Log(EE_LEVEL_INFO, "input: raw mouse yaw dx=%ld -> %+.1f units "
+            "(dt %.3f, %.1f -> %.1f)", dx, delta, dt, result, adjusted);
+    }
+    return adjusted;
+}
+
+float __fastcall RawGetCurvePosDetour(void* self, void* edx, float stickInput,
+                                      float oldCurvePosition, float dt) {
+    float result = g_realRawGetCurvePos ?
+        g_realRawGetCurvePos(self, edx, stickInput, oldCurvePosition, dt) :
+        oldCurvePosition;
+    if (InterlockedCompareExchange(&g_rawInputEnabled, 0, 0) == 0) {
+        return result;
+    }
+    const LONG dy = InterlockedExchange(&g_rawDy, 0);
+    if (InterlockedCompareExchange(&g_rawAllowed, 0, 0) == 0 || dy == 0) {
+        return result;
+    }
+    float delta = (float)dy * kRawCurveUnitsPerCount *
+        ((float)g_settings.rawMouseSensitivity / 100.0f) *
+        RawPlayerSensitivity() * RawAccelerationGain((int)dy, dt);
+    if (InterlockedCompareExchange(&g_rawInvertY, 0, 0) == 0) {
+        delta = -delta;
+    }
+    float adjusted = result + delta;
+    if (adjusted < 0.0f) adjusted = 0.0f;
+    if (adjusted > 1.0f) adjusted = 1.0f;
+    if (InterlockedIncrement(&g_rawPitchLogs) <= 3) {
+        Log(EE_LEVEL_INFO, "input: raw mouse vertical dy=%ld -> %+.5f curve "
+            "(dt %.3f, %.4f -> %.4f)", dy, delta, dt, result, adjusted);
+    }
+    return adjusted;
+}
+
+void* RawFindChaseCameraInstance(void* classObject) {
+    ObjectArrayView view = { 0, 0 };
+    if (!ReadObjectArray(&view)) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < view.count; ++i) {
+        void* obj = view.data[i];
+        if (!obj) continue;
+        void* cls = *(void* const*)((const unsigned char*)obj + 0x30);
+        if (!cls || !ClassChainContains(cls, classObject)) continue;
+        char name[32];
+        if (ReadObjectName(obj, name, sizeof(name)) &&
+            strncmp(name, "Default__", 9) == 0) {
+            continue;
+        }
+        return obj;
+    }
+    return NULL;
+}
+
+DWORD WINAPI RawMouseHookThread(void* parameter) {
+    (void)parameter;
+    Sleep(8000);
+    void* chaseClass = NULL;
+    for (int attempt = 0; attempt < 1800; ++attempt) {
+        if (InterlockedCompareExchange(&g_rawHookInstalled, 0, 0) != 0) {
+            break;
+        }
+        __try {
+            if (!chaseClass) {
+                chaseClass = FindClassObject("MKCam_Chase");
+            }
+            if (chaseClass) {
+                void* instance = RawFindChaseCameraInstance(chaseClass);
+                if (instance) {
+                    void** vtable = *(void***)instance;
+                    if (vtable) {
+                        void* previousYaw = hook::PatchVtable(
+                            vtable, 0x13C / 4, (void*)&RawGetTweakYawDetour);
+                        void* previousCurve = hook::PatchVtable(
+                            vtable, 0x158 / 4, (void*)&RawGetCurvePosDetour);
+                        if (previousYaw && previousCurve) {
+                            g_realRawGetTweakYaw = (RawGetTweakYawFn)previousYaw;
+                            g_realRawGetCurvePos = (RawGetCurvePosFn)previousCurve;
+                            InterlockedExchange(&g_rawHookInstalled, 1);
+                            Log(EE_LEVEL_INFO, "input: raw mouse camera hooks "
+                                "installed (MKCam_Chase vtable %08X, yaw 0x13C, "
+                                "vertical 0x158)", (unsigned)(uintptr_t)vtable);
+                            break;
+                        } else if (attempt == 0) {
+                            Log(EE_LEVEL_WARN, "input: raw mouse camera hook "
+                                "patch failed (vtable %08X)",
+                                (unsigned)(uintptr_t)vtable);
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            chaseClass = NULL;
+        }
+        Sleep(500);
+    }
+    if (InterlockedCompareExchange(&g_rawHookInstalled, 0, 0) == 0) {
+        Log(EE_LEVEL_WARN, "input: raw mouse camera hooks were not installed "
+            "(MKCam_Chase instance not found)");
+    }
+    return 0;
+}
 
 /* ---- combat encounter tracking (F-350) ------------------------------------
    MKPawn_Monkey.InCombat is only a short event timer (onStrikeImpactedOnMe,
@@ -741,6 +975,7 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     }
     g_lastUiCacheTick = now;
     LONG bits = 0;
+    bool aimingNow = false;
     if (g_active == ActiveKeyboard) bits |= EE_INPUT_UI_HOTSWAP_MOUSE;
     if (g_active == ActivePad) bits |= EE_INPUT_UI_HOTSWAP_PAD;
     if (g_settings.menuMouseEnabled) bits |= EE_INPUT_UI_MENU_MOUSE_ON;
@@ -754,6 +989,10 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             if (g_ui.mkInputClass) {
                 FindProperty(g_ui.mkInputClass, "bUsingGamepad",
                              &g_ui.usingGamepadOff, &g_ui.usingGamepadMask);
+                FindProperty(g_ui.mkInputClass, "bInvertMouse",
+                             &g_ui.invertMouseOff, &g_ui.invertMouseMask);
+                FindProperty(g_ui.mkInputClass, "bInvertTurn",
+                             &g_ui.invertTurnOff, &g_ui.invertTurnMask);
             }
         }
         if (!g_ui.uiSceneClientClass) {
@@ -795,6 +1034,8 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                              &g_ui.worldInfoOff, NULL);
                 FindProperty(g_ui.playerControllerClass, "m_bIsLookingAtTrip",
                              &g_ui.lookAtTripOff, &g_ui.lookAtTripMask);
+                FindProperty(g_ui.playerControllerClass, "m_MouseSensitivity",
+                             &g_ui.mouseSensOff, NULL);
             }
         }
         if (!g_ui.worldInfoClass) {
@@ -903,6 +1144,7 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                             if (activeClass && g_ui.aimMoveTypeClass &&
                                 ClassChainContains(activeClass, g_ui.aimMoveTypeClass)) {
                                 InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                                aimingNow = true;
                             }
                         }
                     }
@@ -942,6 +1184,43 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
         g_ui.uiSceneClient = NULL;
         g_ui.gameViewport = NULL;
         g_ui.playerController = NULL;
+        aimingNow = false;
+    }
+    /* Raw mouse camera state: refreshed with the UI bits (40 ms). */
+    if (g_ui.mkInput) {
+        __try {
+            const bool invertX = ReadBoolProperty(g_ui.mkInput,
+                g_ui.invertTurnOff, g_ui.invertTurnMask);
+            const bool invertY = ReadBoolProperty(g_ui.mkInput,
+                g_ui.invertMouseOff, g_ui.invertMouseMask);
+            InterlockedExchange(&g_rawInvertX, invertX ? 1 : 0);
+            InterlockedExchange(&g_rawInvertY, invertY ? 1 : 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_ui.playerController && g_ui.mouseSensOff > 0) {
+        __try {
+            float sensitivity = *(const float*)((const unsigned char*)g_ui.playerController +
+                                                g_ui.mouseSensOff);
+            if (sensitivity > 0.05f && sensitivity < 10.0f) {
+                LONG bitsSens = 0;
+                memcpy(&bitsSens, &sensitivity, sizeof(bitsSens));
+                InterlockedExchange(&g_rawPlayerSensBits, bitsSens);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    const bool foreground = (bits & EE_INPUT_UI_FOREGROUND) != 0;
+    const LONG rawBlockBits = EE_INPUT_UI_RENDER_CURSOR | EE_INPUT_UI_CINEMATIC |
+        EE_INPUT_UI_DEBUG_MODE1 | EE_INPUT_UI_DEBUG_MODE2;
+    const bool rawAllowed = g_settings.rawMouseInput && !g_photoActive &&
+        g_blockMask == 0 && foreground && (bits & rawBlockBits) == 0 &&
+        !aimingNow &&
+        InterlockedCompareExchange(&g_rawHookInstalled, 0, 0) != 0;
+    InterlockedExchange(&g_rawAllowed, rawAllowed ? 1 : 0);
+    if (!rawAllowed) {
+        InterlockedExchange(&g_rawDx, 0);
+        InterlockedExchange(&g_rawDy, 0);
     }
     InterlockedExchange(&g_uiStateBits, bits);
 }
@@ -2788,6 +3067,16 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
                     InterlockedExchangeAdd(&g_photoWheelDelta, axes[2]);
                     axes[2] = 0;
                 }
+            } else if (g_rawAllowed && IsMouseDevice(self) && size >= 12) {
+                /* Raw mouse camera mode: the device-level X/Y deltas feed the
+                   raw camera path and are hidden from the stock virtual-stick
+                   pipeline; buttons, wheel and the activity tracker still see
+                   them. */
+                LONG* axes = (LONG*)data;
+                if (axes[0]) InterlockedExchangeAdd(&g_rawDx, axes[0]);
+                if (axes[1]) InterlockedExchangeAdd(&g_rawDy, axes[1]);
+                axes[0] = 0;
+                axes[1] = 0;
             }
         }
     }
@@ -2837,6 +3126,21 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
                             data[i].dwData = 0;
                         }
                     }
+                } else if (g_rawAllowed &&
+                           (ofs == DIMOFS_X || ofs == DIMOFS_Y)) {
+                    /* Raw mouse camera mode: feed the device-level delta to
+                       the raw camera path and hide it from the stock virtual-
+                       stick pipeline. A DIGDD_PEEK copy is only hidden; the
+                       following consuming read accumulates it once. */
+                    const LONG rawDelta = (LONG)data[i].dwData;
+                    if (rawDelta != 0 && (flags & DIGDD_PEEK) == 0) {
+                        if (ofs == DIMOFS_X) {
+                            InterlockedExchangeAdd(&g_rawDx, rawDelta);
+                        } else {
+                            InterlockedExchangeAdd(&g_rawDy, rawDelta);
+                        }
+                    }
+                    data[i].dwData = 0;
                 }
             }
         } else if (data && !IsMouseDevice(self)) {
@@ -3107,6 +3411,13 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
         Log(EE_LEVEL_INFO, "input: XInputGetState hooked at %p; panel chord L3+R3 "
             "hidden, debug camera on LB+RB (synthesised L3+R3 chord)",
             (void*)g_realGetState);
+    }
+
+    /* Raw mouse camera hook installer (Wave 3, F-356); the Raw Input listener
+       is attached lazily to the game window on the first UI cache update. */
+    HANDLE rawHooks = CreateThread(NULL, 0, &RawMouseHookThread, NULL, 0, NULL);
+    if (rawHooks) {
+        CloseHandle(rawHooks);
     }
 
     return 1;

@@ -518,6 +518,9 @@ void ResolveInputHub();
 struct InputValues {
     int menuMouseEnabled;
     int menuCursorSize;
+    int rawMouseInput;
+    int rawMouseSensitivity;
+    int rawMouseAcceleration;
 };
 
 InputValues g_inputValues;
@@ -531,6 +534,16 @@ void LoadInputValues() {
         GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
     if (g_inputValues.menuCursorSize < 25) g_inputValues.menuCursorSize = 25;
     if (g_inputValues.menuCursorSize > 400) g_inputValues.menuCursorSize = 400;
+    g_inputValues.rawMouseInput =
+        GetPrivateProfileIntA("Controls", "RawMouseInput", 0, ini) != 0 ? 1 : 0;
+    g_inputValues.rawMouseSensitivity =
+        GetPrivateProfileIntA("Controls", "RawMouseSensitivity", 100, ini);
+    if (g_inputValues.rawMouseSensitivity < 10) g_inputValues.rawMouseSensitivity = 10;
+    if (g_inputValues.rawMouseSensitivity > 500) g_inputValues.rawMouseSensitivity = 500;
+    g_inputValues.rawMouseAcceleration =
+        GetPrivateProfileIntA("Controls", "RawMouseAcceleration", 0, ini);
+    if (g_inputValues.rawMouseAcceleration < 0) g_inputValues.rawMouseAcceleration = 0;
+    if (g_inputValues.rawMouseAcceleration > 100) g_inputValues.rawMouseAcceleration = 100;
     g_inputWritten = g_inputValues;
 }
 
@@ -564,6 +577,20 @@ bool FlushInputValues(bool force) {
     if (g_inputValues.menuCursorSize != g_inputWritten.menuCursorSize) {
         ok &= WriteIniInt("MenuMouse", "CursorSize", g_inputValues.menuCursorSize,
                           g_inputIniPath, "input.ini");
+    }
+    if (g_inputValues.rawMouseInput != g_inputWritten.rawMouseInput) {
+        ok &= WriteIniInt("Controls", "RawMouseInput", g_inputValues.rawMouseInput,
+                          g_inputIniPath, "input.ini");
+    }
+    if (g_inputValues.rawMouseSensitivity != g_inputWritten.rawMouseSensitivity) {
+        ok &= WriteIniInt("Controls", "RawMouseSensitivity",
+                          g_inputValues.rawMouseSensitivity, g_inputIniPath,
+                          "input.ini");
+    }
+    if (g_inputValues.rawMouseAcceleration != g_inputWritten.rawMouseAcceleration) {
+        ok &= WriteIniInt("Controls", "RawMouseAcceleration",
+                          g_inputValues.rawMouseAcceleration, g_inputIniPath,
+                          "input.ini");
     }
     g_inputFlushFailed = !ok;
     if (ok) {
@@ -2719,6 +2746,24 @@ void DrawControlsPage() {
     Hint(Tr("Moving the mouse switches menus to keyboard/mouse control; the "
             "first controller button switches back. Gameplay keeps the "
             "controller untouched."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Mouse"));
+    bool rawMouse = g_inputValues.rawMouseInput != 0;
+    if (RowCheckbox(Tr("Raw mouse input"), &rawMouse, "live")) {
+        g_inputValues.rawMouseInput = rawMouse ? 1 : 0;
+    }
+    RowSliderInt(Tr("Mouse sensitivity %"), &g_inputValues.rawMouseSensitivity,
+                 10, 500, "%d%%", "live");
+    RowSliderInt(Tr("Mouse acceleration %"), &g_inputValues.rawMouseAcceleration,
+                 0, 100, "%d%%", "live");
+    Hint(Tr("Raw mouse input drives the camera directly from mouse movement: "
+            "no virtual-stick speed cap or smoothing, and total turn follows "
+            "total movement. 100% sensitivity is the calibrated default; the "
+            "game's own Mouse Sensitivity slider still scales it. Acceleration "
+            "0% is linear (no acceleration). Aiming, menus, Photo Mode and "
+            "cutscenes keep the stock mouse."));
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
 void DrawPhotoPage() {
