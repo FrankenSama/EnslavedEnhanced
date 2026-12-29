@@ -85,6 +85,7 @@ std::string g_inputIniPath;
 std::string g_photoIniPath;
 std::string g_audioIniPath;
 std::string g_comfortIniPath;
+std::string g_glyphsIniPath;
 std::string g_logFolder;
 std::string g_logPath;
 ImFont* g_fontPhoto = NULL;
@@ -735,6 +736,31 @@ bool WriteWalkToggleKey(const char* token) {
               token ? token : "", _TRUNCATE);
     ReloadInputHub();
     return true;
+}
+
+
+/* ---- controller glyph style (glyphs.asi, Wave 4) --------------------------- */
+int GetGlyphStyle() {
+    const char* ini = g_glyphsIniPath.empty() ? NULL : g_glyphsIniPath.c_str();
+    int style = GetPrivateProfileIntA("Glyphs", "Style", 0, ini);
+    if (style < 0) style = 0;
+    if (style > 5) style = 5;
+    return style;
+}
+
+void SetGlyphStyle(int style) {
+    if (style < 0) style = 0;
+    if (style > 5) style = 5;
+    if (WriteIniInt("Glyphs", "Style", style, g_glyphsIniPath, "glyphs.ini")) {
+        HMODULE glyphs = GetModuleHandleA("glyphs.asi");
+        if (glyphs) {
+            typedef int (__cdecl *GlyphsSetStyleFn)(int);
+            GlyphsSetStyleFn setStyle =
+                (GlyphsSetStyleFn)GetProcAddress(glyphs, "EEGlyphsSetStyle");
+            if (setStyle) setStyle(style);
+        }
+        Log(EE_LEVEL_INFO, "hudgui: glyph style set to %d", style);
+    }
 }
 
 void LoadBindingValues() {
@@ -3163,6 +3189,21 @@ void DrawControlsPage() {
             "The game applies one shared deadzone and curve to both sticks."));
 
     ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Controller glyphs"));
+    {
+        int glyphStyle = GetGlyphStyle();
+        const char* glyphItems[6] = {
+            Tr("Original Xbox 360"), Tr("Original PS3"), Tr("Steam Deck"),
+            Tr("Xbox Series"), Tr("DualSense"), Tr("Switch Pro") };
+        if (RowCombo(Tr("Glyph style"), &glyphStyle, glyphItems, 6, "live")) {
+            SetGlyphStyle(glyphStyle);
+        }
+        Hint(Tr("Modern high-resolution controller button prompts for tutorials "
+                "and interactions. Original Xbox 360 keeps the stock art. "
+                "Applies immediately."));
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
     SectionHeader(Tr("Rebind controls"));
     if (BlueButton(Tr("Rebind controls"))) {
         g_bindCaptureRow = -1;
@@ -3170,8 +3211,7 @@ void DrawControlsPage() {
         ImGui::OpenPopup("##rebind_popup");
     }
     Hint(Tr("Keyboard/mouse and gamepad buttons can be rebound here. Defaults "
-            "leave the game untouched. Prompts show the original glyphs until "
-            "Wave 4."));
+            "leave the game untouched. Prompts follow your bindings."));
 
     ResolveInputHub();
     if (g_bindCaptureRow >= 0) {
@@ -6376,6 +6416,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_photoIniPath = directory.empty() ? std::string() : directory + "\\photo.ini";
     g_audioIniPath = directory.empty() ? std::string() : directory + "\\audio.ini";
     g_comfortIniPath = directory.empty() ? std::string() : directory + "\\comfort.ini";
+    g_glyphsIniPath = directory.empty() ? std::string() : directory + "\\glyphs.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
         g_logFolder = (slash == std::string::npos) ? directory
