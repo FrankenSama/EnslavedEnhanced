@@ -106,7 +106,11 @@ struct Settings {
     unsigned infoTextScale;     /* EXTRAS info-box copy, percent; 0 = off */
     unsigned infoTextReferenceHeight; /* its own reference (720 = console) */
     unsigned subtitleScale;     /* subtitle text size, percent */
-    int      captionDX;         /* caption horizontal shift, design px */
+    int      captionDX;         /* legacy caption horizontal shift, design px */
+    unsigned subtitleBoxOpacity;/* subtitle backing box opacity, percent (0 = off) */
+    int      subtitleOffsetX;   /* subtitle horizontal shift, percent of width */
+    int      subtitleOffsetY;   /* subtitle vertical shift, percent of height */
+    int      subtitleSafeMarginX; /* subtitle side safe margin, percent of width */
     int      orbTextDX, orbTextDY;  /* nudge for the orb counter text */
     bool     debugOrb;          /* hold the orb counter on for tuning */
     int      debugOrbValue;     /* the number it shows while held */
@@ -170,7 +174,7 @@ extern "C" { unsigned g_hideUi = 0; }
    but cut the glow against the sub-rectangle edge (F-062 to F-065). */
 Settings g_settings = { true, 720, 8, 92, false, false,
                         -3, -7, 68, 100, 81, 100, 0, 0, 0, 0, 0,
-                        100, 100, 720, 100, 1440, 100, 720, 130, 0, 50, 39,
+                        100, 100, 720, 100, 1440, 100, 720, 130, 0, 0, 0, 0, 0, 50, 39,
                         false, 1234, false, false, 0, 3000, false, 100 };
 
 void Log(int level, const char* format, ...);
@@ -193,6 +197,7 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                extern float g_subScaleMinusOne;
                extern float g_captionCentre;
                extern float g_captionOneMinusK;
+               extern unsigned g_captionScaled;
                extern unsigned g_canvasWidth;
                extern float g_uiTextFactor;
                extern unsigned g_uiTextHits;
@@ -211,6 +216,7 @@ void ApplyDynamicHudWidget(void* self);
 void UpdateDynamicHudState();
 extern "C" void ApplyTextDrawFade();
 extern "C" void RestoreDynamicTextAlpha();
+extern "C" void EnsureCaptionCentre();
 FILETIME g_iniLastWrite = { 0, 0 };   /* hudscale.ini as last loaded */
 extern unsigned g_textPairCount;
 
@@ -1658,8 +1664,16 @@ const char* kDefaultIni =
     "SubtitleScale=130\r\n"
     "; Subtitle font: MonkeyFonts.BasicFont (game default) or Frontend_Skins.Eurostile30.\r\n"
     "SubtitleFont=MonkeyFonts.BasicFont\r\n"
-    "; Extra caption nudge in design pixels on top of automatic centring (0 = centred).\r\n"
+    "; Legacy extra caption nudge in design pixels on top of automatic centring (0 = centred).\r\n"
     "CaptionDX=0\r\n"
+    "; Subtitle backing box opacity, percent (0 = off/stock; e.g. 55 = translucent black box).\r\n"
+    "SubtitleBoxOpacity=0\r\n"
+    "; Subtitle horizontal shift, percent of screen width (-25..25; live).\r\n"
+    "SubtitleOffsetX=0\r\n"
+    "; Subtitle vertical shift, percent of screen height (-25..25; live).\r\n"
+    "SubtitleOffsetY=0\r\n"
+    "; Subtitle side safe-area margin, percent of screen width (0..25); clamps lines inside the edges.\r\n"
+    "SubtitleSafeMarginX=0\r\n"
     "\r\n"
     "; Health/shield glyph size, percent of the authored art (68 matches the console).\r\n"
     "BarIconScale=68\r\n"
@@ -1848,6 +1862,21 @@ void LoadSettings(const std::string& path) {
     g_settings.captionDX = GetPrivateProfileIntA("HUD", "CaptionDX", 0, ini);
     if (g_settings.captionDX < -300) g_settings.captionDX = -300;
     if (g_settings.captionDX > 300) g_settings.captionDX = 300;
+    g_settings.subtitleBoxOpacity =
+        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleBoxOpacity", 0, ini);
+    if (g_settings.subtitleBoxOpacity > 100) g_settings.subtitleBoxOpacity = 100;
+    g_settings.subtitleOffsetX =
+        GetPrivateProfileIntA("HUD", "SubtitleOffsetX", 0, ini);
+    if (g_settings.subtitleOffsetX < -25) g_settings.subtitleOffsetX = -25;
+    if (g_settings.subtitleOffsetX > 25) g_settings.subtitleOffsetX = 25;
+    g_settings.subtitleOffsetY =
+        GetPrivateProfileIntA("HUD", "SubtitleOffsetY", 0, ini);
+    if (g_settings.subtitleOffsetY < -25) g_settings.subtitleOffsetY = -25;
+    if (g_settings.subtitleOffsetY > 25) g_settings.subtitleOffsetY = 25;
+    g_settings.subtitleSafeMarginX =
+        GetPrivateProfileIntA("HUD", "SubtitleSafeMarginX", 0, ini);
+    if (g_settings.subtitleSafeMarginX < 0) g_settings.subtitleSafeMarginX = 0;
+    if (g_settings.subtitleSafeMarginX > 25) g_settings.subtitleSafeMarginX = 25;
 
     /* Frontend capture aspect. 750 / 45 deg is the owner-locked framing;
        keep a wide safety clamp for hand-edited values. */
@@ -4507,6 +4536,14 @@ extern "C" {
 const char* kSubtitlePattern =
     "F3 0F 5C C8 F3 0F 11 0C 24 51 E8";   /* subss xmm1,xmm0; movss [esp],xmm1; push ecx; call */
 
+extern "C" {
+    extern void* g_subBlock;
+    extern void* g_subCanvas;
+    extern void* g_subResume;
+    void ProcessSubtitleWrapper();
+    void ProcessCaptionBlitter();
+}
+
 extern "C" __declspec(naked) void SubtitleScaleDetour() {
     __asm {
         movss xmm2, dword ptr [g_subScale]
@@ -4522,7 +4559,16 @@ extern "C" __declspec(naked) void SubtitleScaleDetour() {
         mulss xmm3, xmm0
         subss xmm1, xmm3
     skip:
-        jmp dword ptr [g_subTrampoline]
+        /* Execute the displaced store here, then let the C helper apply the
+           subtitle offset/safe-area layout and queue the backing box before
+           the wrapper pushes its Canvas and calls the blitter. */
+        movss dword ptr [esp], xmm1
+        mov dword ptr [g_subBlock], esp
+        mov dword ptr [g_subCanvas], ecx
+        pushad
+        call ProcessSubtitleWrapper
+        popad
+        jmp dword ptr [g_subResume]
     }
 }
 
@@ -4554,10 +4600,840 @@ bool InstallSubtitleScale() {
         return false;
     }
     g_subTrampoline = trampoline;
+    g_subResume = (void*)(site + 5);
     Log(EE_LEVEL_INFO, "hudscale: subtitle store hooked at %08X (RVA %08X), "
         "SubtitleScale %u%%", (unsigned)(uintptr_t)site,
         (unsigned)((uintptr_t)site - mainModule), g_settings.subtitleScale);
     return true;
+}
+
+/* ---- subtitle readability: backing box + positioning + safe area (F-352) ---
+   Three subtitle draw paths exist in this build:
+     - the centred wrapper at 0x76F7E0 (hooked at 0x76F87E, 20 subtitle call
+       sites in four 5-pass groups: 0x2518B8.., 0x6B1988.., 0x6B8F40..,
+       0x6B92B0..; three other callers are non-subtitle centred text);
+     - the direct blitter path for cutscene captions (return addresses in
+       0xA50800..0xA50D00, five passes: four black outlines + one fill).
+   Both paths use the same blitter arguments (canvas, X, Y, text, font, colour,
+   ScaleX, ScaleY), and the engine's TextSize helper (RVA 0x74E2D0) returns the
+   unscaled pixel width/height of any line.  Each pass has an explicit colour
+   pointer; the static black at RVA 0x1F12EC8 marks the outline passes, so the
+   fill pass is the one that owns the (single) backing box.
+
+   The backing box is queued on the same UCanvas before the first glyph pass of
+   each frame via UCanvas.DrawRect (a tiny UnrealScript helper over DrawTile,
+   using the canvas's own DefaultTexture = WhiteSquareTexture) and the canvas
+   DrawColor / CurX / CurY are restored immediately.  hudgui.asi exports a
+   per-Present frame counter (EEHudGuiFrameCounter); fill passes collected in
+   one frame (one line or several wrapped lines, four outline passes + one fill
+   each) become the previous block on the next frame, whose union rect is
+   queued at the first subtitle pass before any of that frame's glyphs, so a
+   two-line subtitle gets one clean translucent rectangle with no double
+   blending.  A new caption is skipped for that one warm-up frame instead of
+   drawing the old box.  Only active when SubtitleBoxOpacity > 0.
+
+   Horizontal/vertical shifts (percent of canvas width/height) and a side safe
+   margin apply to every subtitle pass on both paths, so text and box move
+   together and stay inside the safe area on 16:10 / 21:9 / 2:1.  CaptionDX
+   remains as the legacy design-pixel nudge on the direct cutscene path.
+
+   Loading-screen / movie tips draw through the wrapper on a bare FCanvas that
+   no Canvas object owns; they get text scale, shift and safe margin, but the
+   box is skipped there (queueing tiles on that FCanvas through a borrowed
+   Canvas disrupted the loading render path).  Every subtitle on the HUD
+   canvas - in-engine cutscene captions and HUD subtitles - gets the box. */
+
+typedef void (__cdecl *TextSizeFn)(void* font, int* width, int* height,
+                                   const wchar_t* text);
+typedef void (__fastcall *ProcessEventFn)(void* self, void* edx, void* function,
+                                          void* params, void* result);
+
+const unsigned kBlackColorRva = 0x01F12EC8u;
+
+bool IsSubtitleWrapperCaller(unsigned rva) {
+    return (rva >= 0x002518B0u && rva <= 0x002519C0u) ||
+           (rva >= 0x006B1980u && rva <= 0x006B1AA0u) ||
+           (rva >= 0x006B8F30u && rva <= 0x006B9050u) ||
+           (rva >= 0x006B92A0u && rva <= 0x006B93C0u);
+}
+
+bool MeasureSubtitleText(void* font, const void* text, int* width, int* height) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (!font || !text) {
+        return false;
+    }
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) {
+        return false;
+    }
+    TextSizeFn fn = (TextSizeFn)(base + 0x74E2D0u);
+    int w = 0, h = 0;
+    __try {
+        fn(font, &w, &h, (const wchar_t*)text);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    if (width) *width = w;
+    if (height) *height = h;
+    return true;
+}
+
+const uintptr_t kRvaGNames = 0x0202B954u;
+const uintptr_t kRvaGObjObjects = 0x0202B984u;
+
+/* Object/field names in this build: FName index at object+0x28, entry text at
+   +0x10 in the GName table pointer array at main+RVA 0x202B954 (the same
+   layout input.asi uses).  No name-table scan is needed, so this also works in
+   a cutscene before the HUD has ever drawn a tile. */
+bool ReadObjectNameFast(void* object, char* out, size_t outSize) {
+    if (!object || !out || outSize < 2) return false;
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) return false;
+    unsigned index = 0;
+    __try {
+        index = *(const unsigned*)((const unsigned char*)object + 0x28);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    const unsigned char* table = (const unsigned char*)(base + kRvaGNames);
+    if (!table) return false;
+    const unsigned char* entries = *(const unsigned char* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || index >= count) return false;
+    const unsigned char* entry = NULL;
+    __try {
+        entry = *(const unsigned char* const*)(entries + index * 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!entry) return false;
+    const char* text = (const char*)(entry + 0x10);
+    size_t n = 0;
+    while (n + 1 < outSize) {
+        const char c = text[n];
+        if (c == '\0') break;
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+/* Find a UFunction on a UClass by walking the class chain's field list. */
+void* FindFunctionByWalk(void* cls, const char* name) {
+    const unsigned char* cur = (const unsigned char*)cls;
+    for (int depth = 0; cur && depth < 40; ++depth) {
+        if (!ReadablePointer((void*)cur)) {
+            break;
+        }
+        const unsigned char* field = *(const unsigned char* const*)(cur + 0x48);
+        for (int index = 0; field && index < 8192; ++index) {
+            if (!ReadablePointer((void*)field)) {
+                break;
+            }
+            char fname[128];
+            if (ReadObjectNameFast((void*)field, fname, sizeof(fname)) &&
+                strcmp(fname, name) == 0) {
+                void* fieldCls = NULL;
+                __try {
+                    fieldCls = *(void* const*)(field + 0x30);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    fieldCls = NULL;
+                }
+                char cname[64];
+                if (fieldCls && ReadObjectNameFast(fieldCls, cname, sizeof(cname)) &&
+                    strcmp(cname, "Function") == 0) {
+                    return (void*)field;
+                }
+            }
+            field = *(const unsigned char* const*)(field + 0x3C);
+        }
+        cur = *(const unsigned char* const*)(cur + 0x38);
+    }
+    return NULL;
+}
+
+void* g_drawRectClass = NULL;
+void* g_drawRectFn = NULL;
+bool g_drawRectLogged = false;
+
+void* ResolveDrawRectFunction(void* canvas) {
+    if (!canvas) return NULL;
+    void* cls = NULL;
+    __try {
+        cls = *(void* const*)((const unsigned char*)canvas + 0x30);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+    if (!cls) return NULL;
+    if (g_drawRectFn && g_drawRectClass == cls) {
+        return g_drawRectFn;
+    }
+    void* fn = FindFunctionByWalk(cls, "DrawRect");
+    if (fn) {
+        g_drawRectClass = cls;
+        g_drawRectFn = fn;
+        if (!g_drawRectLogged) {
+            g_drawRectLogged = true;
+            Log(EE_LEVEL_INFO, "hudscale: subtitle backing box ready "
+                "(UCanvas.DrawRect %08X)", (unsigned)(uintptr_t)fn);
+        }
+    }
+    return fn;
+}
+
+bool DrawSubtitleRect(void* fcanvas, void* canvas, float x, float y,
+                      float w, float h, unsigned opacityPercent) {
+    if (!canvas || w <= 0.5f || h <= 0.5f || opacityPercent == 0) {
+        return false;
+    }
+    /* The box must be queued on the same FCanvas that owns this UCanvas.
+       Loading-screen / movie subtitles draw on a bare FCanvas that no Canvas
+       object owns; queueing a tile onto it through a borrowed Canvas disrupted
+       the loading render path (crash at level start) and never showed, so
+       those passes keep text + scale/offset/safe-area but no box. */
+    void* currentFCanvas = NULL;
+    __try {
+        currentFCanvas = *(void* const*)((const unsigned char*)canvas + 0x68);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (fcanvas && currentFCanvas != fcanvas) {
+        if (g_settings.logBlitter) {
+            static bool loggedSkip = false;
+            if (!loggedSkip) {
+                loggedSkip = true;
+                Log(EE_LEVEL_INFO, "hudscale: subtitle box skipped: FCanvas %08X "
+                    "has no owning Canvas (loading/movie tips)", 
+                    (unsigned)(uintptr_t)fcanvas);
+            }
+        }
+        return false;
+    }
+    static bool loggedCanvas = false;
+    if (g_settings.logBlitter && !loggedCanvas) {
+        loggedCanvas = true;
+        void* cls = NULL;
+        __try {
+            cls = *(void* const*)((const unsigned char*)canvas + 0x30);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            cls = NULL;
+        }
+        Log(EE_LEVEL_INFO, "hudscale: subtitle box canvas=%08X class=%08X",
+            (unsigned)(uintptr_t)canvas, (unsigned)(uintptr_t)cls);
+    }
+    void* fn = ResolveDrawRectFunction(canvas);
+    if (!fn) {
+        return false;
+    }
+    unsigned char alpha = (unsigned char)((opacityPercent * 255u + 50u) / 100u);
+    if (alpha == 0) {
+        return false;
+    }
+    void** vtable = NULL;
+    void* texture = NULL;
+    __try {
+        vtable = *(void***)canvas;
+        texture = *(void* const*)((const unsigned char*)canvas + 0x80);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable || !vtable[64] || !texture) {
+        return false;
+    }
+    unsigned char savedColor[4] = { 0, 0, 0, 0 };
+    float savedX = 0.0f, savedY = 0.0f;
+    bool drawn = false;
+    __try {
+        unsigned char* p = (unsigned char*)canvas;
+        memcpy(savedColor, p + 0x58, 4);
+        savedX = *(const float*)(p + 0x4c);
+        savedY = *(const float*)(p + 0x50);
+        /* Canvas.DrawRect is an UnrealScript helper over DrawTile(CurX, CurY,
+           DrawColor); the cursor and colour are set and restored around the
+           ProcessEvent call. */
+        p[0x58] = 0;
+        p[0x59] = 0;
+        p[0x5A] = 0;
+        p[0x5B] = alpha;
+        *(float*)(p + 0x4c) = x;
+        *(float*)(p + 0x50) = y;
+        struct {
+            float width;
+            float height;
+            void* texture;
+        } params;
+        params.width = w;
+        params.height = h;
+        params.texture = texture;
+        ((ProcessEventFn)vtable[64])(canvas, NULL, fn, &params, NULL);
+        drawn = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool loggedError = false;
+        if (g_settings.logBlitter && !loggedError) {
+            loggedError = true;
+            Log(EE_LEVEL_WARN, "hudscale: subtitle backing box draw raised %08X",
+                (unsigned)GetExceptionCode());
+        }
+    }
+    __try {
+        unsigned char* p = (unsigned char*)canvas;
+        memcpy(p + 0x58, savedColor, 4);
+        *(float*)(p + 0x4c) = savedX;
+        *(float*)(p + 0x50) = savedY;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return drawn;
+}
+
+/* The blitter's first argument is the FCanvas* being drawn into, not the
+   UCanvas* (UCanvas.Canvas at +0x68).  Resolve the owning UCanvas so the box
+   can be queued with UCanvas.DrawRect on the same canvas/frame: compare
+   against the HUD canvas first, then look through GObjects for another Canvas
+   whose +0x68 matches (cutscene/UI canvases).  Results are cached by FCanvas. */
+struct SubCanvasMap {
+    void* fcanvas;
+    void* ucanvas;
+};
+const int kMaxSubCanvasMaps = 8;
+SubCanvasMap g_subCanvasMaps[kMaxSubCanvasMaps];
+int g_subCanvasMapCount = 0;
+
+void* g_unownedFCanvas = NULL;
+
+/* A real UCanvas instance.  Object names are arbitrary ("CanvasObject" for
+   the HUD canvas); the class of a Canvas instance is named "Canvas", and its
+   size fields and DefaultTexture distinguish it from CDO/struct templates
+   that happen to be named "Canvas". */
+bool IsCanvasObject(void* obj) {
+    if (!obj || !ReadablePointer(obj)) return false;
+    void* cls = NULL;
+    void* fcanvas = NULL;
+    __try {
+        cls = *(void* const*)((const unsigned char*)obj + 0x30);
+        fcanvas = *(void* const*)((const unsigned char*)obj + 0x68);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!cls || !fcanvas || !ReadablePointer(cls)) return false;
+    char clsName[32];
+    if (!ReadObjectNameFast(cls, clsName, sizeof(clsName)) ||
+        strcmp(clsName, "Canvas") != 0) {
+        return false;
+    }
+    unsigned w = 0, h = 0;
+    if (!CanvasSize(obj, &w, &h)) return false;
+    void* tex = NULL;
+    __try {
+        tex = *(void* const*)((const unsigned char*)obj + 0x80);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return tex != NULL && ReadablePointer(tex);
+}
+
+void* ResolveUCanvasForFCanvas(void* fcanvas) {
+    if (!fcanvas) {
+        return NULL;
+    }
+    if (g_hudCanvas) {
+        __try {
+            if (*(void* const*)((const unsigned char*)g_hudCanvas + 0x68) == fcanvas) {
+                return g_hudCanvas;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    for (int i = 0; i < g_subCanvasMapCount; ++i) {
+        if (g_subCanvasMaps[i].fcanvas == fcanvas) {
+            void* ucanvas = g_subCanvasMaps[i].ucanvas;
+            __try {
+                if (ucanvas &&
+                    *(void* const*)((const unsigned char*)ucanvas + 0x68) == fcanvas) {
+                    return ucanvas;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            g_subCanvasMaps[i] = g_subCanvasMaps[--g_subCanvasMapCount];
+            break;
+        }
+    }
+    if (fcanvas == g_unownedFCanvas) {
+        return NULL;
+    }
+    /* The wrapper's ECX (and the direct caption's first argument) is the
+       FCanvas*, not the UCanvas*.  Find the owning Canvas instance through
+       GObjects: a Canvas-class object whose +0x68 points back at this
+       FCanvas.  Works even before the HUD has drawn its first tile. */
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) return NULL;
+    void** objects = NULL;
+    unsigned count = 0;
+    __try {
+        const unsigned char* table = (const unsigned char*)(base + kRvaGObjObjects);
+        objects = *(void***)table;
+        count = *(const unsigned*)(table + 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+    if (!objects || count == 0 || count > 2000000u) {
+        return NULL;
+    }
+    void* found = NULL;
+    for (unsigned i = 0; i < count; ++i) {
+        void* obj = objects[i];
+        if (!obj || !ReadablePointer(obj)) continue;
+        void* owner = NULL;
+        __try {
+            owner = *(void* const*)((const unsigned char*)obj + 0x68);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (owner != fcanvas) continue;
+        if (IsCanvasObject(obj)) {
+            found = obj;
+            break;
+        }
+    }
+    if (found) {
+        if (g_subCanvasMapCount < kMaxSubCanvasMaps) {
+            g_subCanvasMaps[g_subCanvasMapCount].fcanvas = fcanvas;
+            g_subCanvasMaps[g_subCanvasMapCount].ucanvas = found;
+            ++g_subCanvasMapCount;
+        }
+    } else {
+        g_unownedFCanvas = fcanvas;
+        if (g_settings.logBlitter) {
+            static bool loggedMissing = false;
+            if (!loggedMissing) {
+                loggedMissing = true;
+                Log(EE_LEVEL_INFO, "hudscale: subtitle box: no UCanvas owns FCanvas %08X",
+                    (unsigned)(uintptr_t)fcanvas);
+            }
+        }
+    }
+    return found;
+}
+
+void* g_fallbackCanvas = NULL;
+
+/* A real UCanvas object to borrow when the subtitle FCanvas has no Canvas of
+   its own (loading-screen tips).  Cached and revalidated by class/shape. */
+void* FindFallbackCanvas() {
+    if (g_fallbackCanvas && IsCanvasObject(g_fallbackCanvas)) {
+        return g_fallbackCanvas;
+    }
+    g_fallbackCanvas = NULL;
+    if (g_hudCanvas && IsCanvasObject(g_hudCanvas)) {
+        g_fallbackCanvas = g_hudCanvas;
+        return g_fallbackCanvas;
+    }
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) return NULL;
+    void** objects = NULL;
+    unsigned count = 0;
+    __try {
+        const unsigned char* table = (const unsigned char*)(base + kRvaGObjObjects);
+        objects = *(void***)table;
+        count = *(const unsigned*)(table + 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+    if (!objects || count == 0 || count > 2000000u) return NULL;
+    for (unsigned i = 0; i < count; ++i) {
+        void* obj = objects[i];
+        if (obj && IsCanvasObject(obj)) {
+            g_fallbackCanvas = obj;
+            return obj;
+        }
+    }
+    return NULL;
+}
+
+/* Apply the uniform user layout to one subtitle line pass.  Returns the box
+   padding for the caller through padX/padY. */
+void LayoutSubtitleLine(void* canvas, float* x, float* y, float scaleX,
+                        float scaleY, int textW, int textH,
+                        float* padXOut, float* padYOut, unsigned* canvasWOut) {
+    float padX = 0.0f, padY = 0.0f;
+    unsigned cw = 0, ch = 0;
+    if (canvas) {
+        if (!CanvasSize(canvas, &cw, &ch)) {
+            cw = 0;
+            ch = 0;
+        }
+    }
+    const float textWpx = (float)textW * scaleX;
+    const float textHpx = (float)textH * scaleY;
+    if (g_settings.subtitleBoxOpacity > 0) {
+        padX = textHpx * 0.55f;
+        if (padX < 6.0f) padX = 6.0f;
+        padY = textHpx * 0.22f;
+        if (padY < 3.0f) padY = 3.0f;
+    }
+    const float dx = (float)g_settings.subtitleOffsetX / 100.0f * (float)cw;
+    const float dy = (float)g_settings.subtitleOffsetY / 100.0f * (float)ch;
+    float nx = *x + dx;
+    float ny = *y + dy;
+    if (cw > 0 && ch > 0) {
+        const float margin = (float)g_settings.subtitleSafeMarginX / 100.0f * (float)cw;
+        if (margin > 0.0f) {
+            const float outer = textWpx + padX * 2.0f;
+            if (outer <= (float)cw - margin * 2.0f) {
+                const float minLeft = margin + padX;
+                const float maxLeft = (float)cw - margin - padX - textWpx;
+                if (nx < minLeft) nx = minLeft;
+                if (nx > maxLeft) nx = maxLeft;
+            } else {
+                nx = margin + padX;
+            }
+        }
+        /* Keep the line and its box padding inside the vertical screen
+           bounds even when a vertical shift is applied. */
+        const float minTop = padY * 2.0f;
+        const float maxTop = (float)ch - textHpx - padY * 2.0f;
+        if (maxTop >= minTop) {
+            if (ny < minTop) ny = minTop;
+            if (ny > maxTop) ny = maxTop;
+        }
+    }
+    *x = nx;
+    *y = ny;
+    if (padXOut) *padXOut = padX;
+    if (padYOut) *padYOut = padY;
+    if (canvasWOut) *canvasWOut = cw;
+}
+
+/* ---- backing box batching --------------------------------------------------
+   A subtitle is drawn as five passes per line (four 1px outline copies plus
+   the fill) and a wrapped caption is several lines, each with its own five
+   passes, all inside one frame.  hudgui.asi exports a per-Present frame
+   counter; lines are collected during the frame and the union box for the
+   whole block is queued at the first subtitle pass of the next frame, before
+   that frame's glyphs, so the translucent rectangle sits behind every line
+   without double blending.  If the frame counter is unavailable the current
+   fill line gets its own box just before its glyphs. */
+
+struct SubtitleLineBox {
+    float left, top, right, bottom;
+    unsigned textHash;
+};
+const int kMaxSubtitleLines = 16;
+SubtitleLineBox g_subFrameLines[kMaxSubtitleLines];
+int g_subFrameLineCount = 0;
+SubtitleLineBox g_subPrevLines[kMaxSubtitleLines];
+int g_subPrevLineCount = 0;
+unsigned g_subFrameId = 0;
+unsigned g_subPrevFrameId = 0;
+DWORD g_subLastPassTick = 0;
+
+typedef unsigned (__cdecl *SubtitleFrameCounterFn)(void);
+SubtitleFrameCounterFn g_subFrameCounterFn = NULL;
+bool g_subFrameCounterTried = false;
+
+unsigned GetSubtitleFrameId() {
+    if (!g_subFrameCounterTried) {
+        g_subFrameCounterTried = true;
+        HMODULE hud = GetModuleHandleA("hudgui.asi");
+        if (hud) {
+            g_subFrameCounterFn = (SubtitleFrameCounterFn)GetProcAddress(
+                hud, "EEHudGuiFrameCounter");
+        }
+    }
+    return g_subFrameCounterFn ? g_subFrameCounterFn() : 0u;
+}
+
+unsigned HashSubtitleText(const void* textPtr) {
+    const wchar_t* text = (const wchar_t*)textPtr;
+    if (!text) return 0;
+    unsigned h = 2166136261u;
+    unsigned len = 0;
+    __try {
+        while (len < 512 && text[len] != 0) {
+            const wchar_t c = text[len];
+            h ^= (unsigned)(c & 0xff);
+            h *= 16777619u;
+            h ^= (unsigned)((c >> 8) & 0xff);
+            h *= 16777619u;
+            ++len;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return h ^ (len * 2654435761u);
+}
+
+bool BlockHasHash(const SubtitleLineBox* lines, int count, unsigned hash) {
+    for (int i = 0; i < count; ++i) {
+        if (lines[i].textHash == hash) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DrawSubtitleUnionBox(void* fcanvas, void* canvas,
+                          const SubtitleLineBox* lines, int count,
+                          const char* route) {
+    if (!canvas || count <= 0 || g_settings.subtitleBoxOpacity == 0) {
+        return;
+    }
+    float minL = lines[0].left;
+    float minT = lines[0].top;
+    float maxR = lines[0].right;
+    float maxB = lines[0].bottom;
+    for (int i = 1; i < count; ++i) {
+        if (lines[i].left < minL) minL = lines[i].left;
+        if (lines[i].top < minT) minT = lines[i].top;
+        if (lines[i].right > maxR) maxR = lines[i].right;
+        if (lines[i].bottom > maxB) maxB = lines[i].bottom;
+    }
+    unsigned cw = 0, ch = 0;
+    if (CanvasSize(canvas, &cw, &ch)) {
+        if (minL < 0.0f) minL = 0.0f;
+        if (minT < 0.0f) minT = 0.0f;
+        if (maxR > (float)cw) maxR = (float)cw;
+        if (maxB > (float)ch) maxB = (float)ch;
+    }
+    const bool drawn = DrawSubtitleRect(fcanvas, canvas, minL, minT,
+                                        maxR - minL, maxB - minT,
+                                        g_settings.subtitleBoxOpacity);
+    if (drawn && g_settings.logBlitter) {
+        static unsigned logged = 0;
+        if (logged < 16) {
+            ++logged;
+            Log(EE_LEVEL_INFO, "hudscale: subtitle box %s %g,%g %gx%g "
+                "(%d line(s), %u%%)", route, minL, minT, maxR - minL,
+                maxB - minT, count, g_settings.subtitleBoxOpacity);
+        }
+    }
+}
+
+void ResetSubtitleBoxState() {
+    g_subFrameLineCount = 0;
+    g_subPrevLineCount = 0;
+    g_subFrameId = 0;
+    g_subPrevFrameId = 0;
+}
+
+void HandleSubtitlePass(void* fcanvas, void* canvas, void* text,
+                        float left, float top, float scaleX, float scaleY,
+                        int textW, int textH, float padX, float padY,
+                        bool fillPass, const char* route) {
+    if (!g_settings.enabled || g_settings.subtitleBoxOpacity == 0) {
+        if (g_subFrameLineCount > 0 || g_subPrevLineCount > 0) {
+            ResetSubtitleBoxState();
+        }
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if ((DWORD)(now - g_subLastPassTick) > 2000u) {
+        ResetSubtitleBoxState();
+    }
+    g_subLastPassTick = now;
+    const unsigned frame = GetSubtitleFrameId();
+    const unsigned textHash = HashSubtitleText(text);
+    if (frame == 0) {
+        static bool loggedNoFrame = false;
+        if (!loggedNoFrame) {
+            loggedNoFrame = true;
+            Log(EE_LEVEL_INFO, "hudscale: subtitle box: frame counter unavailable, "
+                "drawing per-line boxes");
+        }
+        if (fillPass && textW > 0 && textH > 0) {
+            SubtitleLineBox line;
+            line.left = left - padX;
+            line.top = top - padY;
+            line.right = left + (float)textW * scaleX + padX;
+            line.bottom = top + (float)textH * scaleY + padY;
+            line.textHash = textHash;
+            DrawSubtitleUnionBox(fcanvas, canvas, &line, 1, route);
+        }
+        return;
+    }
+    if (frame != g_subFrameId) {
+        if (g_subFrameLineCount > 0) {
+            memcpy(g_subPrevLines, g_subFrameLines,
+                   sizeof(SubtitleLineBox) * (size_t)g_subFrameLineCount);
+            g_subPrevLineCount = g_subFrameLineCount;
+            g_subPrevFrameId = g_subFrameId;
+        }
+        g_subFrameId = frame;
+        g_subFrameLineCount = 0;
+        const bool continuous = g_subPrevLineCount > 0 &&
+            g_subPrevFrameId != 0 &&
+            (DWORD)(frame - g_subPrevFrameId) <= 2u;
+        if (continuous &&
+            BlockHasHash(g_subPrevLines, g_subPrevLineCount, textHash)) {
+            /* First subtitle pass of a new frame for the same block: queue the
+               union box before this frame's glyphs are drawn. */
+            DrawSubtitleUnionBox(fcanvas, canvas, g_subPrevLines,
+                                 g_subPrevLineCount, route);
+        } else if (!BlockHasHash(g_subPrevLines, g_subPrevLineCount, textHash)) {
+            /* A different caption started: forget the old block. */
+            g_subPrevLineCount = 0;
+        }
+    }
+    if (!fillPass || textW <= 0 || textH <= 0) {
+        return;
+    }
+    SubtitleLineBox line;
+    line.left = left - padX;
+    line.top = top - padY;
+    line.right = left + (float)textW * scaleX + padX;
+    line.bottom = top + (float)textH * scaleY + padY;
+    line.textHash = textHash;
+    for (int i = 0; i < g_subFrameLineCount; ++i) {
+        if (g_subFrameLines[i].textHash == textHash) {
+            g_subFrameLines[i] = line;
+            return;
+        }
+    }
+    if (g_subFrameLineCount < kMaxSubtitleLines) {
+        g_subFrameLines[g_subFrameLineCount++] = line;
+    }
+}
+
+void WidePreview(const wchar_t* text, char* out, size_t outSize) {
+    size_t n = 0;
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!text) return;
+    __try {
+        while (n + 1 < outSize && text[n] != 0) {
+            const wchar_t c = text[n];
+            if (c == L'\n' || c == L'\r') {
+                out[n] = '|';
+            } else if (c >= 32 && c < 127) {
+                out[n] = (char)c;
+            } else {
+                out[n] = '?';
+            }
+            ++n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    out[n] = '\0';
+}
+
+/* Called from SubtitleScaleDetour after the scaled outgoing X has been stored
+   at [stack], the displaced instruction executed by the detour itself. */
+extern "C" void* g_subBlock = NULL;
+extern "C" void* g_subCanvas = NULL;
+extern "C" void* g_subResume = NULL;
+
+extern "C" void ProcessSubtitleWrapper() {
+    if (!g_settings.enabled || !g_subBlock) {
+        return;
+    }
+    unsigned char* p = (unsigned char*)g_subBlock;
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) return;
+    const unsigned retRva = (unsigned)(*(const unsigned*)(p + 0x70) - (unsigned)base);
+    if (!IsSubtitleWrapperCaller(retRva)) {
+        return;
+    }
+    void* fcanvas = g_subCanvas;
+    void* canvas = ResolveUCanvasForFCanvas(fcanvas);
+    if (!canvas) {
+        canvas = FindFallbackCanvas();
+    }
+    void* text = *(void* const*)(p + 0x08);
+    void* font = *(void* const*)(p + 0x0C);
+    void* color = *(void* const*)(p + 0x10);
+    const float scaleX = *(const float*)(p + 0x14);
+    const float scaleY = *(const float*)(p + 0x18);
+    int textW = 0, textH = 0;
+    MeasureSubtitleText(font, text, &textW, &textH);
+    float x = *(const float*)(p + 0x00);
+    float y = *(const float*)(p + 0x04);
+    float padX = 0.0f, padY = 0.0f;
+    unsigned cw = 0;
+    LayoutSubtitleLine(canvas, &x, &y, scaleX, scaleY, textW, textH,
+                       &padX, &padY, &cw);
+    *(float*)(p + 0x00) = x;
+    *(float*)(p + 0x04) = y;
+    const bool fillPass = ((uintptr_t)color != base + kBlackColorRva);
+    HandleSubtitlePass(fcanvas, canvas, text, x, y, scaleX, scaleY, textW,
+                       textH, padX, padY, fillPass, "wrapper");
+    if (g_settings.logBlitter) {
+        static unsigned logged = 0;
+        if (logged < 12) {
+            ++logged;
+            char preview[72];
+            WidePreview((const wchar_t*)text, preview, sizeof(preview));
+            Log(EE_LEVEL_INFO, "hudscale: subtitle wrapper ret=%08X fill=%d "
+                "x=%g y=%g w=%d h=%d sx=%g sy=%g text=\"%s\"", retRva,
+                fillPass ? 1 : 0, x, y, textW, textH, scaleX, scaleY, preview);
+        }
+    }
+}
+
+/* Called from BlitterDetour for calls whose return address is in the direct
+   cutscene caption range.  stack points at the detour's saved eax/ecx pair:
+   return address at +8, Canvas +12, X +16, Y +20, text +24, font +28,
+   colour +32, ScaleX +36, ScaleY +40. */
+extern "C" void* g_capStack = NULL;
+extern "C" void* g_capCanvas = NULL;
+
+extern "C" void ProcessCaptionBlitter() {
+    if (!g_settings.enabled || !g_capStack) {
+        return;
+    }
+    unsigned char* p = (unsigned char*)g_capStack;
+    void* fcanvas = *(void* const*)(p + 12);
+    void* canvas = ResolveUCanvasForFCanvas(fcanvas);
+    if (!canvas) {
+        canvas = FindFallbackCanvas();
+    }
+    void* text = *(void* const*)(p + 24);
+    void* font = *(void* const*)(p + 28);
+    void* color = *(void* const*)(p + 32);
+    float x = *(const float*)(p + 16);
+    float y = *(const float*)(p + 20);
+    float scaleX = *(const float*)(p + 36);
+    float scaleY = *(const float*)(p + 40);
+
+    EnsureCaptionCentre();
+    const float k = g_subScale;
+    if (k != 1.0f) {
+        scaleX *= k;
+        scaleY *= k;
+        x = x * k + g_captionCentre * g_captionOneMinusK;
+        g_captionScaled = 1;
+    }
+    /* Legacy design-pixel centre nudge (direct cutscene path only). */
+    x += g_captionDX;
+
+    int textW = 0, textH = 0;
+    MeasureSubtitleText(font, text, &textW, &textH);
+    float padX = 0.0f, padY = 0.0f;
+    unsigned cw = 0;
+    LayoutSubtitleLine(canvas, &x, &y, scaleX, scaleY, textW, textH,
+                       &padX, &padY, &cw);
+    *(float*)(p + 16) = x;
+    *(float*)(p + 20) = y;
+    *(float*)(p + 36) = scaleX;
+    *(float*)(p + 40) = scaleY;
+
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    const bool fillPass = base && ((uintptr_t)color != base + kBlackColorRva);
+    HandleSubtitlePass(fcanvas, canvas, text, x, y, scaleX, scaleY, textW,
+                       textH, padX, padY, fillPass, "cutscene");
+    if (g_settings.logBlitter) {
+        static unsigned logged = 0;
+        if (logged < 12) {
+            ++logged;
+            char preview[72];
+            WidePreview((const wchar_t*)text, preview, sizeof(preview));
+            Log(EE_LEVEL_INFO, "hudscale: subtitle caption fill=%d x=%g y=%g "
+                "w=%d h=%d sx=%g sy=%g canvas=%08X text=\"%s\"", fillPass ? 1 : 0,
+                x, y, textW, textH, scaleX, scaleY, (unsigned)(uintptr_t)canvas,
+                preview);
+        }
+    }
 }
 
 /* ---- subtitle font choice -------------------------------------------------
@@ -5542,37 +6418,14 @@ extern "C" __declspec(naked) void BlitterDetour() {
         cmp eax, dword ptr [g_captionHigh]
         jae notCaption
 
-        /* Make sure the centre is known even if no HUD tile has been drawn yet
-           (a cutscene straight after loading has none). The pushed arguments
-           stay on the stack across the call; cdecl takes no arguments. */
-        call EnsureCaptionCentre
-        movss xmm2, dword ptr [g_subScale]
-        ucomiss xmm2, dword ptr [g_oneValue]
-        je  notCaption
-        movss xmm3, dword ptr [esp + 36]   /* arg7 = ScaleX */
-        mulss xmm3, xmm2
-        movss dword ptr [esp + 36], xmm3
-        movss xmm3, dword ptr [esp + 40]   /* arg8 = ScaleY */
-        mulss xmm3, xmm2
-        movss dword ptr [esp + 40], xmm3
-        mov dword ptr [g_captionScaled], 1
-
-        /* Re-centre exactly. The caller computed X = centre - halfWidth with the
-           *unscaled* width, and the log confirms the same callers produce X from
-           1004 to 1228 depending on the line - so one fixed shift cannot fit
-           them all. The centre is recoverable (half the canvas width), so:
-
-               X' = X * k + centre * (1 - k)
-
-           which puts every line's centre back on the screen's centre whatever
-           its length. CaptionDX remains as a manual nudge on top. */
-        movss xmm3, dword ptr [esp + 16]
-        mulss xmm3, dword ptr [g_subScale]
-        movss xmm4, dword ptr [g_captionCentre]
-        mulss xmm4, dword ptr [g_captionOneMinusK]
-        addss xmm3, xmm4
-        addss xmm3, dword ptr [g_captionDX]
-        movss dword ptr [esp + 16], xmm3
+        /* Caption scale/centre (existing behaviour), uniform subtitle layout
+           and the optional backing box are handled in C so both this direct
+           blitter path and the wrapper path share the same geometry. */
+        mov dword ptr [g_capStack], esp
+        mov dword ptr [g_capCanvas], ecx
+        pushad
+        call ProcessCaptionBlitter
+        popad
 
     notCaption:
         pop ecx

@@ -344,6 +344,7 @@ struct HudValues {
     int barIconOffsetX, barIconOffsetY;
     int orbTextDX, orbTextDY, debugOrb, debugOrbValue;
     int subtitleScale, captionDX;
+    int subtitleBoxOpacity, subtitleOffsetX, subtitleOffsetY, subtitleSafeMarginX;
     int textScale;
     int uiTextScale;
     int overlayScale;
@@ -389,6 +390,18 @@ void LoadHudValues() {
     g_values.debugOrb        = ReadKey("DebugOrb", 0) != 0 ? 1 : 0;
     g_values.debugOrbValue   = ReadKey("DebugOrbValue", 1234);
     g_values.subtitleScale   = ReadKey("SubtitleScale", 130);
+    g_values.subtitleBoxOpacity = ReadKey("SubtitleBoxOpacity", 0);
+    if (g_values.subtitleBoxOpacity < 0) g_values.subtitleBoxOpacity = 0;
+    if (g_values.subtitleBoxOpacity > 100) g_values.subtitleBoxOpacity = 100;
+    g_values.subtitleOffsetX = ReadKey("SubtitleOffsetX", 0);
+    if (g_values.subtitleOffsetX < -25) g_values.subtitleOffsetX = -25;
+    if (g_values.subtitleOffsetX > 25) g_values.subtitleOffsetX = 25;
+    g_values.subtitleOffsetY = ReadKey("SubtitleOffsetY", 0);
+    if (g_values.subtitleOffsetY < -25) g_values.subtitleOffsetY = -25;
+    if (g_values.subtitleOffsetY > 25) g_values.subtitleOffsetY = 25;
+    g_values.subtitleSafeMarginX = ReadKey("SubtitleSafeMarginX", 0);
+    if (g_values.subtitleSafeMarginX < 0) g_values.subtitleSafeMarginX = 0;
+    if (g_values.subtitleSafeMarginX > 25) g_values.subtitleSafeMarginX = 25;
     g_values.textScale       = ReadKey("TextScale", 100);
     g_values.uiTextScale     = ReadKey("UiTextScale", 100);
     g_values.captionDX       = ReadKey("CaptionDX", 0);
@@ -464,6 +477,14 @@ bool FlushHudValues(bool force) {
         ok &= WriteKey("UiTextScale", g_values.uiTextScale);
     if (g_values.captionDX != g_written.captionDX)
         ok &= WriteKey("CaptionDX", g_values.captionDX);
+    if (g_values.subtitleBoxOpacity != g_written.subtitleBoxOpacity)
+        ok &= WriteKey("SubtitleBoxOpacity", g_values.subtitleBoxOpacity);
+    if (g_values.subtitleOffsetX != g_written.subtitleOffsetX)
+        ok &= WriteKey("SubtitleOffsetX", g_values.subtitleOffsetX);
+    if (g_values.subtitleOffsetY != g_written.subtitleOffsetY)
+        ok &= WriteKey("SubtitleOffsetY", g_values.subtitleOffsetY);
+    if (g_values.subtitleSafeMarginX != g_written.subtitleSafeMarginX)
+        ok &= WriteKey("SubtitleSafeMarginX", g_values.subtitleSafeMarginX);
     if (g_values.overlayScale != g_written.overlayScale)
         ok &= WriteKey("OverlayScale", g_values.overlayScale);
     if (g_values.overlayOffsetX != g_written.overlayOffsetX)
@@ -1464,6 +1485,10 @@ double g_fps = 0.0;
 double g_frameMs = 0.0;
 double g_statAccum = 0.0;
 int g_statFrames = 0;
+/* Incremented once per presented frame in UpdateFrameStats. hudscale.asi
+   reads it through EEHudGuiFrameCounter to batch subtitle lines drawn inside
+   the same frame (a wrapped caption is several draw calls in one frame). */
+LONG g_presentFrameCounter = 0;
 int g_statClockReady = 0;
 LARGE_INTEGER g_statFreq;
 LARGE_INTEGER g_statLast;
@@ -1923,7 +1948,12 @@ void DrawHudPage() {
 
     SectionHeader(Tr("Subtitles"));
     RowSliderInt(Tr("Text size %"), &g_values.subtitleScale, 50, 300, "%d%%", "live");
-    RowSliderInt(Tr("Centre shift"), &g_values.captionDX, -300, 300, "%d", "live");
+    Hint(Tr("Scales dialogue and cutscene subtitles live. 130% matches the console."));
+    RowSliderInt(Tr("Backing box %"), &g_values.subtitleBoxOpacity, 0, 100, "%d%%", "live");
+    RowSliderInt(Tr("Horizontal shift %"), &g_values.subtitleOffsetX, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Vertical shift %"), &g_values.subtitleOffsetY, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Side safe margin %"), &g_values.subtitleSafeMarginX, 0, 25, "%d%%", "live");
+    Hint(Tr("Shift and safe margin move every subtitle and its box; safe margin keeps lines inside the screen edges (for 16:10, 21:9 and 2:1)."));
     ResolveSubtitleFont();
     if (g_subtitleFontGet && g_subtitleFontSet) {
         int choice = g_subtitleFontGet() == 0 ? 1 : 0;
@@ -1952,6 +1982,10 @@ void DrawHudPage() {
         g_values.debugOrbValue = 1234;
         g_values.subtitleScale = 130;
         g_values.captionDX = 0;
+        g_values.subtitleBoxOpacity = 0;
+        g_values.subtitleOffsetX = 0;
+        g_values.subtitleOffsetY = 0;
+        g_values.subtitleSafeMarginX = 0;
         g_values.textScale = 100;
         g_values.uiTextScale = 100;
         g_values.overlayScale = 70;
@@ -5012,6 +5046,10 @@ bool InstallNativeMenuCursorHooks(uintptr_t base) {
 }
 
 void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
+    /* Count every presented frame even when the panel is closed and the
+       hidden-panel fast path below returns early; hudscale.asi reads this to
+       batch subtitle lines drawn inside one frame. */
+    InterlockedIncrement(&g_presentFrameCounter);
     if (!g_settings.enabled) {
         return;
     }
@@ -5621,4 +5659,10 @@ extern "C" __declspec(dllexport) void __cdecl EEHudGuiRender10(
     if (g_settings.enabled && g_backend == kPanelBackendDx10 && swapChain) {
         RunPanelFrame(g_d3d10PanelWindow, swapChain);
     }
+}
+
+/* Monotonic presented-frame counter, read by hudscale.asi to tell frames
+   apart while batching subtitle backing boxes. */
+extern "C" __declspec(dllexport) unsigned __cdecl EEHudGuiFrameCounter(void) {
+    return (unsigned)InterlockedCompareExchange(&g_presentFrameCounter, 0, 0);
 }
