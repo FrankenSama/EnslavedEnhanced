@@ -7002,6 +7002,131 @@ bool UpgradeOrbCounterNode(unsigned node) {
     }
 }
 
+/* ---- prompt-line layout planner (F-365) ------------------------------------
+   Tutorial and interaction prompts are rich-text labels built from several
+   text runs: plain text fragments interleaved with inline button-glyph runs.
+   The game lays them out at authored scale 1.0 as one (or a wrapped) centred
+   line where every run sits at X = previous run X + previous run width, all
+   runs of a line share the same Y and label line height (itemH 48 for the
+   1-line bar, 89 for the 2-line bar at 4K). hudscale enlarges the run fonts
+   by k = canvasHeight/referenceHeight; scaling the fonts without scaling the
+   run positions makes long runs collide with the next glyph and made the old
+   incremental `sameLine` guessing drift whenever an authored advance passed
+   300 px or a wrapped line appeared.
+
+   The planner records one complete frame of prompt runs (identified as raw
+   1.0, non-key-matched labels with itemH >= 40), groups the runs into lines
+   (same Y / itemH, chained X) and blocks (consecutive wrapped lines of the
+   same label), then replays the plan on the following frames: every run is
+   drawn at startNew + k * (oldX - lineStartOld) with the line centred on the
+   canvas, and Y is scaled about the block's own centre so wrapped lines keep
+   their pitch. A prompt change costs one transition frame (authored X, scaled
+   font, lifted Y) while the new frame is recorded. */
+struct PromptFrag {
+    void* node;
+    float oldX, oldY;
+    float w;
+    float ih;
+    float newX, newY;
+};
+const int kPromptPlanMax = 96;
+struct PromptPlanState {
+    PromptFrag plan[kPromptPlanMax];
+    int planCount;
+    int applyIdx;
+    float planK;
+    float planWidth;
+    PromptFrag rec[kPromptPlanMax];
+    int recCount;
+    /* The game reuses one FCanvasTextItem for every run of a label and only
+       rewrites Y when a new line/label starts; the runs of one line inherit
+       the item's Y. Track the authored Y separately from the value we wrote
+       into the item so replayed frames see the real line Y. */
+    float lastWrittenY;
+    bool hasLastWrittenY;
+    float curAuthoredY;
+};
+PromptPlanState g_promptPlan = {};
+
+bool SamePromptFrag(const PromptFrag& f, void* node, float oldX, float w) {
+    return f.node == node && fabsf(f.oldX - oldX) <= 0.05f &&
+           fabsf(f.w - w) <= 0.05f;
+}
+
+/* True while f continues the run chain that prev belongs to. */
+bool PromptChains(const PromptFrag& prev, const PromptFrag& f,
+                  const PromptFrag& lineStart) {
+    if (fabsf(f.ih - lineStart.ih) > 1.0f) return false;
+    if (fabsf(f.oldY - lineStart.oldY) > 1.0f) return false;
+    return fabsf(f.oldX - (prev.oldX + prev.w)) <= 1.5f;
+}
+
+void FinalizePromptPlan(float k, float width) {
+    PromptPlanState& s = g_promptPlan;
+    const int n = s.recCount;
+    s.planCount = 0;
+    s.applyIdx = 0;
+    s.recCount = 0;
+    if (n <= 0) return;
+    for (int i = 0; i < n; ++i) s.plan[i] = s.rec[i];
+    s.planCount = n;
+    s.planK = k;
+    s.planWidth = width;
+
+    int lineStart = 0;
+    while (lineStart < n) {
+        int lineEnd = lineStart + 1;
+        while (lineEnd < n &&
+               PromptChains(s.plan[lineEnd - 1], s.plan[lineEnd],
+                            s.plan[lineStart])) {
+            ++lineEnd;
+        }
+        /* Wrapped lines of the same label form one vertical block. */
+        int blockEnd = lineEnd;
+        float lastLineY = s.plan[lineStart].oldY;
+        const float blockIh = s.plan[lineStart].ih;
+        while (blockEnd < n) {
+            int nextEnd = blockEnd + 1;
+            while (nextEnd < n &&
+                   PromptChains(s.plan[nextEnd - 1], s.plan[nextEnd],
+                                s.plan[blockEnd])) {
+                ++nextEnd;
+            }
+            const float nextY = s.plan[blockEnd].oldY;
+            if (fabsf(s.plan[blockEnd].ih - blockIh) > 1.0f) break;
+            const float gap = nextY - lastLineY;
+            if (gap < 0.5f || gap > blockIh * 1.6f) break;
+            lastLineY = nextY;
+            blockEnd = nextEnd;
+        }
+        const float top = s.plan[lineStart].oldY;
+        const float bottom = lastLineY + blockIh;
+        const float newTop = (top + bottom) * 0.5f - k * (bottom - top) * 0.5f;
+        int ls = lineStart;
+        while (ls < blockEnd) {
+            int le = ls + 1;
+            while (le < blockEnd &&
+                   PromptChains(s.plan[le - 1], s.plan[le], s.plan[ls])) {
+                ++le;
+            }
+            const float startOld = s.plan[ls].oldX;
+            float endOld = startOld;
+            for (int j = ls; j < le; ++j) {
+                const float e = s.plan[j].oldX + s.plan[j].w;
+                if (e > endOld) endOld = e;
+            }
+            const float totalW = endOld - startOld;
+            const float startNew = (width - k * totalW) * 0.5f;
+            for (int j = ls; j < le; ++j) {
+                s.plan[j].newX = startNew + k * (s.plan[j].oldX - startOld);
+                s.plan[j].newY = newTop + k * (s.plan[j].oldY - top);
+            }
+            ls = le;
+        }
+        lineStart = blockEnd;
+    }
+}
+
 bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
     __try {
         const wchar_t* data = *(const wchar_t**)(uintptr_t)(node + 0x0c);
@@ -7099,6 +7224,10 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             }
         }
         const bool upgrade = nowTick < g_upgradeUntil;
+        /* Prompt-bar runs: raw 1.0 label text and inline button glyphs from
+           Tutorial_ButtonPrompt (label line height 48 or 89 at 4K). */
+        const bool promptFamily = !matched && !upgrade &&
+            authored > 0.95f && authored < 1.05f && itemH >= 40.0f;
         if (upgrade) {
             if (k > 0.999f && k < 1.001f) {
                 return false;
@@ -7172,7 +7301,7 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
         /* Do not let a long line (the legal strip) run off the screen. The node
            width is the string advance; the glyphs render a little wider. */
         const float w = *(const float*)(uintptr_t)(node + 0x18);
-        if (k > 1.0f && w > 1.0f) {
+        if (!promptFamily && k > 1.0f && w > 1.0f) {
             const float maxWidth = 0.88f * (float)width;
             if (w * k > maxWidth) {
                 k = maxWidth / w;
@@ -7180,6 +7309,86 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             if (k < 1.0f) k = 1.0f;
         }
         if (k > 0.999f && k < 1.001f) {
+            return false;
+        }
+
+        if (promptFamily) {
+            PromptPlanState& pp = g_promptPlan;
+            /* A fresh authored Y is written by the game when a line/label
+               starts; later runs of the same line inherit the item's Y (which
+               is the value we wrote for the previous run). */
+            const bool freshY = !pp.hasLastWrittenY ||
+                fabsf(oldY - pp.lastWrittenY) > 0.01f;
+            if (freshY) pp.curAuthoredY = oldY;
+            const float authoredY = pp.curAuthoredY;
+            const bool planValid = pp.planCount > 0 &&
+                fabsf(pp.planK - k) < 0.001f &&
+                fabsf(pp.planWidth - (float)width) < 0.5f;
+            /* The game advances the shared item's X by the authored run
+               advance for each following run, so a replayed run's item X is
+               not the authored layout X; the plan is matched by run order and
+               node identity instead (the per-run width in the node is layout
+               data and stays authored). */
+            const bool sameRun = pp.applyIdx < pp.planCount &&
+                pp.plan[pp.applyIdx].node == (void*)node &&
+                fabsf(pp.plan[pp.applyIdx].w - w) <= 0.05f &&
+                fabsf(pp.plan[pp.applyIdx].ih - itemH) <= 0.05f;
+            if (planValid && sameRun) {
+                const PromptFrag& pf = pp.plan[pp.applyIdx];
+                *x = pf.newX;
+                *y = pf.newY;
+                *sx *= k;
+                *sy *= k;
+                pp.lastWrittenY = pf.newY;
+                pp.hasLastWrittenY = true;
+                ++pp.applyIdx;
+                if (pp.applyIdx >= pp.planCount) pp.applyIdx = 0;
+                return false;
+            }
+            /* A different run sequence: rebuild the plan from the next
+               complete frame of prompt runs. */
+            pp.planCount = 0;
+            pp.applyIdx = 0;
+            int found = -1;
+            for (int i = 0; i < pp.recCount; ++i) {
+                if (SamePromptFrag(pp.rec[i], (void*)node, oldX, w)) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == 0) {
+                FinalizePromptPlan(k, (float)width);
+                if (pp.planCount > 0 &&
+                    fabsf(pp.planK - k) < 0.001f &&
+                    SamePromptFrag(pp.plan[0], (void*)node, oldX, w)) {
+                    const PromptFrag& pf = pp.plan[0];
+                    *x = pf.newX;
+                    *y = pf.newY;
+                    *sx *= k;
+                    *sy *= k;
+                    pp.lastWrittenY = pf.newY;
+                    pp.hasLastWrittenY = true;
+                    pp.applyIdx = (pp.planCount > 1) ? 1 : 0;
+                    return false;
+                }
+            }
+            if (found > 0) pp.recCount = 0;
+            if (pp.recCount >= kPromptPlanMax) pp.recCount = 0;
+            PromptFrag& rf = pp.rec[pp.recCount++];
+            rf.node = (void*)node;
+            rf.oldX = oldX;
+            rf.oldY = authoredY;
+            rf.w = w;
+            rf.ih = itemH;
+            rf.newX = oldX;
+            rf.newY = authoredY;
+            /* Transition frame: keep the authored X, scale the run and lift
+               it like a single centred line; the next frame replays the plan. */
+            *sx *= k;
+            *sy *= k;
+            *y = authoredY - (k - 1.0f) * itemH * 0.5f;
+            pp.lastWrittenY = *y;
+            pp.hasLastWrittenY = true;
             return false;
         }
 
