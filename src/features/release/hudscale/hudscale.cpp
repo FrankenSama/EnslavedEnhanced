@@ -2340,9 +2340,17 @@ bool SetRingScalar(void* mi, UEScalarName name, float value) {
         void** vt = *(void***)mi;
         if (vt) {
             void* fn = vt[0x1D4 / 4];
-            const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
-            const uintptr_t p = (uintptr_t)fn;
-            if (fn && p >= base && p < base + 0x02400000) {
+            /* Other hub plugins may hook this vtable slot (comfort.asi
+               intercepts MaterialInstanceConstant::SetScalarParameterValue for
+               flashing reduction), so accept any function pointer that lives
+               in a loaded module, not only the main game image. */
+            HMODULE fnModule = NULL;
+            const bool inModule = fn &&
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)fn, &fnModule) != 0 &&
+                fnModule != NULL;
+            if (inModule) {
                 ((SetScalarFn)fn)(mi, NULL, name, value);
                 set = true;
             }
