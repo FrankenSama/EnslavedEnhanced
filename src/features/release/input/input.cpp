@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <string>
 
 #include "core/hook.h"
@@ -82,9 +83,13 @@ struct HubSettings {
     int rawMouseInput;
     int rawMouseSensitivity;
     int rawMouseAcceleration;
+    int rawMouseInvertX;
+    int rawMouseInvertY;
+    int stickDeadzonePercent;
+    int stickResponsePercent;
 };
 
-HubSettings g_settings = { 0, 150, 0, 100, 0 };
+HubSettings g_settings = { 0, 150, 0, 100, 0, 0, 0, 100, 100 };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
@@ -112,7 +117,17 @@ const char* kDefaultIni =
     "; own Mouse Sensitivity slider still scales the result.\r\n"
     "RawMouseSensitivity=100\r\n"
     "; Optional raw mouse acceleration curve in percent (0 = linear, no acceleration).\r\n"
-    "RawMouseAcceleration=0\r\n";
+    "RawMouseAcceleration=0\r\n"
+    "; Extra inversion for the raw mouse only, XOR with the game's own Invert X/Y toggles\r\n"
+    "; (lets the mouse and the gamepad use different axis directions).\r\n"
+    "RawMouseInvertX=0\r\n"
+    "RawMouseInvertY=0\r\n"
+    "; Stick radial deadzone as percent of the game's authored value (100 = stock; 0 = no\r\n"
+    "; deadzone; the game applies one shared deadzone to both sticks).\r\n"
+    "StickDeadzonePercent=100\r\n"
+    "; Stick response exponent as percent of the game's authored curve (100 = stock; lower is\r\n"
+    "; more linear near the centre, higher gives finer control near the centre).\r\n"
+    "StickResponsePercent=100\r\n";
 
 std::string ModuleDirectory() {
     HMODULE self = NULL;
@@ -164,22 +179,43 @@ void LoadSettings() {
         GetPrivateProfileIntA("Controls", "RawMouseAcceleration", 0, ini);
     if (next.rawMouseAcceleration < 0) next.rawMouseAcceleration = 0;
     if (next.rawMouseAcceleration > 100) next.rawMouseAcceleration = 100;
+    next.rawMouseInvertX =
+        GetPrivateProfileIntA("Controls", "RawMouseInvertX", 0, ini) != 0 ? 1 : 0;
+    next.rawMouseInvertY =
+        GetPrivateProfileIntA("Controls", "RawMouseInvertY", 0, ini) != 0 ? 1 : 0;
+    next.stickDeadzonePercent =
+        GetPrivateProfileIntA("Controls", "StickDeadzonePercent", 100, ini);
+    if (next.stickDeadzonePercent < 0) next.stickDeadzonePercent = 0;
+    if (next.stickDeadzonePercent > 300) next.stickDeadzonePercent = 300;
+    next.stickResponsePercent =
+        GetPrivateProfileIntA("Controls", "StickResponsePercent", 100, ini);
+    if (next.stickResponsePercent < 50) next.stickResponsePercent = 50;
+    if (next.stickResponsePercent > 200) next.stickResponsePercent = 200;
     const bool changed = !g_loggedSettingsValid ||
         next.menuMouseEnabled != g_settings.menuMouseEnabled ||
         next.cursorSize != g_settings.cursorSize ||
         next.rawMouseInput != g_settings.rawMouseInput ||
         next.rawMouseSensitivity != g_settings.rawMouseSensitivity ||
-        next.rawMouseAcceleration != g_settings.rawMouseAcceleration;
+        next.rawMouseAcceleration != g_settings.rawMouseAcceleration ||
+        next.rawMouseInvertX != g_settings.rawMouseInvertX ||
+        next.rawMouseInvertY != g_settings.rawMouseInvertY ||
+        next.stickDeadzonePercent != g_settings.stickDeadzonePercent ||
+        next.stickResponsePercent != g_settings.stickResponsePercent;
     g_settings = next;
     if (changed) {
         g_loggedSettingsValid = 1;
         Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%); raw mouse %s "
-            "(sensitivity %d%%, acceleration %d%%)",
+            "(sensitivity %d%%, acceleration %d%%, invert X/Y %d/%d); sticks "
+            "deadzone %d%%, response %d%%",
             g_settings.menuMouseEnabled ? "on" : "off",
             g_settings.cursorSize,
             g_settings.rawMouseInput ? "on" : "off",
             g_settings.rawMouseSensitivity,
-            g_settings.rawMouseAcceleration);
+            g_settings.rawMouseAcceleration,
+            g_settings.rawMouseInvertX,
+            g_settings.rawMouseInvertY,
+            g_settings.stickDeadzonePercent,
+            g_settings.stickResponsePercent);
     }
     InterlockedExchange(&g_rawInputEnabled, g_settings.rawMouseInput ? 1 : 0);
 }
@@ -459,6 +495,8 @@ struct UiLookup {
     int invertMouseOff, invertMouseMask;
     int invertTurnOff, invertTurnMask;
     int mouseSensOff;         /* NTPlayerController.m_MouseSensitivity */
+    int stickDeadzoneOff;     /* NTInput.m_RightInputDeadzone (shared by both sticks) */
+    int stickExponentOff;     /* NTInput.m_RightInputExponent (shared by both sticks) */
     int renderCursorOff, renderCursorMask;
     int displayingCursorOff, displayingCursorMask;
     int cinematicOff, cinematicMask;
@@ -644,6 +682,17 @@ volatile LONG g_rawPlayerSensBits = 0;
 volatile LONG g_rawYawLogs = 0;
 volatile LONG g_rawPitchLogs = 0;
 
+/* Authored stick deadzone / response exponent and the last values we applied
+   (Wave 3, F-357). One shared pair drives both sticks in NTInput.NormaliseInput. */
+void* g_stickTrackedInput = NULL;
+float g_stickAuthoredDeadzone = 0.2f;
+float g_stickAuthoredExponent = 2.0f;
+float g_stickLastWrittenDeadzone = -1.0f;
+float g_stickLastWrittenExponent = -1.0f;
+float g_stickLoggedDeadzone = -1.0f;
+float g_stickLoggedExponent = -1.0f;
+bool g_stickLogged = false;
+
 const float kRawYawUnitsPerCount = 8.0f;
 const float kRawCurveUnitsPerCount = 0.00065f;
 const float kRawAccelRefSpeed = 4000.0f;
@@ -693,7 +742,8 @@ float __fastcall RawGetTweakYawDetour(void* self, void* edx, float dt,
     float delta = (float)dx * kRawYawUnitsPerCount *
         ((float)g_settings.rawMouseSensitivity / 100.0f) *
         RawPlayerSensitivity() * RawAccelerationGain((int)dx, dt);
-    if (InterlockedCompareExchange(&g_rawInvertX, 0, 0) != 0) {
+    if ((InterlockedCompareExchange(&g_rawInvertX, 0, 0) != 0) ^
+        (g_settings.rawMouseInvertX != 0)) {
         delta = -delta;
     }
     const float adjusted = result + delta;
@@ -719,7 +769,8 @@ float __fastcall RawGetCurvePosDetour(void* self, void* edx, float stickInput,
     float delta = (float)dy * kRawCurveUnitsPerCount *
         ((float)g_settings.rawMouseSensitivity / 100.0f) *
         RawPlayerSensitivity() * RawAccelerationGain((int)dy, dt);
-    if (InterlockedCompareExchange(&g_rawInvertY, 0, 0) == 0) {
+    if ((InterlockedCompareExchange(&g_rawInvertY, 0, 0) == 0) ^
+        (g_settings.rawMouseInvertY != 0)) {
         delta = -delta;
     }
     float adjusted = result + delta;
@@ -993,6 +1044,10 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                              &g_ui.invertMouseOff, &g_ui.invertMouseMask);
                 FindProperty(g_ui.mkInputClass, "bInvertTurn",
                              &g_ui.invertTurnOff, &g_ui.invertTurnMask);
+                FindProperty(g_ui.mkInputClass, "m_RightInputDeadzone",
+                             &g_ui.stickDeadzoneOff, NULL);
+                FindProperty(g_ui.mkInputClass, "m_RightInputExponent",
+                             &g_ui.stickExponentOff, NULL);
             }
         }
         if (!g_ui.uiSceneClientClass) {
@@ -1221,6 +1276,67 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     if (!rawAllowed) {
         InterlockedExchange(&g_rawDx, 0);
         InterlockedExchange(&g_rawDy, 0);
+    }
+    if (g_ui.mkInput && g_ui.stickDeadzoneOff > 0 && g_ui.stickExponentOff > 0) {
+        __try {
+            float* deadzone = (float*)((unsigned char*)g_ui.mkInput + g_ui.stickDeadzoneOff);
+            float* exponent = (float*)((unsigned char*)g_ui.mkInput + g_ui.stickExponentOff);
+            if (g_stickTrackedInput != g_ui.mkInput) {
+                g_stickTrackedInput = g_ui.mkInput;
+                g_stickAuthoredDeadzone = *deadzone;
+                g_stickAuthoredExponent = *exponent;
+                g_stickLastWrittenDeadzone = -1.0f;
+                g_stickLastWrittenExponent = -1.0f;
+                g_stickLoggedDeadzone = -1.0f;
+                g_stickLoggedExponent = -1.0f;
+            } else {
+                if (g_stickLastWrittenDeadzone >= 0.0f &&
+                    fabsf(*deadzone - g_stickLastWrittenDeadzone) > 0.0005f) {
+                    g_stickAuthoredDeadzone = *deadzone;
+                    g_stickLastWrittenDeadzone = -1.0f;
+                }
+                if (g_stickLastWrittenExponent >= 0.0f &&
+                    fabsf(*exponent - g_stickLastWrittenExponent) > 0.0005f) {
+                    g_stickAuthoredExponent = *exponent;
+                    g_stickLastWrittenExponent = -1.0f;
+                }
+            }
+            if (g_stickAuthoredDeadzone < 0.0f) g_stickAuthoredDeadzone = 0.0f;
+            if (g_stickAuthoredDeadzone > 0.9f) g_stickAuthoredDeadzone = 0.9f;
+            if (g_stickAuthoredExponent < 0.1f) g_stickAuthoredExponent = 0.1f;
+            if (g_stickAuthoredExponent > 10.0f) g_stickAuthoredExponent = 10.0f;
+            float targetDeadzone = g_stickAuthoredDeadzone *
+                ((float)g_settings.stickDeadzonePercent / 100.0f);
+            if (targetDeadzone > 0.85f) targetDeadzone = 0.85f;
+            if (targetDeadzone < 0.0f) targetDeadzone = 0.0f;
+            float targetExponent = g_stickAuthoredExponent *
+                ((float)g_settings.stickResponsePercent / 100.0f);
+            if (targetExponent < 0.25f) targetExponent = 0.25f;
+            if (targetExponent > 8.0f) targetExponent = 8.0f;
+            if (fabsf(*deadzone - targetDeadzone) > 0.0005f) {
+                *deadzone = targetDeadzone;
+            }
+            if (fabsf(*exponent - targetExponent) > 0.0005f) {
+                *exponent = targetExponent;
+            }
+            g_stickLastWrittenDeadzone = targetDeadzone;
+            g_stickLastWrittenExponent = targetExponent;
+            if (!g_stickLogged ||
+                fabsf(targetDeadzone - g_stickLoggedDeadzone) > 0.0005f ||
+                fabsf(targetExponent - g_stickLoggedExponent) > 0.0005f) {
+                g_stickLogged = true;
+                g_stickLoggedDeadzone = targetDeadzone;
+                g_stickLoggedExponent = targetExponent;
+                Log(EE_LEVEL_INFO, "input: stick deadzone %.3f -> %.3f (%d%%), "
+                    "response exponent %.2f -> %.2f (%d%%)",
+                    g_stickAuthoredDeadzone, targetDeadzone,
+                    g_settings.stickDeadzonePercent,
+                    g_stickAuthoredExponent, targetExponent,
+                    g_settings.stickResponsePercent);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_stickTrackedInput = NULL;
+        }
     }
     InterlockedExchange(&g_uiStateBits, bits);
 }

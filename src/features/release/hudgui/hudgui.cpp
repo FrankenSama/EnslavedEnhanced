@@ -521,6 +521,10 @@ struct InputValues {
     int rawMouseInput;
     int rawMouseSensitivity;
     int rawMouseAcceleration;
+    int rawMouseInvertX;
+    int rawMouseInvertY;
+    int stickDeadzonePercent;
+    int stickResponsePercent;
 };
 
 InputValues g_inputValues;
@@ -544,6 +548,18 @@ void LoadInputValues() {
         GetPrivateProfileIntA("Controls", "RawMouseAcceleration", 0, ini);
     if (g_inputValues.rawMouseAcceleration < 0) g_inputValues.rawMouseAcceleration = 0;
     if (g_inputValues.rawMouseAcceleration > 100) g_inputValues.rawMouseAcceleration = 100;
+    g_inputValues.rawMouseInvertX =
+        GetPrivateProfileIntA("Controls", "RawMouseInvertX", 0, ini) != 0 ? 1 : 0;
+    g_inputValues.rawMouseInvertY =
+        GetPrivateProfileIntA("Controls", "RawMouseInvertY", 0, ini) != 0 ? 1 : 0;
+    g_inputValues.stickDeadzonePercent =
+        GetPrivateProfileIntA("Controls", "StickDeadzonePercent", 100, ini);
+    if (g_inputValues.stickDeadzonePercent < 0) g_inputValues.stickDeadzonePercent = 0;
+    if (g_inputValues.stickDeadzonePercent > 300) g_inputValues.stickDeadzonePercent = 300;
+    g_inputValues.stickResponsePercent =
+        GetPrivateProfileIntA("Controls", "StickResponsePercent", 100, ini);
+    if (g_inputValues.stickResponsePercent < 50) g_inputValues.stickResponsePercent = 50;
+    if (g_inputValues.stickResponsePercent > 200) g_inputValues.stickResponsePercent = 200;
     g_inputWritten = g_inputValues;
 }
 
@@ -590,6 +606,24 @@ bool FlushInputValues(bool force) {
     if (g_inputValues.rawMouseAcceleration != g_inputWritten.rawMouseAcceleration) {
         ok &= WriteIniInt("Controls", "RawMouseAcceleration",
                           g_inputValues.rawMouseAcceleration, g_inputIniPath,
+                          "input.ini");
+    }
+    if (g_inputValues.rawMouseInvertX != g_inputWritten.rawMouseInvertX) {
+        ok &= WriteIniInt("Controls", "RawMouseInvertX",
+                          g_inputValues.rawMouseInvertX, g_inputIniPath, "input.ini");
+    }
+    if (g_inputValues.rawMouseInvertY != g_inputWritten.rawMouseInvertY) {
+        ok &= WriteIniInt("Controls", "RawMouseInvertY",
+                          g_inputValues.rawMouseInvertY, g_inputIniPath, "input.ini");
+    }
+    if (g_inputValues.stickDeadzonePercent != g_inputWritten.stickDeadzonePercent) {
+        ok &= WriteIniInt("Controls", "StickDeadzonePercent",
+                          g_inputValues.stickDeadzonePercent, g_inputIniPath,
+                          "input.ini");
+    }
+    if (g_inputValues.stickResponsePercent != g_inputWritten.stickResponsePercent) {
+        ok &= WriteIniInt("Controls", "StickResponsePercent",
+                          g_inputValues.stickResponsePercent, g_inputIniPath,
                           "input.ini");
     }
     g_inputFlushFailed = !ok;
@@ -2763,6 +2797,29 @@ void DrawControlsPage() {
             "game's own Mouse Sensitivity slider still scales it. Acceleration "
             "0% is linear (no acceleration). Aiming, menus, Photo Mode and "
             "cutscenes keep the stock mouse."));
+    bool rawInvertX = g_inputValues.rawMouseInvertX != 0;
+    if (RowCheckbox(Tr("Invert raw mouse X"), &rawInvertX, "live")) {
+        g_inputValues.rawMouseInvertX = rawInvertX ? 1 : 0;
+    }
+    bool rawInvertY = g_inputValues.rawMouseInvertY != 0;
+    if (RowCheckbox(Tr("Invert raw mouse Y"), &rawInvertY, "live")) {
+        g_inputValues.rawMouseInvertY = rawInvertY ? 1 : 0;
+    }
+    Hint(Tr("Raw mouse follows the game's own Invert X/Y toggles; these flip "
+            "the raw mouse axes only, so mouse and gamepad can use different "
+            "directions (both set = raw mouse back to normal, gamepad inverted)."));
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+
+    SectionHeader(Tr("Sticks"));
+    RowSliderInt(Tr("Stick deadzone %"), &g_inputValues.stickDeadzonePercent,
+                 0, 300, "%d%%", "live");
+    RowSliderInt(Tr("Stick response %"), &g_inputValues.stickResponsePercent,
+                 50, 200, "%d%%", "live");
+    Hint(Tr("Scales the game's shared stick deadzone and response curve: 100% "
+            "is the authored feel (deadzone 0.2, exponent 2.0). Deadzone 0% "
+            "removes the centre deadzone; lower response % reacts sooner to "
+            "small deflections, higher gives finer control near the centre. "
+            "The game applies one shared deadzone and curve to both sticks."));
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
@@ -2886,7 +2943,9 @@ void DrawMainPanel() {
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
     float winW = 820.0f * s;
-    float winH = 540.0f * s;
+    /* The Controls page carries mouse-in-menus, raw mouse and stick tuning;
+       give it a taller panel so nothing is clipped (other tabs keep 540). */
+    float winH = ((activeCategory == 3) ? 820.0f : 540.0f) * s;
     const float margin = 12.0f * s;
     if (winW > display.x - margin * 2.0f) {
         winW = display.x - margin * 2.0f;
