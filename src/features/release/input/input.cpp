@@ -710,6 +710,12 @@ volatile LONG g_rawInvertY = 0;
 volatile LONG g_rawPlayerSensBits = 0;
 volatile LONG g_rawYawLogs = 0;
 volatile LONG g_rawPitchLogs = 0;
+/* GetTickCount of the last camera hook call. Raw mode only hides the stock
+   mouse X/Y while the hooked MKCam_Chase camera path is actually running, so
+   a different camera (where our detours never run) falls back to stock mouse
+   look instead of leaving the mouse dead. */
+volatile LONG g_rawCamTick = 0;
+volatile LONG g_rawStateLogged = -1;   /* 0 paused, 1 active (diagnostic) */
 
 /* Authored stick deadzone / response exponent and the last values we applied
    (Wave 3, F-357). One shared pair drives both sticks in NTInput.NormaliseInput. */
@@ -759,6 +765,7 @@ RawGetCurvePosFn g_realRawGetCurvePos = NULL;
 
 float __fastcall RawGetTweakYawDetour(void* self, void* edx, float dt,
                                       float stickInput, float previousYaw) {
+    InterlockedExchange(&g_rawCamTick, (LONG)GetTickCount());
     const float result = g_realRawGetTweakYaw ?
         g_realRawGetTweakYaw(self, edx, dt, stickInput, previousYaw) : previousYaw;
     if (InterlockedCompareExchange(&g_rawInputEnabled, 0, 0) == 0) {
@@ -785,6 +792,7 @@ float __fastcall RawGetTweakYawDetour(void* self, void* edx, float dt,
 
 float __fastcall RawGetCurvePosDetour(void* self, void* edx, float stickInput,
                                       float oldCurvePosition, float dt) {
+    InterlockedExchange(&g_rawCamTick, (LONG)GetTickCount());
     float result = g_realRawGetCurvePos ?
         g_realRawGetCurvePos(self, edx, stickInput, oldCurvePosition, dt) :
         oldCurvePosition;
@@ -2242,11 +2250,21 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     const bool foreground = (bits & EE_INPUT_UI_FOREGROUND) != 0;
     const LONG rawBlockBits = EE_INPUT_UI_RENDER_CURSOR | EE_INPUT_UI_CINEMATIC |
         EE_INPUT_UI_DEBUG_MODE1 | EE_INPUT_UI_DEBUG_MODE2;
+    const LONG rawCamTick = InterlockedCompareExchange(&g_rawCamTick, 0, 0);
+    const bool rawCamLive = rawCamTick != 0 &&
+        (LONG)((LONG)now - rawCamTick) < 750;
+    const bool rawHooksReady =
+        InterlockedCompareExchange(&g_rawHookInstalled, 0, 0) != 0;
     const bool rawAllowed = g_settings.rawMouseInput && !g_photoActive &&
         g_blockMask == 0 && foreground && (bits & rawBlockBits) == 0 &&
-        !aimingNow &&
-        InterlockedCompareExchange(&g_rawHookInstalled, 0, 0) != 0;
+        !aimingNow && rawHooksReady && rawCamLive;
     InterlockedExchange(&g_rawAllowed, rawAllowed ? 1 : 0);
+    if (g_settings.rawMouseInput && rawHooksReady &&
+        InterlockedExchange(&g_rawStateLogged, rawAllowed ? 1 : 0) !=
+            (rawAllowed ? 1 : 0)) {
+        Log(EE_LEVEL_INFO, "input: raw mouse camera %s",
+            rawAllowed ? "active" : "paused (stock mouse)");
+    }
     if (!rawAllowed) {
         InterlockedExchange(&g_rawDx, 0);
         InterlockedExchange(&g_rawDy, 0);
