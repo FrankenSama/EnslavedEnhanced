@@ -83,6 +83,7 @@ std::string g_visualsIniPath;
 std::string g_framecapIniPath;
 std::string g_inputIniPath;
 std::string g_photoIniPath;
+std::string g_audioIniPath;
 std::string g_logFolder;
 std::string g_logPath;
 ImFont* g_fontPhoto = NULL;
@@ -673,6 +674,86 @@ bool FlushPhotoValues(bool force) {
     if (ok) {
         g_photoWritten = g_photoValues;
         ApplyPhotoSettingsToHub();
+    }
+    return ok;
+}
+
+/* ---- audio accessibility values (plugins\audio.ini, [Audio]) --------------- */
+
+struct AudioValues {
+    int master;
+    int sfx;
+    int music;
+    int mono;
+};
+
+AudioValues g_audioValues;
+AudioValues g_audioWritten;
+
+const char* kAudioIniDefaults =
+    "; Enslaved Enhanced - audio accessibility settings\r\n"
+    "[Audio]\r\n"
+    "; 1 = apply the settings below; 0 restores stock behaviour.\r\n"
+    "Enabled=1\r\n"
+    "; 0-100. Master is a linear gain on the final mixed output.\r\n"
+    "Master=100\r\n"
+    "; 0-100. Effects volume (Wwise user_SFX_volume; dialogue/voice follows this bus).\r\n"
+    "Sfx=100\r\n"
+    "; 0-100. Music volume (Wwise user_MUSIC_volume).\r\n"
+    "Music=100\r\n"
+    "; 1 = fold all output channels to mono on every channel. 0 = pass through.\r\n"
+    "MonoDownmix=0\r\n";
+
+void LoadAudioValues() {
+    const char* ini = g_audioIniPath.empty() ? NULL : g_audioIniPath.c_str();
+    g_audioValues.master = GetPrivateProfileIntA("Audio", "Master", 100, ini);
+    if (g_audioValues.master < 0) g_audioValues.master = 0;
+    if (g_audioValues.master > 100) g_audioValues.master = 100;
+    g_audioValues.sfx = GetPrivateProfileIntA("Audio", "Sfx", 100, ini);
+    if (g_audioValues.sfx < 0) g_audioValues.sfx = 0;
+    if (g_audioValues.sfx > 100) g_audioValues.sfx = 100;
+    g_audioValues.music = GetPrivateProfileIntA("Audio", "Music", 100, ini);
+    if (g_audioValues.music < 0) g_audioValues.music = 0;
+    if (g_audioValues.music > 100) g_audioValues.music = 100;
+    g_audioValues.mono = GetPrivateProfileIntA("Audio", "MonoDownmix", 0, ini) != 0 ? 1 : 0;
+    g_audioWritten = g_audioValues;
+}
+
+DWORD g_lastAudioFlush = 0;
+bool g_audioFlushFailed = false;
+
+bool FlushAudioValues(bool force) {
+    if (memcmp(&g_audioValues, &g_audioWritten, sizeof(g_audioValues)) == 0) {
+        return true;
+    }
+    const DWORD now = GetTickCount();
+    if (!force && now - g_lastAudioFlush < 120) {
+        return false;
+    }
+    if (force && g_audioFlushFailed && now - g_lastAudioFlush < 1000) {
+        return false;
+    }
+    g_lastAudioFlush = now;
+    bool ok = true;
+    if (g_audioValues.master != g_audioWritten.master) {
+        ok &= WriteIniInt("Audio", "Master", g_audioValues.master,
+                          g_audioIniPath, "audio.ini");
+    }
+    if (g_audioValues.sfx != g_audioWritten.sfx) {
+        ok &= WriteIniInt("Audio", "Sfx", g_audioValues.sfx,
+                          g_audioIniPath, "audio.ini");
+    }
+    if (g_audioValues.music != g_audioWritten.music) {
+        ok &= WriteIniInt("Audio", "Music", g_audioValues.music,
+                          g_audioIniPath, "audio.ini");
+    }
+    if (g_audioValues.mono != g_audioWritten.mono) {
+        ok &= WriteIniInt("Audio", "MonoDownmix", g_audioValues.mono,
+                          g_audioIniPath, "audio.ini");
+    }
+    g_audioFlushFailed = !ok;
+    if (ok) {
+        g_audioWritten = g_audioValues;
     }
     return ok;
 }
@@ -2632,13 +2713,41 @@ void DrawPhotoPage() {
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
+void DrawAudioPage() {
+    const float s = g_uiScale;
+    SectionHeader(Tr("Volume"));
+    RowSliderInt(Tr("Master volume %"), &g_audioValues.master, 0, 100, "%d%%",
+                 "live");
+    RowSliderInt(Tr("Effects volume %"), &g_audioValues.sfx, 0, 100, "%d%%",
+                 "live");
+    RowSliderInt(Tr("Music volume %"), &g_audioValues.music, 0, 100, "%d%%",
+                 "live");
+    Hint(Tr("100% leaves the game's own Audio Options in control. Lower values "
+            "scale the Wwise Effects and Music buses and movie volume; saved in "
+            "audio.ini."));
+    Hint(Tr("Dialogue and voice follow the Effects volume in this game - there "
+            "is no separate voice bus."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Mono downmix"));
+    bool mono = g_audioValues.mono != 0;
+    if (RowCheckbox(Tr("Mono downmix"), &mono, "live")) {
+        g_audioValues.mono = mono ? 1 : 0;
+    }
+    Hint(Tr("Folds every output channel into one mono signal on all channels, "
+            "for single-sided hearing or mono speakers. Applied at the "
+            "DirectSound output buffer in audio.asi; off leaves the mix as "
+            "authored."));
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+}
+
 void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
     const char* const categories[] = { Tr("HUD"), Tr("Display"),
                                        Tr("Visuals"), Tr("Controls"),
-                                       Tr("Photo"), Tr("Panel") };
+                                       Tr("Audio"), Tr("Photo"), Tr("Panel") };
     const int categoryCount =
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
@@ -2911,6 +3020,9 @@ void DrawMainPanel() {
                 DrawControlsPage();
                 break;
             case 4:
+                DrawAudioPage();
+                break;
+            case 5:
                 DrawPhotoPage();
                 break;
             default:
@@ -2965,6 +3077,7 @@ void DrawPanel() {
     FlushFrameValues(!g_open);
     FlushInputValues(!g_open);
     FlushPhotoValues(!g_open);
+    FlushAudioValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -3037,6 +3150,7 @@ void ApplyPanelOpen(bool open) {
         FlushFrameValues(true);
         FlushInputValues(true);
         FlushPhotoValues(true);
+        FlushAudioValues(true);
     }
     g_open = open;
     SetPanelInputBlock(open);
@@ -5145,6 +5259,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         if (g_frameFlushFailed) FlushFrameValues(true);
         if (g_inputFlushFailed) FlushInputValues(true);
         if (g_photoFlushFailed) FlushPhotoValues(true);
+        if (g_audioFlushFailed) FlushAudioValues(true);
         bool padCombo = false;
         if (foreground) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
@@ -5300,6 +5415,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         FlushFrameValues(true);
         FlushInputValues(true);
         FlushPhotoValues(true);
+        FlushAudioValues(true);
         SetCursorVisible(true);
     }
     ImVec2 menuCursorPos(0.0f, 0.0f);
@@ -5545,6 +5661,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_framecapIniPath = directory.empty() ? std::string() : directory + "\\framecap.ini";
     g_inputIniPath = directory.empty() ? std::string() : directory + "\\input.ini";
     g_photoIniPath = directory.empty() ? std::string() : directory + "\\photo.ini";
+    g_audioIniPath = directory.empty() ? std::string() : directory + "\\audio.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
         g_logFolder = (slash == std::string::npos) ? directory
@@ -5565,7 +5682,19 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             CloseHandle(file);
         }
     }
+    if (!g_audioIniPath.empty() &&
+        GetFileAttributesA(g_audioIniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE file = CreateFileA(g_audioIniPath.c_str(), GENERIC_WRITE, 0, NULL,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, kAudioIniDefaults, (DWORD)strlen(kAudioIniDefaults),
+                      &written, NULL);
+            CloseHandle(file);
+        }
+    }
     LoadPhotoValues();
+    LoadAudioValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 
