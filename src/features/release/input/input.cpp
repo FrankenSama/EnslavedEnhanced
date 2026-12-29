@@ -1422,11 +1422,76 @@ int g_kbmMapToken[kKbmTokenCount];       /* physical token -> emitted token */
 bool g_kbmSwallowToken[kKbmTokenCount];
 void KbmInjectToken(int target, bool down);
 void KbmReleaseInjectedKeys();
+/* Track canonical keys/buttons injected down for each physical token so a
+   key-up can never be lost when the remap context ends or the map changes.
+   Values are target token index + 1 (0 = nothing injected down), so the
+   zero-initialised array needs no initialisation. State shared with the
+   low-level hook thread is protected by g_kbmInjectLock. The hook thread is
+   the only thread that calls keybd_event/mouse_event (including releases
+   queued by other threads, see KbmDrainInjectedReleases): concurrent
+   injection from the game/render thread while the hook thread is busy with a
+   real key repeat can deadlock the input path. */
+SRWLOCK g_kbmInjectLock = SRWLOCK_INIT;
+LONG g_kbmSentTargetPlus1[kKbmTokenCount];
+/* Physical key state seen by the low-level hook (non-injected events only). */
+volatile LONG g_kbmPhysDown[kKbmTokenCount];
+/* Camera keys physically held when Photo Mode started: their auto-repeat
+   keydowns and their final key-up are swallowed until release, so a key held
+   from gameplay/combat (W/A/S/D, arrows, Q/E, Shift, F) cannot leak into the
+   debug camera and make it fly on its own. A fresh press in Photo Mode works
+   normally. */
+volatile LONG g_photoKeyLatch[kKbmTokenCount];
+volatile LONG g_kbmContextActive = 0;
+/* Cross-thread key-up injection queue. keybd_event/mouse_event wait for the
+   low-level hook thread to process the injected event; calling them from the
+   game/render thread while that hook thread is busy with a real key repeat
+   (combat movement, auto-repeat) can deadlock. Other threads therefore only
+   enqueue release tokens under g_kbmInjectLock and wake the hook thread with
+   kKbmDrainMessage; the hook thread injects the releases itself. */
+const int kKbmInjectQueueMax = 1024;
+int g_kbmInjectQueue[kKbmInjectQueueMax];
+int g_kbmInjectQueueCount = 0;   /* protected by g_kbmInjectLock */
+volatile LONG g_kbmDrainActive = 0;
+DWORD g_kbmHookThreadId = 0;
+const UINT kKbmDrainMessage = WM_APP + 0x4B;
+bool KbmInjectionsPending() {
+    AcquireSRWLockExclusive(&g_kbmInjectLock);
+    const bool pending = g_kbmInjectQueueCount > 0 || g_kbmDrainActive != 0;
+    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+    return pending;
+}
+void KbmPostDrainRequest() {
+    const DWORD tid = g_kbmHookThreadId;
+    if (tid) {
+        PostThreadMessageW(tid, kKbmDrainMessage, 0, 0);
+    }
+}
+void KbmQueueInjectUpLocked(int token) {
+    if (token >= 0 && g_kbmInjectQueueCount < kKbmInjectQueueMax) {
+        g_kbmInjectQueue[g_kbmInjectQueueCount++] = token;
+    }
+}
+bool PhotoCameraKeyVk(int vk) {
+    switch (vk) {
+    case 'W': case 'A': case 'S': case 'D': case 'Q': case 'E': case 'F':
+    case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+    case VK_LSHIFT: case VK_RSHIFT:
+        return true;
+    default:
+        return false;
+    }
+}
 int g_kbmActiveCount = 0;
 char g_kbmRemapLogged[512] = { 0 };
 
 void RebuildKbmRemap() {
+    /* Context must be off while re-snapshotting and while the map arrays are
+       rewritten: the hook re-checks the context inside the lock, so it will
+       pass physical events through instead of injecting against a half-built
+       map. UpdateUiStateCache re-evaluates the context right after. */
+    InterlockedExchange(&g_kbmContextActive, 0);
     KbmReleaseInjectedKeys();
+    AcquireSRWLockExclusive(&g_kbmInjectLock);
     for (int i = 0; i < kKbmTokenCount; ++i) {
         g_kbmMapToken[i] = -1;
         g_kbmSwallowToken[i] = false;
@@ -1491,6 +1556,7 @@ void RebuildKbmRemap() {
         if (used >= sizeof(summary) - 1) break;
     }
     g_kbmActiveCount = active;
+    ReleaseSRWLockExclusive(&g_kbmInjectLock);
     if (strcmp(summary, g_kbmRemapLogged) != 0) {
         strncpy_s(g_kbmRemapLogged, sizeof(g_kbmRemapLogged), summary,
                   _TRUNCATE);
@@ -1584,17 +1650,9 @@ bool KbmVkIsExtended(int vk) {
    - physical original keys of overridden actions are swallowed.
    Menus, prompts, the F10 panel and Photo Mode therefore keep stock input. */
 const ULONG_PTR kKbmInjectMagic = 0x45454B42;   /* 'EEKB' */
-volatile LONG g_kbmContextActive = 0;
 volatile LONG g_kbmHooksReady = 0;
 HHOOK g_kbmKbHook = NULL;
 HHOOK g_kbmMouseHook = NULL;
-
-/* Track canonical keys/buttons injected down for each physical token so a
-   key-up can never be lost when the remap context ends or the map changes.
-   Values are target token index + 1 (0 = nothing injected down), so the
-   zero-initialised array needs no initialisation. */
-SRWLOCK g_kbmInjectLock = SRWLOCK_INIT;
-LONG g_kbmSentTargetPlus1[kKbmTokenCount];
 
 void KbmReleaseInjectedKeys() {
     AcquireSRWLockExclusive(&g_kbmInjectLock);
@@ -1602,10 +1660,11 @@ void KbmReleaseInjectedKeys() {
         const LONG v = g_kbmSentTargetPlus1[i];
         if (v > 0) {
             g_kbmSentTargetPlus1[i] = 0;
-            KbmInjectToken((int)(v - 1), false);
+            KbmQueueInjectUpLocked((int)(v - 1));
         }
     }
     ReleaseSRWLockExclusive(&g_kbmInjectLock);
+    KbmPostDrainRequest();
 }
 
 void KbmInjectToken(int target, bool down) {
@@ -1635,6 +1694,30 @@ void KbmInjectToken(int target, bool down) {
         DWORD flags = down ? 0 : KEYEVENTF_KEYUP;
         if (KbmVkIsExtended(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
         keybd_event((BYTE)vk, (BYTE)scan, flags, kKbmInjectMagic);
+    }
+}
+
+/* Runs on the low-level hook thread only: drains queued key-up requests from
+   the game/render threads (see kKbmDrainMessage). */
+void KbmDrainInjectedReleases() {
+    int local[kKbmInjectQueueMax];
+    int count = 0;
+    AcquireSRWLockExclusive(&g_kbmInjectLock);
+    count = g_kbmInjectQueueCount;
+    if (count > kKbmInjectQueueMax) count = kKbmInjectQueueMax;
+    for (int i = 0; i < count; ++i) {
+        local[i] = g_kbmInjectQueue[i];
+    }
+    g_kbmInjectQueueCount = 0;
+    if (count > 0) {
+        InterlockedExchange(&g_kbmDrainActive, 1);
+    }
+    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+    for (int i = 0; i < count; ++i) {
+        KbmInjectToken(local[i], false);
+    }
+    if (count > 0) {
+        InterlockedExchange(&g_kbmDrainActive, 0);
     }
 }
 
@@ -1670,31 +1753,46 @@ LRESULT CALLBACK KbmLowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
             if (token >= 0) {
                 const bool down =
                     (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-                const bool active =
-                    InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0;
-                const int target = active ? g_kbmMapToken[token] : -1;
-                if (target >= 0 || (active && g_kbmSwallowToken[token])) {
-                    AcquireSRWLockExclusive(&g_kbmInjectLock);
-                    if (target >= 0) {
-                        const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
-                        const int sent = (sentPlus1 > 0)
-                            ? (int)(sentPlus1 - 1) : -1;
-                        if (down) {
-                            if (sent >= 0 && sent != target) {
-                                KbmInjectToken(sent, false);
-                            }
-                            KbmInjectToken(target, true);
-                            g_kbmSentTargetPlus1[token] = target + 1;
-                        } else {
-                            if (sent >= 0) {
-                                KbmInjectToken(sent, false);
+                bool swallow = false;
+                AcquireSRWLockExclusive(&g_kbmInjectLock);
+                InterlockedExchange(&g_kbmPhysDown[token], down ? 1 : 0);
+                if (InterlockedCompareExchange(&g_photoKeyLatch[token], 0, 0) != 0) {
+                    /* Held from before Photo Mode: swallow repeats and the
+                       final key-up until the key has been released once. */
+                    if (!down) {
+                        InterlockedExchange(&g_photoKeyLatch[token], 0);
+                    }
+                    swallow = true;
+                } else if (InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
+                    /* Re-check the context under the lock: Photo Mode / a
+                       profile rebuild may have turned it off while this event
+                       was on its way to the hook. */
+                    const int target = g_kbmMapToken[token];
+                    if (target >= 0 || g_kbmSwallowToken[token]) {
+                        swallow = true;
+                        if (target >= 0) {
+                            const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
+                            const int sent = (sentPlus1 > 0)
+                                ? (int)(sentPlus1 - 1) : -1;
+                            if (down) {
+                                if (sent >= 0 && sent != target) {
+                                    KbmInjectToken(sent, false);
+                                }
+                                KbmInjectToken(target, true);
+                                g_kbmSentTargetPlus1[token] = target + 1;
                             } else {
-                                KbmInjectToken(target, false);
+                                if (sent >= 0) {
+                                    KbmInjectToken(sent, false);
+                                } else {
+                                    KbmInjectToken(target, false);
+                                }
+                                g_kbmSentTargetPlus1[token] = 0;
                             }
-                            g_kbmSentTargetPlus1[token] = 0;
                         }
                     }
-                    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+                }
+                ReleaseSRWLockExclusive(&g_kbmInjectLock);
+                if (swallow) {
                     return 1;
                 }
             }
@@ -1711,31 +1809,35 @@ LRESULT CALLBACK KbmLowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam) {
                 KbmTokenForMouseMessage((UINT)wParam, (WORD)HIWORD(ms->mouseData));
             if (token >= 0) {
                 const bool down = KbmMouseMessageIsDown((UINT)wParam);
-                const bool active =
-                    InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0;
-                const int target = active ? g_kbmMapToken[token] : -1;
-                if (target >= 0 || (active && g_kbmSwallowToken[token])) {
-                    AcquireSRWLockExclusive(&g_kbmInjectLock);
-                    if (target >= 0) {
-                        const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
-                        const int sent = (sentPlus1 > 0)
-                            ? (int)(sentPlus1 - 1) : -1;
-                        if (down) {
-                            if (sent >= 0 && sent != target) {
-                                KbmInjectToken(sent, false);
-                            }
-                            KbmInjectToken(target, true);
-                            g_kbmSentTargetPlus1[token] = target + 1;
-                        } else {
-                            if (sent >= 0) {
-                                KbmInjectToken(sent, false);
+                bool swallow = false;
+                AcquireSRWLockExclusive(&g_kbmInjectLock);
+                if (InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
+                    const int target = g_kbmMapToken[token];
+                    if (target >= 0 || g_kbmSwallowToken[token]) {
+                        swallow = true;
+                        if (target >= 0) {
+                            const LONG sentPlus1 = g_kbmSentTargetPlus1[token];
+                            const int sent = (sentPlus1 > 0)
+                                ? (int)(sentPlus1 - 1) : -1;
+                            if (down) {
+                                if (sent >= 0 && sent != target) {
+                                    KbmInjectToken(sent, false);
+                                }
+                                KbmInjectToken(target, true);
+                                g_kbmSentTargetPlus1[token] = target + 1;
                             } else {
-                                KbmInjectToken(target, false);
+                                if (sent >= 0) {
+                                    KbmInjectToken(sent, false);
+                                } else {
+                                    KbmInjectToken(target, false);
+                                }
+                                g_kbmSentTargetPlus1[token] = 0;
                             }
-                            g_kbmSentTargetPlus1[token] = 0;
                         }
                     }
-                    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+                }
+                ReleaseSRWLockExclusive(&g_kbmInjectLock);
+                if (swallow) {
                     return 1;
                 }
             }
@@ -1745,6 +1847,7 @@ LRESULT CALLBACK KbmLowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam) {
 }
 
 DWORD WINAPI KbmLowLevelHookThread(LPVOID) {
+    g_kbmHookThreadId = GetCurrentThreadId();
     HMODULE self = NULL;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1761,8 +1864,13 @@ DWORD WINAPI KbmLowLevelHookThread(LPVOID) {
         Log(EE_LEVEL_WARN, "input: kbm low-level hooks failed (keyboard %p, "
             "mouse %p)", (void*)g_kbmKbHook, (void*)g_kbmMouseHook);
     }
+    KbmDrainInjectedReleases();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == kKbmDrainMessage) {
+            KbmDrainInjectedReleases();
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -2839,6 +2947,11 @@ DWORD g_photoPadNextTick = 0;
 DWORD g_photoPadRollNextTick = 0;
 bool g_photoPadWasActive = false;
 DWORD g_photoVerticalTick = 0;
+/* Set on Photo Mode entry: a pad stick/trigger already deflected when the
+   photo was taken is neutralised until it has returned to rest once, so
+   gameplay/combat stick input (or a held trigger) cannot drive the debug
+   camera the moment Photo Mode starts. */
+volatile LONG g_photoPadLatch = 0;
 bool g_debugInjectRequested = false;
 DWORD g_debugInjectStart = 0;
 int g_debugInjectChords = 1;
@@ -3759,6 +3872,12 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
     if (mode != 0 || g_photoEnterTried) {
         return false;
     }
+    /* Wait for the hook thread to finish releasing the canonical keys and
+       clearing the held camera keys captured on entry, so the fresh debug
+       camera input cannot pick them up as still down on its first poll. */
+    if (KbmInjectionsPending()) {
+        return false;
+    }
     g_photoEnterTried = true;
     const char* reason = "unknown";
     if (TryDirectDebugCameraEnter(&reason)) {
@@ -3842,15 +3961,41 @@ void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
     if (realButtons & XINPUT_GAMEPAD_Y) {
         buttons |= XINPUT_GAMEPAD_B;   /* UUU-style Y = speed boost */
     }
-    int vertical = 0;
-    if (pad->bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
-        vertical = -1;                          /* LT = down */
+    bool padLatched = false;
+    if (InterlockedCompareExchange(&g_photoPadLatch, 0, 0) != 0) {
+        const int lx = pad->sThumbLX < 0 ? -pad->sThumbLX : pad->sThumbLX;
+        const int ly = pad->sThumbLY < 0 ? -pad->sThumbLY : pad->sThumbLY;
+        const int rx = pad->sThumbRX < 0 ? -pad->sThumbRX : pad->sThumbRX;
+        const int ry = pad->sThumbRY < 0 ? -pad->sThumbRY : pad->sThumbRY;
+        const bool neutral = lx <= 10000 && ly <= 10000 &&
+                             rx <= 7500 && ry <= 7500 &&
+                             pad->bLeftTrigger <= XINPUT_GAMEPAD_TRIGGER_THRESHOLD &&
+                             pad->bRightTrigger <= XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+        if (neutral) {
+            InterlockedExchange(&g_photoPadLatch, 0);
+        } else {
+            padLatched = true;
+        }
     }
-    if (pad->bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
-        vertical = 1;                           /* RT = up */
+    int vertical = 0;
+    if (!padLatched) {
+        if (pad->bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+            vertical = -1;                          /* LT = down */
+        }
+        if (pad->bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+            vertical = 1;                           /* RT = up */
+        }
     }
     pad->bLeftTrigger = 0;
     pad->bRightTrigger = 0;
+    if (padLatched) {
+        /* Held from before Photo Mode: do not let the debug camera fly.
+           Keyboard mirroring below still applies (including fresh keys). */
+        pad->sThumbLX = 0;
+        pad->sThumbLY = 0;
+        pad->sThumbRX = 0;
+        pad->sThumbRY = 0;
+    }
     bool boost = (realButtons & XINPUT_GAMEPAD_Y) != 0;
     if (GameIsForeground()) {
         const bool kW = (GetAsyncKeyState('W') & 0x8000) != 0;
@@ -4717,15 +4862,46 @@ extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetGameplayFov(void) 
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEInputPhotoSetActive(int active) {
-    InterlockedExchange(&g_photoActive, active ? 1 : 0);
-    if (active) {
-        /* Leaving gameplay for Photo Mode ends the KBM remap context at once:
-           release any canonical key the low-level remap injected down so a
-           remapped key held across the P press cannot leak into the debug
-           camera input or Photo Mode hotkeys. */
-        InterlockedExchange(&g_kbmContextActive, 0);
-        KbmReleaseInjectedKeys();
+    if (!active) {
+        InterlockedExchange(&g_photoActive, 0);
+        AcquireSRWLockExclusive(&g_kbmInjectLock);
+        for (int i = 0; i < kKbmTokenCount; ++i) {
+            InterlockedExchange(&g_photoKeyLatch[i], 0);
+        }
+        ReleaseSRWLockExclusive(&g_kbmInjectLock);
+        InterlockedExchange(&g_photoPadLatch, 0);
+        return;
     }
+    InterlockedExchange(&g_photoActive, 1);
+    /* Leaving gameplay for Photo Mode ends the KBM remap context at once.
+       Everything shared with the low-level hook is snapshotted under the
+       lock: the canonical keys the remap injected down are released, and
+       camera keys still physically held from gameplay/combat are latched so
+       the hook swallows their auto-repeat keydowns and final key-up until
+       they are released. All key-ups (injected remap targets plus the held
+       camera keys) are queued for the hook thread, which injects them; the
+       debug camera enter waits for that drain (KbmInjectionsPending). The
+       physical key-ups also clear the key state the game may already have
+       seen for neutral held keys (for example Q/E), so neither DirectInput
+       nor GetAsyncKeyState keeps reporting them as down in Photo Mode. */
+    AcquireSRWLockExclusive(&g_kbmInjectLock);
+    InterlockedExchange(&g_kbmContextActive, 0);
+    for (int i = 0; i < kKbmTokenCount; ++i) {
+        const LONG v = g_kbmSentTargetPlus1[i];
+        if (v > 0) {
+            g_kbmSentTargetPlus1[i] = 0;
+            KbmQueueInjectUpLocked((int)(v - 1));
+        }
+        if (g_kbmPhysDown[i] != 0 && PhotoCameraKeyVk(kKbmTokens[i].vk)) {
+            InterlockedExchange(&g_photoKeyLatch[i], 1);
+            KbmQueueInjectUpLocked(i);
+        } else {
+            InterlockedExchange(&g_photoKeyLatch[i], 0);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_kbmInjectLock);
+    KbmPostDrainRequest();
+    InterlockedExchange(&g_photoPadLatch, 1);
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEInputPhotoConfigure(
