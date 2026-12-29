@@ -105,11 +105,13 @@ typedef int (__cdecl *EEInputCaptureActiveFn)(void);
 typedef int (__cdecl *EEInputTakeCapturedInputFn)(char* out, int outSize);
 typedef int (__cdecl *EEInputGetKbmOriginalKeysFn)(int actionIndex, char* out,
                                                    int outSize);
+typedef int (__cdecl *EEInputWalkModeActiveFn)(void);
 EEInputBeginCaptureFn g_inputBeginCapture = NULL;
 EEInputCancelCaptureFn g_inputCancelCapture = NULL;
 EEInputCaptureActiveFn g_inputCaptureActive = NULL;
 EEInputTakeCapturedInputFn g_inputTakeCapturedInput = NULL;
 EEInputGetKbmOriginalKeysFn g_inputGetKbmOriginalKeys = NULL;
+EEInputWalkModeActiveFn g_inputWalkModeActive = NULL;
 EEInputTakePhotoWheelFn g_inputTakePhotoWheel = NULL;
 EEInputTakePhotoPadFovFn g_inputPhotoPadFov = NULL;
 EEInputTakePhotoPadPresetFn g_inputPhotoPadPreset = NULL;
@@ -536,6 +538,7 @@ struct InputValues {
     int rawMouseInvertY;
     int stickDeadzonePercent;
     int stickResponsePercent;
+    char toggleWalkKey[40];
 };
 
 InputValues g_inputValues;
@@ -571,6 +574,14 @@ void LoadInputValues() {
         GetPrivateProfileIntA("Controls", "StickResponsePercent", 100, ini);
     if (g_inputValues.stickResponsePercent < 50) g_inputValues.stickResponsePercent = 50;
     if (g_inputValues.stickResponsePercent > 200) g_inputValues.stickResponsePercent = 200;
+    g_inputValues.toggleWalkKey[0] = 0;
+    {
+        char buffer[40] = { 0 };
+        GetPrivateProfileStringA("Controls", "ToggleWalkKey", "", buffer,
+                                 sizeof(buffer), ini);
+        strncpy_s(g_inputValues.toggleWalkKey, sizeof(g_inputValues.toggleWalkKey),
+                  buffer, _TRUNCATE);
+    }
     g_inputWritten = g_inputValues;
 }
 
@@ -647,7 +658,7 @@ bool FlushInputValues(bool force) {
 
 /* ---- rebindable controls profile (input.ini [Bindings], Wave 3 F-358) ----- */
 const int kBindKbmCount = 19;
-const int kBindPadCount = 16;
+const int kBindPadCount = 15;
 const char* kBindKbmIds[kBindKbmCount] = {
     "MoveForward", "MoveBack", "MoveLeft", "MoveRight", "Jump", "Attack",
     "HeavyAttack", "Grab", "Block", "Aim", "Locator", "Distract", "Cloud",
@@ -655,12 +666,28 @@ const char* kBindKbmIds[kBindKbmCount] = {
 };
 const char* kBindPadIds[kBindPadCount] = {
     "Jump", "Grab", "Attack", "HeavyAttack", "Locator", "Distract", "Aim",
-    "Block", "Sprint", "Cloud", "Back", "Start", "DPadUp", "DPadDown",
+    "Block", "Cloud", "Back", "Start", "DPadUp", "DPadDown",
     "DPadLeft", "DPadRight"
 };
 const char* kBindPadDefaults[kBindPadCount] = {
+    "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "R3", "Back", "Start",
+    "DUp", "DDown", "DLeft", "DRight"
+};
+/* Valid gamepad tokens (a physical button may be assigned to any action;
+   L3 is still a valid source token even though the game has no sprint). */
+const char* kBindPadTokens[16] = {
     "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "L3", "R3", "Back", "Start",
     "DUp", "DDown", "DLeft", "DRight"
+};
+/* Popular PC keyboard/mouse preset (Steam guide "Keyboard/mouse controls"):
+   WASD movement, arrows D-pad, mouse look/attack, F heavy, E action, Shift
+   block, Space jump.  Entries that name one of the action's stock keys are
+   neutral (the hub keeps the action's original bindings). */
+const char* kKbmPresetEnhanced[kBindKbmCount] = {
+    "W", "S", "A", "D",
+    "SpaceBar", "LeftMouseButton", "F", "E", "LeftShift", "RightMouseButton",
+    "MiddleMouseButton", "Q", "Tab", "BackSpace", "Escape",
+    "Up", "Down", "Left", "Right"
 };
 struct BindingValues {
     char kbm[kBindKbmCount][40];
@@ -669,13 +696,27 @@ struct BindingValues {
 BindingValues g_bindValues;
 int g_bindCaptureRow = -1;
 int g_bindCaptureCol = -1;   /* 0 = keyboard/mouse, 1 = gamepad */
+bool g_walkCaptureActive = false;
 
 bool IsPadTokenValid(const char* token) {
     if (!token) return false;
-    for (int i = 0; i < kBindPadCount; ++i) {
-        if (strcmp(token, kBindPadDefaults[i]) == 0) return true;
+    for (int i = 0; i < 16; ++i) {
+        if (strcmp(token, kBindPadTokens[i]) == 0) return true;
     }
     return false;
+}
+
+bool WriteWalkToggleKey(const char* token) {
+    if (!WriteIniValue("Controls", "ToggleWalkKey", token ? token : "",
+                       g_inputIniPath, "input.ini")) {
+        return false;
+    }
+    strncpy_s(g_inputValues.toggleWalkKey, sizeof(g_inputValues.toggleWalkKey),
+              token ? token : "", _TRUNCATE);
+    strncpy_s(g_inputWritten.toggleWalkKey, sizeof(g_inputWritten.toggleWalkKey),
+              token ? token : "", _TRUNCATE);
+    ReloadInputHub();
+    return true;
 }
 
 void LoadBindingValues() {
@@ -713,6 +754,7 @@ bool WriteKbmBinding(int index, const char* token) {
     char key[64];
     _snprintf_s(key, sizeof(key), _TRUNCATE, "Kbm_%s", kBindKbmIds[index]);
     if (!WriteIniValue("Bindings", key, token, g_inputIniPath, "input.ini")) {
+        Log(EE_LEVEL_WARN, "hudgui: kbm write failed for %s", key);
         return false;
     }
     strncpy_s(g_bindValues.kbm[index], 40, token, _TRUNCATE);
@@ -813,12 +855,12 @@ void ApplyCapturedBinding(const char* token) {
     bool changed = false;
     /* Row table is declared in DrawControlsPage; share it through a local copy
        of the mapping below (kbm/pad index pairs). */
-    static const int kRowKbm[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-                                     -1, 13, 14, 15, 16, 17, 18 };
-    static const int kRowPad[20] = { -1, -1, -1, -1, 0, 2, 3, 1, 7, 6, 4, 5, 9,
-                                     8, 10, 11, 12, 13, 14, 15 };
+    static const int kRowKbm[19] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                                     13, 14, 15, 16, 17, 18 };
+    static const int kRowPad[19] = { -1, -1, -1, -1, 0, 2, 3, 1, 7, 6, 4, 5, 8,
+                                     9, 10, 11, 12, 13, 14 };
     const int row = g_bindCaptureRow;
-    if (row < 0 || row >= 20) return;
+    if (row < 0 || row >= 19) return;
     if (g_bindCaptureCol == 0) {
         const int k = kRowKbm[row];
         if (k < 0) return;
@@ -862,6 +904,29 @@ void ApplyCapturedBinding(const char* token) {
     if (changed) {
         ReloadInputHub();
     }
+}
+
+int KbmPresetState() {
+    bool allEmpty = true;
+    bool enhanced = true;
+    for (int i = 0; i < kBindKbmCount; ++i) {
+        if (g_bindValues.kbm[i][0]) allEmpty = false;
+        if (strcmp(g_bindValues.kbm[i], kKbmPresetEnhanced[i]) != 0) {
+            enhanced = false;
+        }
+    }
+    if (enhanced) return 1;
+    if (allEmpty) return 0;
+    return 2;
+}
+
+void ApplyKbmPreset(int preset) {
+    bool changed = false;
+    for (int i = 0; i < kBindKbmCount; ++i) {
+        changed |= WriteKbmBinding(i, preset == 1 ? kKbmPresetEnhanced[i] : "");
+    }
+    if (changed) ReloadInputHub();
+    CancelBindingCapture();
 }
 
 /* ---- Photo Mode values (plugins\photo.ini, [Photo]) ----------------------- */
@@ -1782,6 +1847,10 @@ void ResolveInputHub() {
         g_inputGetKbmOriginalKeys = (EEInputGetKbmOriginalKeysFn)GetProcAddress(
             hub, "EEInputGetKbmOriginalKeys");
     }
+    if (!g_inputWalkModeActive) {
+        g_inputWalkModeActive =
+            (EEInputWalkModeActiveFn)GetProcAddress(hub, "EEInputWalkModeActive");
+    }
     if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
         g_inputHubWarned = true;
         Log(EE_LEVEL_INFO, "hudgui: using the shared input hub (input.asi)");
@@ -1804,6 +1873,10 @@ void SetPanelInputBlock(bool blocked) {
     ResolveInputHub();
     if (!blocked) {
         CancelBindingCapture();
+        if (g_walkCaptureActive) {
+            if (g_inputCancelCapture) g_inputCancelCapture();
+            g_walkCaptureActive = false;
+        }
     }
     if (g_inputSetBlock) {
         g_inputSetBlock(EE_INPUT_BLOCK_PANEL, blocked ? 1 : 0);
@@ -3075,6 +3148,58 @@ void DrawControlsPage() {
             "The game applies one shared deadzone and curve to both sticks."));
 
     ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Walk toggle"));
+    {
+        ResolveInputHub();
+        char label[96] = { 0 };
+        if (g_walkCaptureActive) {
+            _snprintf_s(label, sizeof(label), _TRUNCATE, "%s",
+                        Tr("Press a key or mouse button... (Esc cancels)"));
+        } else if (g_inputValues.toggleWalkKey[0]) {
+            _snprintf_s(label, sizeof(label), _TRUNCATE, "%s: %s",
+                        Tr("Walk toggle key"), g_inputValues.toggleWalkKey);
+        } else {
+            _snprintf_s(label, sizeof(label), _TRUNCATE, "%s",
+                        Tr("Set walk toggle key"));
+        }
+        if (BlueButton(label)) {
+            CancelBindingCapture();
+            g_walkCaptureActive = true;
+            if (g_inputBeginCapture) g_inputBeginCapture(0);
+        }
+        if (g_inputValues.toggleWalkKey[0]) {
+            ImGui::SameLine();
+            if (BlueButton(Tr("Clear"))) {
+                if (g_walkCaptureActive) {
+                    if (g_inputCancelCapture) g_inputCancelCapture();
+                    g_walkCaptureActive = false;
+                }
+                WriteWalkToggleKey("");
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(
+                (g_inputWalkModeActive && g_inputWalkModeActive())
+                    ? Tr("Walk mode: on") : Tr("Walk mode: off"));
+        }
+        if (g_walkCaptureActive) {
+            char token[40] = { 0 };
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                if (g_inputCancelCapture) g_inputCancelCapture();
+                g_walkCaptureActive = false;
+            } else if (g_inputTakeCapturedInput &&
+                       g_inputTakeCapturedInput(token, (int)sizeof(token))) {
+                WriteWalkToggleKey(token);
+                g_walkCaptureActive = false;
+            } else if (g_inputCaptureActive && !g_inputCaptureActive()) {
+                g_walkCaptureActive = false;
+            }
+        }
+    }
+    Hint(Tr("Optional: press the toggle key in gameplay to switch walking on or "
+            "off. While walk mode is on, left-stick / movement input is capped "
+            "to a walk instead of a run. Empty = off."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
     SectionHeader(Tr("Rebind controls"));
     if (BlueButton(Tr("Rebind controls"))) {
         g_bindCaptureRow = -1;
@@ -3082,8 +3207,8 @@ void DrawControlsPage() {
         ImGui::OpenPopup("##rebind_popup");
     }
     Hint(Tr("Keyboard/mouse and gamepad buttons can be rebound here. Defaults "
-            "leave the game untouched; Reset restores them. Prompts show the "
-            "original glyphs until Wave 4."));
+            "leave the game untouched. Prompts show the original glyphs until "
+            "Wave 4."));
 
     ResolveInputHub();
     if (g_bindCaptureRow >= 0) {
@@ -3100,7 +3225,7 @@ void DrawControlsPage() {
             g_bindCaptureCol = -1;
         }
     }
-    ImGui::SetNextWindowSize(ImVec2(760.0f * s, 600.0f * s), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(760.0f * s, 640.0f * s), ImGuiCond_Always);
     if (ImGui::BeginPopupModal("##rebind_popup", NULL,
                                ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove |
@@ -3117,22 +3242,38 @@ void DrawControlsPage() {
         } else {
             Hint(Tr("Click a binding, then press the new key, mouse button or "
                     "gamepad button. Choosing an input already in use swaps the "
-                    "two actions. Esc cancels. The game's own Keyboard Config "
-                    "and this profile do not sync once either is changed."));
+                    "two actions. Esc cancels. Keyboard/mouse remaps apply to "
+                    "gameplay only; the game's own bindings are left untouched."));
         }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(Tr("Keyboard/mouse preset"));
+        ImGui::SameLine();
+        if (BlueButton(Tr("Original"))) ApplyKbmPreset(0);
+        ImGui::SameLine();
+        if (BlueButton(Tr("Enhanced"))) ApplyKbmPreset(1);
+        ImGui::SameLine();
+        {
+            const int preset = KbmPresetState();
+            ImGui::TextUnformatted(preset == 0 ? Tr("Current: Original") :
+                                   preset == 1 ? Tr("Current: Enhanced") :
+                                                 Tr("Current: Custom"));
+        }
+        Hint(Tr("Original = the game's own layout. Enhanced = popular PC layout: "
+                "WASD move, mouse attack/aim, F heavy attack, E action, Shift "
+                "block, Space jump, arrow keys D-pad."));
         struct BindRow { const char* label; int kbm; int pad; };
-        static const BindRow rows[20] = {
+        static const BindRow rows[19] = {
             { "Move forward", 0, -1 }, { "Move back", 1, -1 },
             { "Move left", 2, -1 }, { "Move right", 3, -1 },
             { "Jump", 4, 0 }, { "Attack", 5, 2 }, { "Heavy attack", 6, 3 },
             { "Grab / Interact", 7, 1 }, { "Block", 8, 7 }, { "Aim", 9, 6 },
             { "Locator Trip", 10, 4 }, { "Distract", 11, 5 },
-            { "Cloud", 12, 9 }, { "Sprint (L3)", -1, 8 },
-            { "Back / Skip cutscene", 13, 10 }, { "Pause", 14, 11 },
-            { "D-pad Up", 15, 12 }, { "D-pad Down", 16, 13 },
-            { "D-pad Left", 17, 14 }, { "D-pad Right", 18, 15 },
+            { "Cloud", 12, 8 },
+            { "Back / Skip cutscene", 13, 9 }, { "Pause", 14, 10 },
+            { "D-pad Up", 15, 11 }, { "D-pad Down", 16, 12 },
+            { "D-pad Left", 17, 13 }, { "D-pad Right", 18, 14 },
         };
-        ImGui::BeginChild("##bindlist", ImVec2(0.0f, 372.0f * s), true);
+        ImGui::BeginChild("##bindlist", ImVec2(0.0f, 340.0f * s), true);
         ImGui::Columns(3, "##bindcols", false);
         ImGui::SetColumnWidth(0, 240.0f * s);
         ImGui::SetColumnWidth(1, 235.0f * s);
@@ -3144,7 +3285,7 @@ void DrawControlsPage() {
         ImGui::TextUnformatted(Tr("Gamepad"));
         ImGui::NextColumn();
         ImGui::Separator();
-        for (int r = 0; r < 20; ++r) {
+        for (int r = 0; r < 19; ++r) {
             ImGui::PushID(r);
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(Tr(rows[r].label));
@@ -3330,9 +3471,10 @@ void DrawMainPanel() {
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
     float winW = 820.0f * s;
-    /* The Controls page carries mouse-in-menus, raw mouse and stick tuning;
-       give it a taller panel so nothing is clipped (other tabs keep 540). */
-    float winH = ((activeCategory == 3) ? 900.0f : 540.0f) * s;
+    /* The Controls page carries mouse-in-menus, raw mouse, stick tuning, walk
+       toggle and rebinding; give it a taller panel so nothing is clipped
+       (other tabs keep 540). */
+    float winH = ((activeCategory == 3) ? 1030.0f : 540.0f) * s;
     const float margin = 12.0f * s;
     if (winW > display.x - margin * 2.0f) {
         winW = display.x - margin * 2.0f;
@@ -3644,7 +3786,7 @@ void DrawPanel() {
     const bool popupOpen =
         ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
                                    ImGuiPopupFlags_AnyPopupLevel) ||
-        g_bindCaptureRow >= 0;
+        g_bindCaptureRow >= 0 || g_walkCaptureActive;
     if (g_open && ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !popupOpen) ||
                    (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !popupOpen) ||
                    (padCancel && !g_hadActiveOrPopup))) {
