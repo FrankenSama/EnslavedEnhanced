@@ -1,5 +1,5 @@
 /* ---------------------------------------------------------------------------
-   Enslaved Enhanced - audio accessibility (Wave 2, F-353)
+   Enslaved Enhanced - audio accessibility (Wave 2, F-353; revised F-355)
 
    What the audio engine actually offers (live spike, see FINDINGS F-353):
      - The game runs NTEngine.WwiseAudioDevice (Wwise 2009 statically linked in
@@ -8,28 +8,24 @@
        user_SFX_volume and user_MUSIC_volume (0..100), wired to the two
        top-level buses under the Master bus: the SFX subtree (everything
        non-music: effects, ambience, UI, dialogue/voice) and the Music subtree.
-       The game's own Audio Options call NTGlobal.Audio_SetSFXVolume /
-       Audio_SetMusicVolume, which set those RTPCs and also write the Bink
+       The game's own Audio Options already drive those RTPCs and the Bink
        movie volumes.
      - There is no separate voice/dialogue bus volume and no callable bus
-       volume API in this Wwise build (PostEvent has no volume argument), so
-       dialogue follows the Effects (SFX) slider just as it does in the game's
-       own options.  No fake Voice slider is exposed; FINDINGS F-353 records
-       the options.
+       volume API in this Wwise build.
+
+   At the owner's request (F-355) the Master / SFX / Music sliders were
+   removed: the game's own Audio Options already expose Effects and Music
+   (with dialogue following Effects), so the F10 Audio page keeps only the
+   optional mono downmix.
 
    What this plugin does:
-     - SFX and Music sliders map directly onto the two Wwise RTPCs (same 0..100
-       scale as the game's sliders) and the Bink movie volume fields, only
-       when the user moves a slider away from 100.  Neutral defaults leave the
-       engine completely untouched (the game's own Audio Options stay master).
-     - Master and optional mono downmix are applied to the mixed PCM in the
-       DirectSound output buffers: the plugin hooks DirectSoundCreate8 (the
-       game's ordinal-11 DSOUND import) at the IAT, swaps
-       IDirectSound8::CreateSoundBuffer, then swaps IDirectSoundBuffer::Unlock
-       to process the region the audio engine has just filled, before
-       DirectSound queues it to the device.  Channels are averaged into one
-       sample per frame and written to every channel for mono downmix; Master
-       scales every sample linearly.  Both are pass-through at 100 / off.
+     - Mono downmix is applied to the mixed PCM in the DirectSound output
+       buffers: the plugin hooks DirectSoundCreate8 (the game's ordinal-11
+       DSOUND import) at the IAT, swaps IDirectSound8::CreateSoundBuffer, then
+       swaps IDirectSoundBuffer::Unlock to process the region the audio engine
+       has just filled, before DirectSound queues it to the device. Channels
+       are folded into one sample per frame and written to every channel.
+       Pass-through when off.
 
    Settings live in EnslavedEnhanced\plugins\audio.ini ([Audio]); the F10
    Audio page edits them live and this plugin picks the file up within 250 ms.
@@ -81,17 +77,13 @@ std::string ModuleDirectory() {
 }
 
 const char* kDefaultIni =
-    "; Audio accessibility - Master / SFX / Music volume and optional mono downmix.\r\n"
+    "; Audio accessibility - optional mono downmix.\r\n"
+    "; Volume stays in the game's own Audio Options (Effects, Music; dialogue\r\n"
+    "; follows Effects).\r\n"
     "[Audio]\r\n"
-    "; 1 = apply the settings below; 0 restores stock behaviour (volumes back to 100 and\r\n"
-    "; no output processing).\r\n"
+    "; 1 = apply the setting below; 0 restores stock behaviour (no output\r\n"
+    "; processing).\r\n"
     "Enabled=1\r\n"
-    "; 0-100. Master is a linear gain on the final mixed output (DirectSound buffers).\r\n"
-    "Master=100\r\n"
-    "; 0-100. Effects volume (Wwise user_SFX_volume; dialogue/voice follows this bus).\r\n"
-    "Sfx=100\r\n"
-    "; 0-100. Music volume (Wwise user_MUSIC_volume).\r\n"
-    "Music=100\r\n"
     "; 1 = fold all output channels to mono on every channel. 0 = pass through.\r\n"
     "MonoDownmix=0\r\n";
 
@@ -113,23 +105,13 @@ void WriteDefaultIniIfMissing(const std::string& path) {
 
 struct AudioSettings {
     int enabled;
-    int master;
-    int sfx;
-    int music;
     int mono;
 };
 
-AudioSettings g_settings = { 1, 100, 100, 100, 0 };
+AudioSettings g_settings = { 1, 0 };
 
 /* Read lock-free by the DirectSound Unlock hook (audio thread). */
-volatile LONG g_dspMaster = 100;
 volatile LONG g_dspMono = 0;
-
-int ClampInt(int value, int low, int high) {
-    if (value < low) return low;
-    if (value > high) return high;
-    return value;
-}
 
 int ReadIniInt(const char* section, const char* key, int fallback) {
     const char* ini = g_iniPath.empty() ? NULL : g_iniPath.c_str();
@@ -139,129 +121,14 @@ int ReadIniInt(const char* section, const char* key, int fallback) {
 void LoadSettings() {
     AudioSettings parsed;
     parsed.enabled = ReadIniInt("Audio", "Enabled", 1) != 0 ? 1 : 0;
-    parsed.master = ClampInt(ReadIniInt("Audio", "Master", 100), 0, 100);
-    parsed.sfx = ClampInt(ReadIniInt("Audio", "Sfx", 100), 0, 100);
-    parsed.music = ClampInt(ReadIniInt("Audio", "Music", 100), 0, 100);
     parsed.mono = ReadIniInt("Audio", "MonoDownmix", 0) != 0 ? 1 : 0;
     g_settings = parsed;
 
-    /* DSP globals are read lock-free by the DirectSound Unlock hook. */
-    InterlockedExchange(&g_dspMaster, g_settings.enabled ? g_settings.master : 100);
+    /* DSP global is read lock-free by the DirectSound Unlock hook. */
     InterlockedExchange(&g_dspMono, g_settings.enabled ? g_settings.mono : 0);
 }
 
-/* ---- Wwise RTPC + Bink volumes --------------------------------------------- */
-
-typedef int (__cdecl *SetRtpcFn)(const wchar_t* name, float value,
-                                 unsigned gameObject);
-typedef bool (__cdecl *IsInitFn)(void);
-SetRtpcFn g_setRtpc = NULL;
-IsInitFn g_wwiseIsInit = NULL;
-bool g_setRtpcTried = false;
-
-const uintptr_t kRvaBinkMovieSound = 0x02071964u;   /* pointer to the Bink sound state */
-
-bool g_haveApplied = false;
-bool g_needApply = false;
-int g_lastAppliedSfx = 100;
-int g_lastAppliedMusic = 100;
-bool g_loggedApplyFail = false;
-
-void ResolveWwise() {
-    if (g_setRtpcTried) {
-        return;
-    }
-    g_setRtpcTried = true;
-    HMODULE mainModule = GetModuleHandleA(NULL);
-    if (mainModule) {
-        g_setRtpc = (SetRtpcFn)GetProcAddress(
-            mainModule, "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PB_WMI@Z");
-        g_wwiseIsInit = (IsInitFn)GetProcAddress(
-            mainModule, "?IsInitialized@SoundEngine@AK@@YA_NXZ");
-    }
-    if (!g_setRtpc) {
-        Log(EE_LEVEL_WARN, "audio: Wwise SetRTPCValue export not found - SFX/"
-            "Music sliders are unavailable in this build");
-    }
-}
-
-void ApplyBinkVolumes(int sfx, int music) {
-    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
-    if (!base) return;
-    void* bink = NULL;
-    __try {
-        bink = *(void* const*)(base + kRvaBinkMovieSound);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        bink = NULL;
-    }
-    if (!bink) return;
-    float s = (float)sfx / 100.0f;
-    float m = (float)music / 100.0f;
-    if (s < 0.0f) s = 0.0f;
-    if (s > 1.0f) s = 1.0f;
-    if (m < 0.0f) m = 0.0f;
-    if (m > 1.0f) m = 1.0f;
-    __try {
-        *(float*)((unsigned char*)bink + 8) = s;
-        *(float*)((unsigned char*)bink + 0xc) = m;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-/* Returns true when the work for the current settings has been applied. */
-bool ApplyVolumesOnce() {
-    const int sfx = g_settings.enabled ? g_settings.sfx : 100;
-    const int music = g_settings.enabled ? g_settings.music : 100;
-    ResolveWwise();
-    if (!g_setRtpc) {
-        return false;
-    }
-    /* Never call into the Wwise API before the sound engine reports itself
-       initialised: the exported SetRTPCValue dereferences the engine state. */
-    if (!g_wwiseIsInit || !g_wwiseIsInit()) {
-        return false;
-    }
-    const int rSfx = g_setRtpc(L"user_sfx_volume", (float)sfx, 0);
-    const int rMusic = g_setRtpc(L"user_music_volume", (float)music, 0);
-    if (rSfx != 1 || rMusic != 1) {
-        if (!g_loggedApplyFail) {
-            g_loggedApplyFail = true;
-            Log(EE_LEVEL_INFO, "audio: Wwise RTPC apply returned %d/%d "
-                "(engine still initialising?); will retry", rSfx, rMusic);
-        }
-        return false;
-    }
-    g_loggedApplyFail = false;
-    g_lastAppliedSfx = sfx;
-    g_lastAppliedMusic = music;
-    g_haveApplied = true;
-    g_needApply = false;
-    ApplyBinkVolumes(sfx, music);
-    Log(EE_LEVEL_INFO, "audio: SFX=%d Music=%d applied (Wwise user_SFX_volume/"
-        "user_MUSIC_volume, Bink movie volumes)", sfx, music);
-    return true;
-}
-
-void UpdatePendingApply(bool firstLoad) {
-    const int desiredSfx = g_settings.enabled ? g_settings.sfx : 100;
-    const int desiredMusic = g_settings.enabled ? g_settings.music : 100;
-    if (firstLoad) {
-        /* Neutral defaults: never touch the engine's own volume state. */
-        if (desiredSfx != 100 || desiredMusic != 100) {
-            g_needApply = true;
-        }
-        return;
-    }
-    if (desiredSfx == g_lastAppliedSfx && desiredMusic == g_lastAppliedMusic &&
-        !g_needApply) {
-        return;
-    }
-    if (g_haveApplied || desiredSfx != 100 || desiredMusic != 100) {
-        g_needApply = true;
-    }
-}
-
-/* ---- DirectSound output DSP (Master gain + mono downmix) ------------------- */
+/* ---- DirectSound output DSP (mono downmix) --------------------------------- */
 
 struct BufInfo {
     void* buffer;
@@ -290,7 +157,6 @@ UnlockFn g_realUnlock = NULL;
 bool g_deviceHooked = false;
 bool g_hookLogged = false;
 LONG g_dspHits = 0;
-LONG g_dspLoggedMaster = -1;
 LONG g_dspLoggedMono = -1;
 
 bool GuidEquals(const unsigned char* a, const GUID& b) {
@@ -333,59 +199,39 @@ void MonoWeights(int channels, int channelMask, float* weights) {
     for (int c = 0; c < channels; ++c) weights[c] = average;
 }
 
-void ProcessPcm(void* ptr, DWORD bytes, const BufInfo& info, int master, int mono) {
+void ProcessPcm(void* ptr, DWORD bytes, const BufInfo& info) {
     if (!ptr || bytes == 0 || info.channels <= 0 || info.channels > 8 ||
         info.blockAlign <= 0) {
         return;
     }
-    const float gain = (float)master / 100.0f;
     const int frames = (int)(bytes / (DWORD)info.blockAlign);
     if (frames <= 0) return;
     float weights[8] = { 0 };
-    if (mono) {
-        MonoWeights(info.channels, info.channelMask, weights);
-    }
+    MonoWeights(info.channels, info.channelMask, weights);
     if (info.bits == 16 && !info.isFloat) {
         short* samples = (short*)ptr;
-        if (mono) {
-            for (int f = 0; f < frames; ++f) {
-                short* frame = samples + f * info.channels;
-                float mix = 0.0f;
-                for (int c = 0; c < info.channels; ++c) {
-                    mix += (float)frame[c] * weights[c];
-                }
-                if (master != 100) mix *= gain;
-                int value = (int)mix;
-                if (value < -32768) value = -32768;
-                if (value > 32767) value = 32767;
-                for (int c = 0; c < info.channels; ++c) frame[c] = (short)value;
+        for (int f = 0; f < frames; ++f) {
+            short* frame = samples + f * info.channels;
+            float mix = 0.0f;
+            for (int c = 0; c < info.channels; ++c) {
+                mix += (float)frame[c] * weights[c];
             }
-        } else if (master != 100) {
-            const int total = frames * info.channels;
-            for (int i = 0; i < total; ++i) {
-                int value = (int)((float)samples[i] * gain);
-                if (value < -32768) value = -32768;
-                if (value > 32767) value = 32767;
-                samples[i] = (short)value;
-            }
+            int value = (int)mix;
+            if (value < -32768) value = -32768;
+            if (value > 32767) value = 32767;
+            for (int c = 0; c < info.channels; ++c) frame[c] = (short)value;
         }
     } else if (info.bits == 32 && info.isFloat) {
         float* samples = (float*)ptr;
-        if (mono) {
-            for (int f = 0; f < frames; ++f) {
-                float* frame = samples + f * info.channels;
-                float mix = 0.0f;
-                for (int c = 0; c < info.channels; ++c) {
-                    mix += frame[c] * weights[c];
-                }
-                if (master != 100) mix *= gain;
-                if (mix < -1.0f) mix = -1.0f;
-                if (mix > 1.0f) mix = 1.0f;
-                for (int c = 0; c < info.channels; ++c) frame[c] = mix;
+        for (int f = 0; f < frames; ++f) {
+            float* frame = samples + f * info.channels;
+            float mix = 0.0f;
+            for (int c = 0; c < info.channels; ++c) {
+                mix += frame[c] * weights[c];
             }
-        } else if (master != 100) {
-            const int total = frames * info.channels;
-            for (int i = 0; i < total; ++i) samples[i] *= gain;
+            if (mix < -1.0f) mix = -1.0f;
+            if (mix > 1.0f) mix = 1.0f;
+            for (int c = 0; c < info.channels; ++c) frame[c] = mix;
         }
     }
 }
@@ -493,22 +339,20 @@ void RegisterBuffer(void* buffer, const void* descPtr) {
 
 HRESULT STDMETHODCALLTYPE UnlockDetour(void* self, void* pv1, DWORD bytes1,
                                        void* pv2, DWORD bytes2) {
-    const LONG master = g_dspMaster;
     const LONG mono = g_dspMono;
     if (g_realUnlock) {
-        if ((master != 100 || mono != 0) && (pv1 || pv2)) {
+        if (mono != 0 && (pv1 || pv2)) {
             BufInfo info;
             if (FindBuffer(self, &info)) {
                 __try {
-                    if (pv1) ProcessPcm(pv1, bytes1, info, (int)master, (int)mono);
-                    if (pv2) ProcessPcm(pv2, bytes2, info, (int)master, (int)mono);
+                    if (pv1) ProcessPcm(pv1, bytes1, info);
+                    if (pv2) ProcessPcm(pv2, bytes2, info);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                 }
                 InterlockedIncrement(&g_dspHits);
                 static void* loggedBuffers[8] = { NULL };
                 static int loggedBufferCount = 0;
-                bool shouldLog = g_dspLoggedMaster != master ||
-                                 g_dspLoggedMono != mono;
+                bool shouldLog = g_dspLoggedMono != mono;
                 if (!shouldLog) {
                     shouldLog = true;
                     for (int i = 0; i < loggedBufferCount; ++i) {
@@ -519,7 +363,6 @@ HRESULT STDMETHODCALLTYPE UnlockDetour(void* self, void* pv1, DWORD bytes1,
                     }
                 }
                 if (shouldLog) {
-                    g_dspLoggedMaster = master;
                     g_dspLoggedMono = mono;
                     bool seen = false;
                     for (int i = 0; i < loggedBufferCount; ++i) {
@@ -528,9 +371,9 @@ HRESULT STDMETHODCALLTYPE UnlockDetour(void* self, void* pv1, DWORD bytes1,
                     if (!seen && loggedBufferCount < 8) {
                         loggedBuffers[loggedBufferCount++] = self;
                     }
-                    Log(EE_LEVEL_INFO, "audio: output DSP active (master=%ld%%, "
-                        "mono=%ld, %d ch, %d-bit%s, mask 0x%X) on buffer %08X",
-                        master, mono, info.channels, info.bits,
+                    Log(EE_LEVEL_INFO, "audio: output DSP active (mono=%ld, "
+                        "%d ch, %d-bit%s, mask 0x%X) on buffer %08X",
+                        mono, info.channels, info.bits,
                         info.isFloat ? " float" : "", info.channelMask,
                         (unsigned)(uintptr_t)self);
                 }
@@ -688,25 +531,18 @@ bool SameStamp(const FileStamp& a, const FileStamp& b) {
 DWORD WINAPI WatcherThread(void* parameter) {
     (void)parameter;
     FileStamp last = ReadFileStamp(g_iniPath);
-    DWORD lastApplyTry = 0;
     for (;;) {
         Sleep(200);
         const FileStamp now = ReadFileStamp(g_iniPath);
         if (now.valid && !SameStamp(now, last)) {
             last = now;
+            const int oldMono = g_settings.enabled ? g_settings.mono : 0;
             LoadSettings();
-            UpdatePendingApply(false);
-        }
-        const DWORD tick = GetTickCount();
-        if (g_needApply && (tick - lastApplyTry >= 500)) {
-            lastApplyTry = tick;
-            ApplyVolumesOnce();
-        }
-        /* If we already overrode Bink volumes and the movie player appeared
-           later, keep its fields in sync with the current slider values. */
-        if (!g_needApply && g_haveApplied && (tick % 2000) < 220) {
-            ApplyBinkVolumes(g_settings.enabled ? g_settings.sfx : 100,
-                             g_settings.enabled ? g_settings.music : 100);
+            const int newMono = g_settings.enabled ? g_settings.mono : 0;
+            if (newMono != oldMono) {
+                Log(EE_LEVEL_INFO, "audio: settings reloaded - MonoDownmix=%d%s",
+                    g_settings.mono, g_settings.enabled ? "" : " (disabled)");
+            }
         }
     }
     return 0;
@@ -726,21 +562,16 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     InitializeCriticalSection(&g_bufferLock);
     g_bufferLockReady = true;
     LoadSettings();
-    UpdatePendingApply(true);
 
     const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
     InstallDirectSoundHook(mainModule);
-    ResolveWwise();
 
     HANDLE thread = CreateThread(NULL, 0, &WatcherThread, NULL, 0, NULL);
     if (thread) {
         CloseHandle(thread);
     }
 
-    Log(EE_LEVEL_INFO, "audio: ready - Master=%d SFX=%d Music=%d MonoDownmix=%d%s",
-        g_settings.enabled ? g_settings.master : 100,
-        g_settings.enabled ? g_settings.sfx : 100,
-        g_settings.enabled ? g_settings.music : 100,
+    Log(EE_LEVEL_INFO, "audio: ready - MonoDownmix=%d%s",
         g_settings.enabled ? g_settings.mono : 0,
         g_settings.enabled ? "" : " (disabled)");
     return 1;

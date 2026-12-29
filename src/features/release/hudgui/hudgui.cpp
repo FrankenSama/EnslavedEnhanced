@@ -682,9 +682,6 @@ bool FlushPhotoValues(bool force) {
 /* ---- audio accessibility values (plugins\audio.ini, [Audio]) --------------- */
 
 struct AudioValues {
-    int master;
-    int sfx;
-    int music;
     int mono;
 };
 
@@ -693,29 +690,16 @@ AudioValues g_audioWritten;
 
 const char* kAudioIniDefaults =
     "; Enslaved Enhanced - audio accessibility settings\r\n"
+    "; Volume stays in the game's own Audio Options (Effects, Music; dialogue\r\n"
+    "; follows Effects).\r\n"
     "[Audio]\r\n"
-    "; 1 = apply the settings below; 0 restores stock behaviour.\r\n"
+    "; 1 = apply the setting below; 0 restores stock behaviour.\r\n"
     "Enabled=1\r\n"
-    "; 0-100. Master is a linear gain on the final mixed output.\r\n"
-    "Master=100\r\n"
-    "; 0-100. Effects volume (Wwise user_SFX_volume; dialogue/voice follows this bus).\r\n"
-    "Sfx=100\r\n"
-    "; 0-100. Music volume (Wwise user_MUSIC_volume).\r\n"
-    "Music=100\r\n"
     "; 1 = fold all output channels to mono on every channel. 0 = pass through.\r\n"
     "MonoDownmix=0\r\n";
 
 void LoadAudioValues() {
     const char* ini = g_audioIniPath.empty() ? NULL : g_audioIniPath.c_str();
-    g_audioValues.master = GetPrivateProfileIntA("Audio", "Master", 100, ini);
-    if (g_audioValues.master < 0) g_audioValues.master = 0;
-    if (g_audioValues.master > 100) g_audioValues.master = 100;
-    g_audioValues.sfx = GetPrivateProfileIntA("Audio", "Sfx", 100, ini);
-    if (g_audioValues.sfx < 0) g_audioValues.sfx = 0;
-    if (g_audioValues.sfx > 100) g_audioValues.sfx = 100;
-    g_audioValues.music = GetPrivateProfileIntA("Audio", "Music", 100, ini);
-    if (g_audioValues.music < 0) g_audioValues.music = 0;
-    if (g_audioValues.music > 100) g_audioValues.music = 100;
     g_audioValues.mono = GetPrivateProfileIntA("Audio", "MonoDownmix", 0, ini) != 0 ? 1 : 0;
     g_audioWritten = g_audioValues;
 }
@@ -736,18 +720,6 @@ bool FlushAudioValues(bool force) {
     }
     g_lastAudioFlush = now;
     bool ok = true;
-    if (g_audioValues.master != g_audioWritten.master) {
-        ok &= WriteIniInt("Audio", "Master", g_audioValues.master,
-                          g_audioIniPath, "audio.ini");
-    }
-    if (g_audioValues.sfx != g_audioWritten.sfx) {
-        ok &= WriteIniInt("Audio", "Sfx", g_audioValues.sfx,
-                          g_audioIniPath, "audio.ini");
-    }
-    if (g_audioValues.music != g_audioWritten.music) {
-        ok &= WriteIniInt("Audio", "Music", g_audioValues.music,
-                          g_audioIniPath, "audio.ini");
-    }
     if (g_audioValues.mono != g_audioWritten.mono) {
         ok &= WriteIniInt("Audio", "MonoDownmix", g_audioValues.mono,
                           g_audioIniPath, "audio.ini");
@@ -2806,19 +2778,9 @@ void DrawPhotoPage() {
 
 void DrawAudioPage() {
     const float s = g_uiScale;
-    SectionHeader(Tr("Volume"));
-    RowSliderInt(Tr("Master volume %"), &g_audioValues.master, 0, 100, "%d%%",
-                 "live");
-    RowSliderInt(Tr("Effects volume %"), &g_audioValues.sfx, 0, 100, "%d%%",
-                 "live");
-    RowSliderInt(Tr("Music volume %"), &g_audioValues.music, 0, 100, "%d%%",
-                 "live");
-    Hint(Tr("100% leaves the game's own Audio Options in control. Lower values "
-            "scale the Wwise Effects and Music buses and movie volume; saved in "
-            "audio.ini."));
-    Hint(Tr("Dialogue and voice follow the Effects volume in this game - there "
-            "is no separate voice bus."));
-
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+    Hint(Tr("Volume stays in the game's own Audio Options (Effects and Music; "
+            "dialogue follows Effects)."));
     ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
     SectionHeader(Tr("Mono downmix"));
     bool mono = g_audioValues.mono != 0;
