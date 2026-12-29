@@ -99,6 +99,17 @@ EEInputGetGameViewportFullscreenFn g_inputGetGameViewportFullscreen = NULL;
 EEInputReloadSettingsFn g_inputReloadSettings = NULL;
 EEInputInjectDebugCamToggleFn g_inputInjectDebugCam = NULL;
 EEInputTakePhotoChordFn g_inputTakePhotoChord = NULL;
+typedef int (__cdecl *EEInputBeginCaptureFn)(int kind);
+typedef void (__cdecl *EEInputCancelCaptureFn)(void);
+typedef int (__cdecl *EEInputCaptureActiveFn)(void);
+typedef int (__cdecl *EEInputTakeCapturedInputFn)(char* out, int outSize);
+typedef int (__cdecl *EEInputGetKbmOriginalKeysFn)(int actionIndex, char* out,
+                                                   int outSize);
+EEInputBeginCaptureFn g_inputBeginCapture = NULL;
+EEInputCancelCaptureFn g_inputCancelCapture = NULL;
+EEInputCaptureActiveFn g_inputCaptureActive = NULL;
+EEInputTakeCapturedInputFn g_inputTakeCapturedInput = NULL;
+EEInputGetKbmOriginalKeysFn g_inputGetKbmOriginalKeys = NULL;
 EEInputTakePhotoWheelFn g_inputTakePhotoWheel = NULL;
 EEInputTakePhotoPadFovFn g_inputPhotoPadFov = NULL;
 EEInputTakePhotoPadPresetFn g_inputPhotoPadPreset = NULL;
@@ -632,6 +643,225 @@ bool FlushInputValues(bool force) {
         ReloadInputHub();
     }
     return ok;
+}
+
+/* ---- rebindable controls profile (input.ini [Bindings], Wave 3 F-358) ----- */
+const int kBindKbmCount = 19;
+const int kBindPadCount = 16;
+const char* kBindKbmIds[kBindKbmCount] = {
+    "MoveForward", "MoveBack", "MoveLeft", "MoveRight", "Jump", "Attack",
+    "HeavyAttack", "Grab", "Block", "Aim", "Locator", "Distract", "Cloud",
+    "Back", "Pause", "DPadUp", "DPadDown", "DPadLeft", "DPadRight"
+};
+const char* kBindPadIds[kBindPadCount] = {
+    "Jump", "Grab", "Attack", "HeavyAttack", "Locator", "Distract", "Aim",
+    "Block", "Sprint", "Cloud", "Back", "Start", "DPadUp", "DPadDown",
+    "DPadLeft", "DPadRight"
+};
+const char* kBindPadDefaults[kBindPadCount] = {
+    "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "L3", "R3", "Back", "Start",
+    "DUp", "DDown", "DLeft", "DRight"
+};
+struct BindingValues {
+    char kbm[kBindKbmCount][40];
+    char pad[kBindPadCount][16];
+};
+BindingValues g_bindValues;
+int g_bindCaptureRow = -1;
+int g_bindCaptureCol = -1;   /* 0 = keyboard/mouse, 1 = gamepad */
+
+bool IsPadTokenValid(const char* token) {
+    if (!token) return false;
+    for (int i = 0; i < kBindPadCount; ++i) {
+        if (strcmp(token, kBindPadDefaults[i]) == 0) return true;
+    }
+    return false;
+}
+
+void LoadBindingValues() {
+    const char* ini = g_inputIniPath.empty() ? NULL : g_inputIniPath.c_str();
+    for (int i = 0; i < kBindKbmCount; ++i) {
+        char key[64];
+        _snprintf_s(key, sizeof(key), _TRUNCATE, "Kbm_%s", kBindKbmIds[i]);
+        g_bindValues.kbm[i][0] = 0;
+        GetPrivateProfileStringA("Bindings", key, "", g_bindValues.kbm[i], 40, ini);
+        if (strlen(g_bindValues.kbm[i]) == 0) g_bindValues.kbm[i][0] = 0;
+    }
+    for (int i = 0; i < kBindPadCount; ++i) {
+        char key[64];
+        _snprintf_s(key, sizeof(key), _TRUNCATE, "Pad_%s", kBindPadIds[i]);
+        char buffer[32] = { 0 };
+        GetPrivateProfileStringA("Bindings", key, kBindPadDefaults[i], buffer,
+                                 sizeof(buffer), ini);
+        const char* chosen = IsPadTokenValid(buffer) ? buffer : kBindPadDefaults[i];
+        strncpy_s(g_bindValues.pad[i], sizeof(g_bindValues.pad[i]), chosen, _TRUNCATE);
+    }
+}
+
+void CancelBindingCapture() {
+    if (g_bindCaptureRow >= 0) {
+        ResolveInputHub();
+        if (g_inputCancelCapture) g_inputCancelCapture();
+        g_bindCaptureRow = -1;
+        g_bindCaptureCol = -1;
+    }
+}
+
+bool WriteKbmBinding(int index, const char* token) {
+    if (index < 0 || index >= kBindKbmCount) return false;
+    if (strcmp(g_bindValues.kbm[index], token) == 0) return true;
+    char key[64];
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "Kbm_%s", kBindKbmIds[index]);
+    if (!WriteIniValue("Bindings", key, token, g_inputIniPath, "input.ini")) {
+        return false;
+    }
+    strncpy_s(g_bindValues.kbm[index], 40, token, _TRUNCATE);
+    return true;
+}
+
+bool WritePadBinding(int index, const char* token) {
+    if (index < 0 || index >= kBindPadCount) return false;
+    if (strcmp(g_bindValues.pad[index], token) == 0) return true;
+    char key[64];
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "Pad_%s", kBindPadIds[index]);
+    if (!WriteIniValue("Bindings", key, token, g_inputIniPath, "input.ini")) {
+        return false;
+    }
+    strncpy_s(g_bindValues.pad[index], sizeof(g_bindValues.pad[index]), token,
+              _TRUNCATE);
+    return true;
+}
+
+/* Splits "A / B / C" into tokens. Returns count. */
+int SplitBindingTokens(const char* text, char tokens[4][40]) {
+    int count = 0;
+    if (!text) return 0;
+    const char* p = text;
+    while (*p && count < 4) {
+        while (*p == ' ') ++p;
+        const char* start = p;
+        while (*p && !(p[0] == ' ' && p[1] == '/' && p[2] == ' ')) ++p;
+        size_t len = (size_t)(p - start);
+        if (len > 0) {
+            if (len > 39) len = 39;
+            memcpy(tokens[count], start, len);
+            tokens[count][len] = 0;
+            ++count;
+        }
+        if (p[0] == ' ' && p[1] == '/' && p[2] == ' ') p += 3;
+        else break;
+    }
+    return count;
+}
+
+void KbmOriginalTokens(int kbmIndex, char tokens[4][40], int* outCount) {
+    *outCount = 0;
+    if (!g_inputGetKbmOriginalKeys || kbmIndex < 0) return;
+    char buffer[160] = { 0 };
+    if (g_inputGetKbmOriginalKeys(kbmIndex, buffer, sizeof(buffer))) {
+        *outCount = SplitBindingTokens(buffer, tokens);
+    }
+}
+
+bool KbmEffectiveTokens(int kbmIndex, char tokens[4][40], int* outCount) {
+    if (g_bindValues.kbm[kbmIndex][0]) {
+        strncpy_s(tokens[0], 40, g_bindValues.kbm[kbmIndex], _TRUNCATE);
+        *outCount = 1;
+        return true;
+    }
+    KbmOriginalTokens(kbmIndex, tokens, outCount);
+    return *outCount > 0;
+}
+
+bool KbmUsesToken(int kbmIndex, const char* token) {
+    char tokens[4][40];
+    int count = 0;
+    KbmEffectiveTokens(kbmIndex, tokens, &count);
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(tokens[i], token) == 0) return true;
+    }
+    return false;
+}
+
+void KbmDisplay(int kbmIndex, char* shortOut, size_t shortSize, char* fullOut,
+                size_t fullSize) {
+    char tokens[4][40];
+    int count = 0;
+    KbmEffectiveTokens(kbmIndex, tokens, &count);
+    if (count <= 0) {
+        strncpy_s(shortOut, shortSize, "?", _TRUNCATE);
+        strncpy_s(fullOut, fullSize, "?", _TRUNCATE);
+        return;
+    }
+    size_t used = 0;
+    fullOut[0] = 0;
+    for (int i = 0; i < count; ++i) {
+        const int n = _snprintf_s(fullOut + used, fullSize - used, _TRUNCATE,
+                                  "%s%s", used ? " / " : "", tokens[i]);
+        if (n > 0) used += (size_t)n;
+        if (used >= fullSize - 1) break;
+    }
+    if (count > 1) {
+        _snprintf_s(shortOut, shortSize, _TRUNCATE, "%s +", tokens[0]);
+    } else {
+        strncpy_s(shortOut, shortSize, tokens[0], _TRUNCATE);
+    }
+}
+
+void ApplyCapturedBinding(const char* token) {
+    if (g_bindCaptureRow < 0 || !token || !token[0]) return;
+    bool changed = false;
+    /* Row table is declared in DrawControlsPage; share it through a local copy
+       of the mapping below (kbm/pad index pairs). */
+    static const int kRowKbm[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                                     -1, 13, 14, 15, 16, 17, 18 };
+    static const int kRowPad[20] = { -1, -1, -1, -1, 0, 2, 3, 1, 7, 6, 4, 5, 9,
+                                     8, 10, 11, 12, 13, 14, 15 };
+    const int row = g_bindCaptureRow;
+    if (row < 0 || row >= 20) return;
+    if (g_bindCaptureCol == 0) {
+        const int k = kRowKbm[row];
+        if (k < 0) return;
+        if (KbmUsesToken(k, token)) {
+            /* Back to the game's own binding when the captured key already
+               belongs to this action. */
+            changed |= WriteKbmBinding(k, "");
+        } else {
+            int conflict = -1;
+            for (int b = 0; b < kBindKbmCount; ++b) {
+                if (b != k && KbmUsesToken(b, token)) { conflict = b; break; }
+            }
+            if (conflict >= 0) {
+                char oldTokens[4][40];
+                int oldCount = 0;
+                KbmEffectiveTokens(k, oldTokens, &oldCount);
+                const char* oldPrimary = oldCount > 0 ? oldTokens[0] : "";
+                changed |= WriteKbmBinding(k, token);
+                if (oldPrimary[0]) changed |= WriteKbmBinding(conflict, oldPrimary);
+            } else {
+                changed |= WriteKbmBinding(k, token);
+            }
+        }
+    } else if (g_bindCaptureCol == 1) {
+        const int p = kRowPad[row];
+        if (p < 0) return;
+        const char* old = g_bindValues.pad[p];
+        if (strcmp(old, token) == 0) return;
+        int conflict = -1;
+        for (int q = 0; q < kBindPadCount; ++q) {
+            if (q != p && strcmp(g_bindValues.pad[q], token) == 0) {
+                conflict = q;
+                break;
+            }
+        }
+        char oldCopy[16];
+        strncpy_s(oldCopy, sizeof(oldCopy), old, _TRUNCATE);
+        if (WritePadBinding(p, token)) changed = true;
+        if (conflict >= 0) changed |= WritePadBinding(conflict, oldCopy);
+    }
+    if (changed) {
+        ReloadInputHub();
+    }
 }
 
 /* ---- Photo Mode values (plugins\photo.ini, [Photo]) ----------------------- */
@@ -1532,6 +1762,26 @@ void ResolveInputHub() {
         g_inputPhotoStepDelta = (EEInputPhotoGetStepDeltaFn)GetProcAddress(
             hub, "EEInputPhotoGetStepDelta");
     }
+    if (!g_inputBeginCapture) {
+        g_inputBeginCapture =
+            (EEInputBeginCaptureFn)GetProcAddress(hub, "EEInputBeginCapture");
+    }
+    if (!g_inputCancelCapture) {
+        g_inputCancelCapture = (EEInputCancelCaptureFn)GetProcAddress(
+            hub, "EEInputCancelCapture");
+    }
+    if (!g_inputCaptureActive) {
+        g_inputCaptureActive = (EEInputCaptureActiveFn)GetProcAddress(
+            hub, "EEInputCaptureActive");
+    }
+    if (!g_inputTakeCapturedInput) {
+        g_inputTakeCapturedInput = (EEInputTakeCapturedInputFn)GetProcAddress(
+            hub, "EEInputTakeCapturedInput");
+    }
+    if (!g_inputGetKbmOriginalKeys) {
+        g_inputGetKbmOriginalKeys = (EEInputGetKbmOriginalKeysFn)GetProcAddress(
+            hub, "EEInputGetKbmOriginalKeys");
+    }
     if (g_inputSetBlock && g_inputGetRawState && !g_inputHubWarned) {
         g_inputHubWarned = true;
         Log(EE_LEVEL_INFO, "hudgui: using the shared input hub (input.asi)");
@@ -1549,8 +1799,12 @@ int PhotoGameplayFov() {
     return 65;
 }
 
+void CancelBindingCapture();
 void SetPanelInputBlock(bool blocked) {
     ResolveInputHub();
+    if (!blocked) {
+        CancelBindingCapture();
+    }
     if (g_inputSetBlock) {
         g_inputSetBlock(EE_INPUT_BLOCK_PANEL, blocked ? 1 : 0);
     } else if (blocked) {
@@ -2760,8 +3014,7 @@ bool g_panelPosInit = false;
 
 void DrawControlsPage() {
     const float s = g_uiScale;
-    Hint(Tr("Edits input.ini; mouse-in-menus settings apply live."));
-
+    ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
     SectionHeader(Tr("Mouse in menus"));
     bool menuMouse = g_inputValues.menuMouseEnabled != 0;
     if (RowCheckbox(Tr("Enable mouse in menus (mouse / pad hotswap)"), &menuMouse,
@@ -2820,6 +3073,140 @@ void DrawControlsPage() {
             "removes the centre deadzone; lower response % reacts sooner to "
             "small deflections, higher gives finer control near the centre. "
             "The game applies one shared deadzone and curve to both sticks."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Rebind controls"));
+    if (BlueButton(Tr("Rebind controls"))) {
+        g_bindCaptureRow = -1;
+        g_bindCaptureCol = -1;
+        ImGui::OpenPopup("##rebind_popup");
+    }
+    Hint(Tr("Keyboard/mouse and gamepad buttons can be rebound here. Defaults "
+            "leave the game untouched; Reset restores them. Prompts show the "
+            "original glyphs until Wave 4."));
+
+    ResolveInputHub();
+    if (g_bindCaptureRow >= 0) {
+        char token[40] = { 0 };
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            CancelBindingCapture();
+        } else if (g_inputTakeCapturedInput &&
+                   g_inputTakeCapturedInput(token, (int)sizeof(token))) {
+            ApplyCapturedBinding(token);
+            g_bindCaptureRow = -1;
+            g_bindCaptureCol = -1;
+        } else if (g_inputCaptureActive && !g_inputCaptureActive()) {
+            g_bindCaptureRow = -1;
+            g_bindCaptureCol = -1;
+        }
+    }
+    ImGui::SetNextWindowSize(ImVec2(760.0f * s, 600.0f * s), ImGuiCond_Always);
+    if (ImGui::BeginPopupModal("##rebind_popup", NULL,
+                               ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoCollapse)) {
+        ImGui::TextUnformatted(Tr("Rebind controls"));
+        ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+        if (g_bindCaptureRow >= 0) {
+            const bool padMode = g_bindCaptureCol == 1;
+            Notice(padMode ?
+                       Tr("Press a gamepad button... (Esc cancels)") :
+                       Tr("Press a key or mouse button... (Esc cancels)"),
+                   ImVec4(0.95f, 0.82f, 0.40f, 1.0f));
+        } else {
+            Hint(Tr("Click a binding, then press the new key, mouse button or "
+                    "gamepad button. Choosing an input already in use swaps the "
+                    "two actions. Esc cancels. The game's own Keyboard Config "
+                    "and this profile do not sync once either is changed."));
+        }
+        struct BindRow { const char* label; int kbm; int pad; };
+        static const BindRow rows[20] = {
+            { "Move forward", 0, -1 }, { "Move back", 1, -1 },
+            { "Move left", 2, -1 }, { "Move right", 3, -1 },
+            { "Jump", 4, 0 }, { "Attack", 5, 2 }, { "Heavy attack", 6, 3 },
+            { "Grab / Interact", 7, 1 }, { "Block", 8, 7 }, { "Aim", 9, 6 },
+            { "Locator Trip", 10, 4 }, { "Distract", 11, 5 },
+            { "Cloud", 12, 9 }, { "Sprint (L3)", -1, 8 },
+            { "Back / Skip cutscene", 13, 10 }, { "Pause", 14, 11 },
+            { "D-pad Up", 15, 12 }, { "D-pad Down", 16, 13 },
+            { "D-pad Left", 17, 14 }, { "D-pad Right", 18, 15 },
+        };
+        ImGui::BeginChild("##bindlist", ImVec2(0.0f, 372.0f * s), true);
+        ImGui::Columns(3, "##bindcols", false);
+        ImGui::SetColumnWidth(0, 240.0f * s);
+        ImGui::SetColumnWidth(1, 235.0f * s);
+        ImGui::SetColumnWidth(2, 175.0f * s);
+        ImGui::TextUnformatted("");
+        ImGui::NextColumn();
+        ImGui::TextUnformatted(Tr("Keyboard / mouse"));
+        ImGui::NextColumn();
+        ImGui::TextUnformatted(Tr("Gamepad"));
+        ImGui::NextColumn();
+        ImGui::Separator();
+        for (int r = 0; r < 20; ++r) {
+            ImGui::PushID(r);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(Tr(rows[r].label));
+            ImGui::NextColumn();
+            if (rows[r].kbm >= 0) {
+                char shortLabel[64] = { 0 };
+                char fullLabel[192] = { 0 };
+                KbmDisplay(rows[r].kbm, shortLabel, sizeof(shortLabel),
+                           fullLabel, sizeof(fullLabel));
+                const bool capturing = g_bindCaptureRow == r &&
+                                       g_bindCaptureCol == 0;
+                if (capturing) {
+                    ImGui::TextUnformatted(Tr("Press a key..."));
+                } else if (ImGui::Button(shortLabel, ImVec2(-1.0f, 0.0f))) {
+                    g_bindCaptureRow = r;
+                    g_bindCaptureCol = 0;
+                    if (g_inputBeginCapture) g_inputBeginCapture(0);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s%s", fullLabel,
+                                      g_bindValues.kbm[rows[r].kbm][0] ? " *" : "");
+                }
+            }
+            ImGui::NextColumn();
+            if (rows[r].pad >= 0) {
+                const bool capturing = g_bindCaptureRow == r &&
+                                       g_bindCaptureCol == 1;
+                if (capturing) {
+                    ImGui::TextUnformatted(Tr("Press a button..."));
+                } else if (ImGui::Button(g_bindValues.pad[rows[r].pad],
+                                         ImVec2(-1.0f, 0.0f))) {
+                    g_bindCaptureRow = r;
+                    g_bindCaptureCol = 1;
+                    if (g_inputBeginCapture) g_inputBeginCapture(1);
+                }
+            }
+            ImGui::NextColumn();
+            ImGui::PopID();
+        }
+        ImGui::Columns(1);
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+        if (BlueButton(Tr("Reset bindings to defaults"))) {
+            bool changed = false;
+            for (int i = 0; i < kBindKbmCount; ++i) {
+                changed |= WriteKbmBinding(i, "");
+            }
+            for (int i = 0; i < kBindPadCount; ++i) {
+                changed |= WritePadBinding(i, kBindPadDefaults[i]);
+            }
+            if (changed) ReloadInputHub();
+            CancelBindingCapture();
+        }
+        ImGui::SameLine();
+        if (BlueButton(Tr("Close"))) {
+            CancelBindingCapture();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    } else if (g_bindCaptureRow >= 0) {
+        CancelBindingCapture();
+    }
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
@@ -2945,7 +3332,7 @@ void DrawMainPanel() {
     float winW = 820.0f * s;
     /* The Controls page carries mouse-in-menus, raw mouse and stick tuning;
        give it a taller panel so nothing is clipped (other tabs keep 540). */
-    float winH = ((activeCategory == 3) ? 820.0f : 540.0f) * s;
+    float winH = ((activeCategory == 3) ? 900.0f : 540.0f) * s;
     const float margin = 12.0f * s;
     if (winW > display.x - margin * 2.0f) {
         winW = display.x - margin * 2.0f;
@@ -3252,8 +3639,14 @@ void DrawMainPanel() {
 
 void DrawPanel() {
     const bool padCancel = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
-    if (g_open && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-                   ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) ||
+    /* Esc / Start cancel a popup or bind capture first; only a second press
+       (when no popup is open) closes the panel. */
+    const bool popupOpen =
+        ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
+                                   ImGuiPopupFlags_AnyPopupLevel) ||
+        g_bindCaptureRow >= 0;
+    if (g_open && ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !popupOpen) ||
+                   (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !popupOpen) ||
                    (padCancel && !g_hadActiveOrPopup))) {
         ApplyPanelOpen(false);
     }
@@ -5908,6 +6301,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     LoadPhotoValues();
     LoadAudioValues();
     LoadComfortValues();
+    LoadBindingValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 

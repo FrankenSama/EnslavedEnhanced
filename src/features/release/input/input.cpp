@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <wchar.h>
 #include <string>
 
 #include "core/hook.h"
@@ -77,6 +78,8 @@ extern volatile LONG g_photoActive;
 volatile LONG g_rawInputEnabled = 0;
 
 /* ---- settings (plugins\input.ini) ---------------------------------------- */
+void LoadBindingProfile(const char* ini);
+
 struct HubSettings {
     int menuMouseEnabled;
     int cursorSize;
@@ -218,6 +221,7 @@ void LoadSettings() {
             g_settings.stickResponsePercent);
     }
     InterlockedExchange(&g_rawInputEnabled, g_settings.rawMouseInput ? 1 : 0);
+    LoadBindingProfile(ini);
 }
 
 /* ---- foreground game window ---------------------------------------------- */
@@ -495,6 +499,7 @@ struct UiLookup {
     int invertMouseOff, invertMouseMask;
     int invertTurnOff, invertTurnMask;
     int mouseSensOff;         /* NTPlayerController.m_MouseSensitivity */
+    int bindingsOff;          /* Input.Bindings (TArray<KeyBind>) */
     int stickDeadzoneOff;     /* NTInput.m_RightInputDeadzone (shared by both sticks) */
     int stickExponentOff;     /* NTInput.m_RightInputExponent (shared by both sticks) */
     int renderCursorOff, renderCursorMask;
@@ -852,6 +857,712 @@ DWORD WINAPI RawMouseHookThread(void* parameter) {
     return 0;
 }
 
+/* ---- rebindable controls (Wave 3, F-358) ----------------------------------
+   A persistent binding profile in input.ini ([Bindings] Kbm_<Action> and
+   Pad_<Action>) with two device-specific translation layers:
+
+   - Keyboard/mouse actions mirror 19 gameplay command groups (Move forward,
+     back, left, right, Jump, Attack, Heavy attack, Grab, Block, Aim, Locator,
+     Distract, Cloud, Back, Pause and the four D-pad commands). The game's
+     live PlayerInput.Bindings array is the source of truth for the original
+     keys of each command (the profile/keyboard layout can differ per user).
+     A profile entry Kbm_<Action>=Key overrides that action to one physical
+     key: the command's original key(s) are removed through
+     NTPlayerController.UnbindKey and the new key is bound to the original
+     command string through PlayerInput.SetBind (both script helpers called
+     via ProcessEvent on the game thread). An empty entry leaves the game's
+     own binding untouched, so a neutral profile never writes anything.
+     Empty profile / reset restores every original key. Menu clicks and UI
+     aliases are independent of these gameplay bindings and keep working.
+   - Gamepad actions permute the 16 XInput buttons/triggers (A, B, X, Y, LB,
+     RB, LT, RT, L3, R3, Back, Start, D-pad) inside XInputGetStateDetour before
+     the game sees them; hub chords, Photo Mode and the debug camera keep the
+     physical buttons. Neutral profiles touch nothing.
+
+   The game still shows the original logical prompts; Wave 4 (glyphs) owns
+   prompt truthfulness. */
+volatile LONG g_kbmDirty = 1;
+volatile LONG g_padRemapActive = 0;
+
+const int kKbmActionCount = 19;
+const int kPadActionCount = 16;
+const int kKbmMaxOrigKeys = 4;
+
+struct KbmActionDef {
+    const char* id;
+    const char* command;
+    int padAction;
+};
+const KbmActionDef kKbmActions[kKbmActionCount] = {
+    { "MoveForward", "Axis aBaseY Speed=1.0", -1 },
+    { "MoveBack", "Axis aBaseY Speed=-1.0", -1 },
+    { "MoveLeft", "Axis aStrafe Speed=-1.0", -1 },
+    { "MoveRight", "Axis aStrafe Speed=+1.0", -1 },
+    { "Jump", "JumpPressed | OnRelease JumpReleased", 0 },
+    { "Attack", "DoAttack", 2 },
+    { "HeavyAttack", "DoAttack2", 3 },
+    { "Grab", "DoGrab", 1 },
+    { "Block", "BlockPressed | OnRelease BlockReleased", 7 },
+    { "Aim", "DoAim", 6 },
+    { "Locator", "DoLookAtTrip", 4 },
+    { "Distract", "DoMonkeyDistract", 5 },
+    { "Cloud", "DoCloud", 9 },
+    { "Back", "Ce SkipCutscene | CANCELMATINEE | BackPressed | OnRelease BackReleased", 10 },
+    { "Pause", "DoPause", 11 },
+    { "DPadUp", "DoDPadUp", 12 },
+    { "DPadDown", "DoDPadDown", 13 },
+    { "DPadLeft", "DoDPadLeft", 14 },
+    { "DPadRight", "DoDPadRight", 15 },
+};
+
+enum PadInputIndex {
+    PAD_A = 0, PAD_B, PAD_X, PAD_Y, PAD_LB, PAD_RB, PAD_LT, PAD_RT,
+    PAD_L3, PAD_R3, PAD_BACK, PAD_START, PAD_DUP, PAD_DDOWN, PAD_DLEFT,
+    PAD_DRIGHT, PAD_INPUT_COUNT
+};
+struct PadActionDef {
+    const char* id;
+    int defaultInput;
+};
+const PadActionDef kPadActions[kPadActionCount] = {
+    { "Jump", PAD_A }, { "Grab", PAD_B }, { "Attack", PAD_X },
+    { "HeavyAttack", PAD_Y }, { "Locator", PAD_LB }, { "Distract", PAD_RB },
+    { "Aim", PAD_LT }, { "Block", PAD_RT }, { "Sprint", PAD_L3 },
+    { "Cloud", PAD_R3 }, { "Back", PAD_BACK }, { "Start", PAD_START },
+    { "DPadUp", PAD_DUP }, { "DPadDown", PAD_DDOWN },
+    { "DPadLeft", PAD_DLEFT }, { "DPadRight", PAD_DRIGHT },
+};
+const char* kPadTokens[PAD_INPUT_COUNT] = {
+    "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
+    "L3", "R3", "Back", "Start", "DUp", "DDown", "DLeft", "DRight"
+};
+const WORD kPadBits[PAD_INPUT_COUNT] = {
+    0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0, 0,
+    0x0040, 0x0080, 0x0020, 0x0010, 0x0001, 0x0002, 0x0004, 0x0008
+};
+
+char g_kbmBound[kKbmActionCount][40];
+int g_padPhys[kPadActionCount];
+int g_padPhysLoaded[kPadActionCount];
+
+struct KbmToken {
+    int vk;
+    const char* name;
+};
+const KbmToken kKbmTokens[] = {
+    { 'A', "A" }, { 'B', "B" }, { 'C', "C" }, { 'D', "D" }, { 'E', "E" },
+    { 'F', "F" }, { 'G', "G" }, { 'H', "H" }, { 'I', "I" }, { 'J', "J" },
+    { 'K', "K" }, { 'L', "L" }, { 'M', "M" }, { 'N', "N" }, { 'O', "O" },
+    { 'P', "P" }, { 'Q', "Q" }, { 'R', "R" }, { 'S', "S" }, { 'T', "T" },
+    { 'U', "U" }, { 'V', "V" }, { 'W', "W" }, { 'X', "X" }, { 'Y', "Y" },
+    { 'Z', "Z" },
+    { '0', "Zero" }, { '1', "One" }, { '2', "Two" }, { '3', "Three" },
+    { '4', "Four" }, { '5', "Five" }, { '6', "Six" }, { '7', "Seven" },
+    { '8', "Eight" }, { '9', "Nine" },
+    { VK_SPACE, "SpaceBar" }, { VK_RETURN, "Enter" }, { VK_TAB, "Tab" },
+    { VK_BACK, "BackSpace" }, { VK_ESCAPE, "Escape" },
+    { VK_LSHIFT, "LeftShift" }, { VK_RSHIFT, "RightShift" },
+    { VK_LCONTROL, "LeftControl" }, { VK_RCONTROL, "RightControl" },
+    { VK_LMENU, "LeftAlt" }, { VK_RMENU, "RightAlt" },
+    { VK_UP, "Up" }, { VK_DOWN, "Down" }, { VK_LEFT, "Left" },
+    { VK_RIGHT, "Right" }, { VK_INSERT, "Insert" }, { VK_DELETE, "Delete" },
+    { VK_HOME, "Home" }, { VK_END, "End" }, { VK_PRIOR, "PageUp" },
+    { VK_NEXT, "PageDown" },
+    { VK_F1, "F1" }, { VK_F2, "F2" }, { VK_F3, "F3" }, { VK_F4, "F4" },
+    { VK_F5, "F5" }, { VK_F6, "F6" }, { VK_F7, "F7" }, { VK_F8, "F8" },
+    { VK_F9, "F9" }, { VK_F11, "F11" }, { VK_F12, "F12" },
+    { VK_OEM_1, "Semicolon" }, { VK_OEM_PLUS, "Equals" },
+    { VK_OEM_COMMA, "Comma" }, { VK_OEM_MINUS, "Minus" },
+    { VK_OEM_PERIOD, "Period" }, { VK_OEM_2, "Slash" },
+    { VK_OEM_3, "Tilde" }, { VK_OEM_4, "LeftBracket" },
+    { VK_OEM_5, "Backslash" }, { VK_OEM_6, "RightBracket" },
+    { VK_OEM_7, "Quote" },
+    { VK_LBUTTON, "LeftMouseButton" }, { VK_RBUTTON, "RightMouseButton" },
+    { VK_MBUTTON, "MiddleMouseButton" }, { VK_XBUTTON1, "ThumbMouseButton" },
+    { VK_XBUTTON2, "ThumbMouseButton2" },
+};
+const int kKbmTokenCount = (int)(sizeof(kKbmTokens) / sizeof(kKbmTokens[0]));
+
+bool IsKbmToken(const char* token) {
+    if (!token || !token[0]) return false;
+    for (int i = 0; i < kKbmTokenCount; ++i) {
+        if (strcmp(kKbmTokens[i].name, token) == 0) return true;
+    }
+    return false;
+}
+
+int PadTokenIndex(const char* token) {
+    if (!token || !token[0]) return -1;
+    for (int i = 0; i < PAD_INPUT_COUNT; ++i) {
+        if (strcmp(kPadTokens[i], token) == 0) return i;
+    }
+    return -1;
+}
+
+void NormalizeCommand(const char* in, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    size_t used = 0;
+    bool pendingSpace = false;
+    for (const char* p = in ? in : ""; *p; ++p) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (used > 0) pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace && used + 1 < outSize) out[used++] = ' ';
+        pendingSpace = false;
+        if (used + 1 < outSize) out[used++] = (char)c;
+    }
+    out[used] = 0;
+}
+
+void LoadBindingProfile(const char* ini) {
+    bool kbmChanged = false;
+    char buffer[64];
+    for (int i = 0; i < kKbmActionCount; ++i) {
+        char key[64];
+        _snprintf_s(key, sizeof(key), _TRUNCATE, "Kbm_%s", kKbmActions[i].id);
+        buffer[0] = '\0';
+        GetPrivateProfileStringA("Bindings", key, "", buffer, sizeof(buffer), ini);
+        const char* chosen = IsKbmToken(buffer) ? buffer : "";
+        if (strcmp(g_kbmBound[i], chosen) != 0) {
+            strncpy_s(g_kbmBound[i], sizeof(g_kbmBound[i]), chosen, _TRUNCATE);
+            kbmChanged = true;
+        }
+    }
+    bool padActive = false;
+    for (int i = 0; i < kPadActionCount; ++i) {
+        char key[64];
+        _snprintf_s(key, sizeof(key), _TRUNCATE, "Pad_%s", kPadActions[i].id);
+        buffer[0] = '\0';
+        GetPrivateProfileStringA("Bindings", key, kPadTokens[kPadActions[i].defaultInput],
+                                 buffer, sizeof(buffer), ini);
+        int idx = PadTokenIndex(buffer);
+        if (idx < 0) idx = kPadActions[i].defaultInput;
+        g_padPhysLoaded[i] = idx;
+        g_padPhys[i] = idx;
+        if (idx != kPadActions[i].defaultInput) padActive = true;
+    }
+    InterlockedExchange(&g_padRemapActive, padActive ? 1 : 0);
+    if (kbmChanged) InterlockedExchange(&g_kbmDirty, 1);
+    static int loggedKbm = -1, loggedPad = -1;
+    int changedKbm = 0, changedPad = 0;
+    for (int i = 0; i < kKbmActionCount; ++i) if (g_kbmBound[i][0]) ++changedKbm;
+    for (int i = 0; i < kPadActionCount; ++i)
+        if (g_padPhys[i] != kPadActions[i].defaultInput) ++changedPad;
+    if (changedKbm != loggedKbm || changedPad != loggedPad) {
+        if (loggedKbm >= 0 || changedKbm > 0 || changedPad > 0) {
+            Log(EE_LEVEL_INFO, "input: binding profile - %d KBM override(s), "
+                "%d gamepad override(s)", changedKbm, changedPad);
+        }
+        loggedKbm = changedKbm;
+        loggedPad = changedPad;
+    }
+}
+
+void ApplyPadRemap(XINPUT_STATE* state, WORD srcButtons, BYTE srcLT, BYTE srcRT) {
+    if (!state) return;
+    WORD outButtons = 0;
+    BYTE outLT = 0, outRT = 0;
+    for (int a = 0; a < kPadActionCount; ++a) {
+        const int p = g_padPhys[a];
+        if (p < 0 || p >= PAD_INPUT_COUNT) continue;
+        bool pressed = false;
+        int analog = 0;
+        if (p == PAD_LT) { analog = srcLT; pressed = srcLT > 64; }
+        else if (p == PAD_RT) { analog = srcRT; pressed = srcRT > 64; }
+        else { pressed = (srcButtons & kPadBits[p]) != 0; analog = pressed ? 255 : 0; }
+        if (a == PAD_LT) outLT = pressed ? (BYTE)analog : 0;
+        else if (a == PAD_RT) outRT = pressed ? (BYTE)analog : 0;
+        else if (pressed) outButtons |= kPadBits[a];
+    }
+    state->Gamepad.wButtons = outButtons;
+    state->Gamepad.bLeftTrigger = outLT;
+    state->Gamepad.bRightTrigger = outRT;
+}
+
+volatile LONG g_captureMode = 0;
+volatile LONG g_captureResultReady = 0;
+char g_captureResult[40] = { 0 };
+DWORD g_captureStartTick = 0;
+bool g_captureHavePrev = false;
+unsigned char g_capturePrevKbm[sizeof(kKbmTokens) / sizeof(kKbmTokens[0])];
+WORD g_capturePrevPadButtons = 0;
+BYTE g_capturePrevLT = 0, g_capturePrevRT = 0;
+bool g_capturePrevEsc = false;
+
+void FinishCapture(const char* token) {
+    strncpy_s(g_captureResult, sizeof(g_captureResult), token, _TRUNCATE);
+    InterlockedExchange(&g_captureResultReady, 1);
+    InterlockedExchange(&g_captureMode, 0);
+}
+
+void PollCapture(WORD padButtons, BYTE padLT, BYTE padRT) {
+    const LONG mode = InterlockedCompareExchange(&g_captureMode, 0, 0);
+    if (mode == 0) return;
+    const DWORD now = GetTickCount();
+    if (now - g_captureStartTick < 150) {
+        g_captureHavePrev = false;
+        return;
+    }
+    if (mode == 2) {
+        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if (escDown && !g_capturePrevEsc) {
+            InterlockedExchange(&g_captureMode, 0);
+            return;
+        }
+        g_capturePrevEsc = escDown;
+    }
+    if (mode == 1) {
+        bool states[kKbmTokenCount];
+        int escIndex = -1;
+        for (int i = 0; i < kKbmTokenCount; ++i) {
+            states[i] = (GetAsyncKeyState(kKbmTokens[i].vk) & 0x8000) != 0;
+            if (kKbmTokens[i].vk == VK_ESCAPE) escIndex = i;
+        }
+        if (escIndex >= 0 && states[escIndex] &&
+            (!g_captureHavePrev || !g_capturePrevKbm[escIndex])) {
+            InterlockedExchange(&g_captureMode, 0);
+            return;
+        }
+        if (g_captureHavePrev) {
+            for (int i = 0; i < kKbmTokenCount; ++i) {
+                if (kKbmTokens[i].vk == VK_ESCAPE) continue;
+                if (states[i] && !g_capturePrevKbm[i]) {
+                    FinishCapture(kKbmTokens[i].name);
+                    return;
+                }
+            }
+        }
+        for (int i = 0; i < kKbmTokenCount; ++i)
+            g_capturePrevKbm[i] = states[i] ? 1 : 0;
+        g_captureHavePrev = true;
+        return;
+    }
+    if (mode == 2) {
+        bool states[PAD_INPUT_COUNT];
+        for (int p = 0; p < PAD_INPUT_COUNT; ++p) {
+            if (p == PAD_LT) states[p] = padLT > 64;
+            else if (p == PAD_RT) states[p] = padRT > 64;
+            else states[p] = (padButtons & kPadBits[p]) != 0;
+        }
+        if (g_captureHavePrev) {
+            for (int p = 0; p < PAD_INPUT_COUNT; ++p) {
+                bool prev = false;
+                if (p == PAD_LT) prev = g_capturePrevLT > 64;
+                else if (p == PAD_RT) prev = g_capturePrevRT > 64;
+                else prev = (g_capturePrevPadButtons & kPadBits[p]) != 0;
+                if (states[p] && !prev) {
+                    FinishCapture(kPadTokens[p]);
+                    return;
+                }
+            }
+        }
+        g_capturePrevPadButtons = padButtons;
+        g_capturePrevLT = padLT;
+        g_capturePrevRT = padRT;
+        g_captureHavePrev = true;
+        return;
+    }
+}
+
+const uintptr_t kRvaGNamesRebind = 0x0202B954;
+typedef void (__fastcall *ProcessEventRebindFn)(void* self, void* edx,
+                                                void* function, void* parms,
+                                                void* result);
+
+int FindGNameIndex(const char* name) {
+    if (!g_mainBase || !name || !name[0]) return -1;
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaGNamesRebind);
+    void* const* entries = *(void* const* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || count == 0 || count > 500000) return -1;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned char* entry = (const unsigned char*)entries[i];
+        if (!entry) continue;
+        const unsigned flags = *(const unsigned*)(entry + 8);
+        const unsigned char* text = entry + 0x10;
+        if (flags & 1) {
+            const wchar_t* wide = (const wchar_t*)text;
+            bool match = true;
+            for (int k = 0; name[k]; ++k) {
+                if (wide[k] != (wchar_t)(unsigned char)name[k]) { match = false; break; }
+            }
+            if (match && wide[strlen(name)] == 0) return (int)i;
+        } else {
+            if (strcmp((const char*)text, name) == 0) return (int)i;
+        }
+    }
+    return -1;
+}
+
+bool GNameToString(int nameIndex, char* out, size_t outSize) {
+    if (!out || outSize < 2 || nameIndex < 0) return false;
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaGNamesRebind);
+    void* const* entries = *(void* const* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || (unsigned)nameIndex >= count) return false;
+    const unsigned char* entry = (const unsigned char*)entries[nameIndex];
+    if (!entry) return false;
+    const unsigned flags = *(const unsigned*)(entry + 8);
+    const unsigned char* text = entry + 0x10;
+    size_t n = 0;
+    if (flags & 1) {
+        const wchar_t* wide = (const wchar_t*)text;
+        while (n + 1 < outSize && wide[n]) {
+            if (wide[n] < 32 || wide[n] > 126) return false;
+            out[n] = (char)wide[n];
+            ++n;
+        }
+    } else {
+        while (n + 1 < outSize && text[n]) {
+            if (text[n] < 32 || text[n] > 126) return false;
+            out[n] = (char)text[n];
+            ++n;
+        }
+    }
+    out[n] = 0;
+    return n > 0;
+}
+
+const unsigned char* BindingsArray(void* playerInput, int bindingsOffset,
+                                   int* outCount) {
+    if (outCount) *outCount = 0;
+    if (!playerInput || bindingsOffset <= 0) return NULL;
+    const unsigned char* array = (const unsigned char*)playerInput + bindingsOffset;
+    const unsigned char* data = *(const unsigned char* const*)array;
+    const int count = *(const int*)(array + 4);
+    if (!data || count <= 0 || count > 4096) return NULL;
+    if (outCount) *outCount = count;
+    return data;
+}
+
+bool ReadBindCommand(void* playerInput, int bindingsOffset, const char* keyName,
+                     wchar_t* out, size_t outChars) {
+    if (!playerInput || bindingsOffset <= 0 || !out || outChars < 2) return false;
+    const int nameIndex = FindGNameIndex(keyName);
+    if (nameIndex < 0) return false;
+    int count = 0;
+    const unsigned char* data = BindingsArray(playerInput, bindingsOffset, &count);
+    if (!data) return false;
+    for (int i = 0; i < count; ++i) {
+        const unsigned char* entry = data + i * 24;
+        const int entryName = *(const int*)entry;
+        if (entryName != nameIndex) continue;
+        const wchar_t* text = *(const wchar_t* const*)(entry + 8);
+        const int textCount = *(const int*)(entry + 12);
+        if (!text || textCount <= 0) { out[0] = 0; return true; }
+        size_t n = 0;
+        const size_t limit = (size_t)textCount;
+        while (n + 1 < outChars && n < limit && text[n]) {
+            out[n] = text[n];
+            ++n;
+        }
+        out[n] = 0;
+        return true;
+    }
+    return false;
+}
+
+bool SetBindCommand(void* playerInput, void* playerInputClass, const char* keyName,
+                    const wchar_t* command) {
+    if (!playerInput || !playerInputClass || !keyName || !command) return false;
+    const int nameIndex = FindGNameIndex(keyName);
+    if (nameIndex < 0) return false;
+    void* function = FindFunctionOnClass(playerInputClass, "SetBind");
+    if (!function) return false;
+    void* const* vtable = *(void* const* const*)playerInput;
+    if (!vtable || !vtable[64]) return false;
+    unsigned char params[256];
+    memset(params, 0, sizeof(params));
+    *(int*)(params + 0) = nameIndex;
+    *(int*)(params + 4) = 0;
+    wchar_t* text = const_cast<wchar_t*>(command);
+    const int length = (int)wcslen(command) + 1;
+    *(wchar_t**)(params + 8) = text;
+    *(int*)(params + 12) = length;
+    *(int*)(params + 16) = length;
+    ((ProcessEventRebindFn)vtable[64])(playerInput, NULL, function, params, NULL);
+    return true;
+}
+
+bool UnbindKeyName(void* playerController, void* pcClass, const char* keyName) {
+    if (!playerController || !pcClass || !keyName) return false;
+    const int nameIndex = FindGNameIndex(keyName);
+    if (nameIndex < 0) return false;
+    void* function = FindFunctionOnClass(pcClass, "UnbindKey");
+    if (!function) return false;
+    void* const* vtable = *(void* const* const*)playerController;
+    if (!vtable || !vtable[64]) return false;
+    unsigned char params[64];
+    memset(params, 0, sizeof(params));
+    *(int*)(params + 0) = nameIndex;
+    *(int*)(params + 4) = 0;
+    ((ProcessEventRebindFn)vtable[64])(playerController, NULL, function, params, NULL);
+    return true;
+}
+
+struct KbmRuntime {
+    void* playerInput;
+    void* playerController;
+    wchar_t command[kKbmActionCount][176];
+    bool haveCommand[kKbmActionCount];
+    char origKeys[kKbmActionCount][kKbmMaxOrigKeys][40];
+    int origKeyCount[kKbmActionCount];
+    bool applied;
+    char lastOverrideKeys[kKbmActionCount][40];
+    int lastOverrideKeyCount;
+    DWORD lastVerifyTick;
+};
+KbmRuntime g_kbm = { 0 };
+
+bool CommandsEqual(const wchar_t* a, const wchar_t* b) {
+    return a && b && wcscmp(a, b) == 0;
+}
+
+bool CommandMatchesSignature(const wchar_t* command, const char* signature) {
+    if (!command || !signature) return false;
+    char narrow[256] = { 0 };
+    size_t n = 0;
+    for (const wchar_t* p = command; *p && n + 1 < sizeof(narrow); ++p) {
+        if (*p < 32 || *p > 126) return false;
+        narrow[n++] = (char)*p;
+    }
+    narrow[n] = 0;
+    char a[256] = { 0 }, b[256] = { 0 };
+    NormalizeCommand(narrow, a, sizeof(a));
+    NormalizeCommand(signature, b, sizeof(b));
+    return strcmp(a, b) == 0;
+}
+
+bool IsAnyOriginalKey(const char* keyName) {
+    for (int a = 0; a < kKbmActionCount; ++a) {
+        for (int k = 0; k < g_kbm.origKeyCount[a]; ++k) {
+            if (strcmp(g_kbm.origKeys[a][k], keyName) == 0) return true;
+        }
+    }
+    return false;
+}
+
+void CaptureKbmOriginals(void* playerInput, int bindingsOffset) {
+    memset(g_kbm.haveCommand, 0, sizeof(g_kbm.haveCommand));
+    memset(g_kbm.origKeyCount, 0, sizeof(g_kbm.origKeyCount));
+    int count = 0;
+    const unsigned char* data = BindingsArray(playerInput, bindingsOffset, &count);
+    if (!data) return;
+    for (int i = 0; i < count; ++i) {
+        const unsigned char* entry = data + i * 24;
+        const int nidx = *(const int*)entry;
+        char keyName[40] = { 0 };
+        if (!GNameToString(nidx, keyName, sizeof(keyName))) continue;
+        if (!IsKbmToken(keyName)) continue;
+        const int textCount = *(const int*)(entry + 12);
+        const wchar_t* text = *(const wchar_t* const*)(entry + 8);
+        if (!text || textCount <= 0) continue;
+        for (int a = 0; a < kKbmActionCount; ++a) {
+            if (!CommandMatchesSignature(text, kKbmActions[a].command)) continue;
+            if (!g_kbm.haveCommand[a]) {
+                size_t n = 0;
+                while (n + 1 < 176 && n < (size_t)textCount && text[n]) {
+                    g_kbm.command[a][n] = text[n];
+                    ++n;
+                }
+                g_kbm.command[a][n] = 0;
+                g_kbm.haveCommand[a] = (n > 0);
+            }
+            int& keyCount = g_kbm.origKeyCount[a];
+            bool duplicate = false;
+            for (int k = 0; k < keyCount; ++k) {
+                if (strcmp(g_kbm.origKeys[a][k], keyName) == 0) { duplicate = true; break; }
+            }
+            if (!duplicate && keyCount < kKbmMaxOrigKeys) {
+                strncpy_s(g_kbm.origKeys[a][keyCount], 40, keyName, _TRUNCATE);
+                ++keyCount;
+            }
+            break;
+        }
+    }
+}
+
+void ApplyKbmBindings(void* playerController, void* playerInput, int bindingsOffset) {
+    if (!playerController || !playerInput || bindingsOffset <= 0) return;
+    const unsigned char* pcClassPtr = (const unsigned char*)playerController;
+    const unsigned char* piClassPtr = (const unsigned char*)playerInput;
+    void* pcClass = *(void* const*)(pcClassPtr + 0x30);
+    void* piClass = *(void* const*)(piClassPtr + 0x30);
+    if (!pcClass || !piClass) return;
+
+    if (g_kbm.playerInput != playerInput || g_kbm.playerController != playerController) {
+        g_kbm.playerInput = playerInput;
+        g_kbm.playerController = playerController;
+        g_kbm.applied = false;
+        g_kbm.lastOverrideKeyCount = 0;
+        g_kbm.lastVerifyTick = 0;
+        CaptureKbmOriginals(playerInput, bindingsOffset);
+        InterlockedExchange(&g_kbmDirty, 1);
+    }
+
+    const DWORD now = GetTickCount();
+    const bool dirty = InterlockedExchange(&g_kbmDirty, 0) != 0;
+    int changed = 0;
+    for (int i = 0; i < kKbmActionCount; ++i) if (g_kbmBound[i][0]) ++changed;
+    if (!dirty) {
+        if (!g_kbm.applied) return;
+        if (now - g_kbm.lastVerifyTick < 2000) return;
+        g_kbm.lastVerifyTick = now;
+        bool drift = false;
+        for (int i = 0; i < kKbmActionCount && !drift; ++i) {
+            if (!g_kbm.haveCommand[i]) continue;
+            if (g_kbmBound[i][0]) {
+                wchar_t cmd[176] = { 0 };
+                if (!ReadBindCommand(playerInput, bindingsOffset, g_kbmBound[i],
+                                     cmd, 176) ||
+                    !CommandsEqual(cmd, g_kbm.command[i])) {
+                    drift = true;
+                }
+                for (int k = 0; k < g_kbm.origKeyCount[i] && !drift; ++k) {
+                    wchar_t oldCmd[176] = { 0 };
+                    if (ReadBindCommand(playerInput, bindingsOffset,
+                                        g_kbm.origKeys[i][k], oldCmd, 176) &&
+                        oldCmd[0]) {
+                        /* An original key may legitimately carry another
+                           action's override after a swap. */
+                        bool takenByOverride = false;
+                        for (int a = 0; a < kKbmActionCount; ++a) {
+                            if (g_kbmBound[a][0] &&
+                                strcmp(g_kbmBound[a], g_kbm.origKeys[i][k]) == 0) {
+                                takenByOverride = true;
+                                break;
+                            }
+                        }
+                        if (!takenByOverride) drift = true;
+                    }
+                }
+            } else {
+                for (int k = 0; k < g_kbm.origKeyCount[i] && !drift; ++k) {
+                    const char* key = g_kbm.origKeys[i][k];
+                    bool overriddenElsewhere = false;
+                    for (int a = 0; a < kKbmActionCount; ++a) {
+                        if (g_kbmBound[a][0] && strcmp(g_kbmBound[a], key) == 0) {
+                            overriddenElsewhere = true;
+                            break;
+                        }
+                    }
+                    if (overriddenElsewhere) continue;
+                    wchar_t cmd[176] = { 0 };
+                    if (!ReadBindCommand(playerInput, bindingsOffset, key, cmd, 176) ||
+                        !CommandsEqual(cmd, g_kbm.command[i])) {
+                        drift = true;
+                    }
+                }
+            }
+        }
+        if (!drift) return;
+    }
+
+    if (changed == 0) {
+        if (!g_kbm.applied) return;
+        for (int i = 0; i < g_kbm.lastOverrideKeyCount; ++i) {
+            const char* key = g_kbm.lastOverrideKeys[i];
+            if (!IsAnyOriginalKey(key)) {
+                UnbindKeyName(playerController, pcClass, key);
+                UnbindKeyName(playerController, pcClass, key);
+            }
+        }
+        for (int i = 0; i < kKbmActionCount; ++i) {
+            if (!g_kbm.haveCommand[i]) continue;
+            for (int k = 0; k < g_kbm.origKeyCount[i]; ++k) {
+                const char* key = g_kbm.origKeys[i][k];
+                wchar_t cmd[176] = { 0 };
+                if (!ReadBindCommand(playerInput, bindingsOffset, key, cmd, 176) ||
+                    !CommandsEqual(cmd, g_kbm.command[i])) {
+                    SetBindCommand(playerInput, piClass, key, g_kbm.command[i]);
+                }
+            }
+        }
+        g_kbm.applied = false;
+        g_kbm.lastOverrideKeyCount = 0;
+        Log(EE_LEVEL_INFO, "input: kbm bindings restored to defaults");
+        return;
+    }
+
+    /* Phase 1: unbind every original key of every overridden action. */
+    for (int i = 0; i < kKbmActionCount; ++i) {
+        if (!g_kbm.haveCommand[i] || !g_kbmBound[i][0]) continue;
+        for (int k = 0; k < g_kbm.origKeyCount[i]; ++k) {
+            UnbindKeyName(playerController, pcClass, g_kbm.origKeys[i][k]);
+            UnbindKeyName(playerController, pcClass, g_kbm.origKeys[i][k]);
+        }
+    }
+    /* Phase 2: drop stale override keys from a previous application. */
+    for (int i = 0; i < g_kbm.lastOverrideKeyCount; ++i) {
+        const char* key = g_kbm.lastOverrideKeys[i];
+        if (IsAnyOriginalKey(key)) continue;
+        bool stillUsed = false;
+        for (int a = 0; a < kKbmActionCount; ++a) {
+            if (strcmp(g_kbmBound[a], key) == 0) { stillUsed = true; break; }
+        }
+        if (!stillUsed) {
+            UnbindKeyName(playerController, pcClass, key);
+            UnbindKeyName(playerController, pcClass, key);
+        }
+    }
+    /* Phase 3: bind overrides, then restore untouched-original keys of every
+       non-overridden action whose key is not claimed by an override. */
+    int bound = 0;
+    g_kbm.lastOverrideKeyCount = 0;
+    for (int i = 0; i < kKbmActionCount; ++i) {
+        if (!g_kbm.haveCommand[i] || !g_kbmBound[i][0]) continue;
+        const char* key = g_kbmBound[i];
+        wchar_t cmd[176] = { 0 };
+        const bool already = ReadBindCommand(playerInput, bindingsOffset, key,
+                                             cmd, 176) &&
+                             CommandsEqual(cmd, g_kbm.command[i]);
+        if (!already && SetBindCommand(playerInput, piClass, key, g_kbm.command[i])) {
+            ++bound;
+        }
+        if (g_kbm.lastOverrideKeyCount < kKbmActionCount) {
+            strncpy_s(g_kbm.lastOverrideKeys[g_kbm.lastOverrideKeyCount++], 40,
+                      key, _TRUNCATE);
+        }
+    }
+    for (int i = 0; i < kKbmActionCount; ++i) {
+        if (!g_kbm.haveCommand[i] || g_kbmBound[i][0]) continue;
+        for (int k = 0; k < g_kbm.origKeyCount[i]; ++k) {
+            const char* key = g_kbm.origKeys[i][k];
+            bool overriddenElsewhere = false;
+            for (int a = 0; a < kKbmActionCount; ++a) {
+                if (g_kbmBound[a][0] && strcmp(g_kbmBound[a], key) == 0) {
+                    overriddenElsewhere = true;
+                    break;
+                }
+            }
+            if (overriddenElsewhere) continue;
+            wchar_t cmd[176] = { 0 };
+            if (!ReadBindCommand(playerInput, bindingsOffset, key, cmd, 176) ||
+                !CommandsEqual(cmd, g_kbm.command[i])) {
+                if (SetBindCommand(playerInput, piClass, key, g_kbm.command[i])) {
+                    ++bound;
+                }
+            }
+        }
+    }
+    g_kbm.applied = true;
+    g_kbm.lastVerifyTick = now;
+    char summary[512] = { 0 };
+    size_t used = 0;
+    for (int i = 0; i < kKbmActionCount; ++i) {
+        if (!g_kbmBound[i][0]) continue;
+        const int n = _snprintf_s(summary + used, sizeof(summary) - used,
+                                  _TRUNCATE, "%s%s=%s", used ? ", " : "",
+                                  kKbmActions[i].id, g_kbmBound[i]);
+        if (n > 0) used += (size_t)n;
+        if (used >= sizeof(summary) - 1) break;
+    }
+    Log(EE_LEVEL_INFO, "input: kbm bindings applied (%d override(s), %d key(s) "
+        "written): %s", changed, bound, summary);
+}
+
 /* ---- combat encounter tracking (F-350) ------------------------------------
    MKPawn_Monkey.InCombat is only a short event timer (onStrikeImpactedOnMe,
    onStrikeBlockedByMe, onEnemySpottedYou -> SetTimer(CombatTimeout,
@@ -1044,6 +1755,8 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                              &g_ui.invertMouseOff, &g_ui.invertMouseMask);
                 FindProperty(g_ui.mkInputClass, "bInvertTurn",
                              &g_ui.invertTurnOff, &g_ui.invertTurnMask);
+                FindProperty(g_ui.mkInputClass, "Bindings",
+                             &g_ui.bindingsOff, NULL);
                 FindProperty(g_ui.mkInputClass, "m_RightInputDeadzone",
                              &g_ui.stickDeadzoneOff, NULL);
                 FindProperty(g_ui.mkInputClass, "m_RightInputExponent",
@@ -1336,6 +2049,15 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_stickTrackedInput = NULL;
+        }
+    }
+    if (g_ui.mkInput && g_ui.playerController && g_ui.bindingsOff > 0) {
+        __try {
+            ApplyKbmBindings(g_ui.playerController, g_ui.mkInput,
+                             g_ui.bindingsOff);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_kbm.playerInput = NULL;   /* force re-resolve on next poll */
+            InterlockedExchange(&g_kbmDirty, 1);
         }
     }
     InterlockedExchange(&g_uiStateBits, bits);
@@ -2692,8 +3414,13 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
 
     const bool realConnected = (result == ERROR_SUCCESS && state != NULL);
     const WORD realButtons = realConnected ? state->Gamepad.wButtons : 0;
+    const BYTE realLT = realConnected ? state->Gamepad.bLeftTrigger : 0;
+    const BYTE realRT = realConnected ? state->Gamepad.bRightTrigger : 0;
     const bool padActive = realConnected ?
         PadIsActive((const XInputState*)state) : false;
+    if (userIndex == 0) {
+        PollCapture(realConnected ? realButtons : 0, realLT, realRT);
+    }
 
     if (g_blockMask != 0) {
         if (realConnected) {
@@ -3001,6 +3728,12 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         state->Gamepad.wButtons = buttons;
         if (g_photoActive) {
             ApplyPhotoGamepadState(state, realButtons);
+        } else if (userIndex == 0 &&
+                   InterlockedCompareExchange(&g_padRemapActive, 0, 0) != 0 &&
+                   (InterlockedCompareExchange(&g_uiStateBits, 0, 0) &
+                    (EE_INPUT_UI_DEBUG_MODE1 | EE_INPUT_UI_DEBUG_MODE2)) == 0) {
+            ApplyPadRemap(state, buttons, state->Gamepad.bLeftTrigger,
+                          state->Gamepad.bRightTrigger);
         }
     }
     UpdateUiStateCache(now);
@@ -3154,6 +3887,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8A* self,
         return DIERR_NOTINITIALIZED;
     }
     NoteDevicePoll(self, size);
+    if (InterlockedCompareExchange(&g_captureMode, 0, 0) == 1) {
+        PollCapture(0, 0, 0);
+    }
     if (g_blockMask == 0 && IsMouseDevice(self)) {
         ServiceMenuHotswap();
     }
@@ -3207,6 +3943,9 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8A* self,
         return DIERR_NOTINITIALIZED;
     }
     NoteDevicePoll(self, 0);
+    if (InterlockedCompareExchange(&g_captureMode, 0, 0) == 1) {
+        PollCapture(0, 0, 0);
+    }
     if (g_blockMask == 0 && IsMouseDevice(self)) {
         ServiceMenuHotswap();
     }
@@ -3490,6 +4229,57 @@ extern "C" __declspec(dllexport) int __cdecl EEInputPhotoGetStepCount(void) {
 
 extern "C" __declspec(dllexport) float __cdecl EEInputPhotoGetStepDelta(void) {
     return g_photoStepDelta;
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputBeginCapture(int kind) {
+    InterlockedExchange(&g_captureResultReady, 0);
+    g_captureResult[0] = 0;
+    g_captureStartTick = GetTickCount();
+    g_captureHavePrev = false;
+    g_capturePrevEsc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    InterlockedExchange(&g_captureMode, kind == 1 ? 2 : 1);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEInputCancelCapture(void) {
+    InterlockedExchange(&g_captureMode, 0);
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputCaptureActive(void) {
+    return InterlockedCompareExchange(&g_captureMode, 0, 0) != 0 ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputTakeCapturedInput(
+    char* out, int outSize) {
+    if (InterlockedCompareExchange(&g_captureResultReady, 0, 0) == 0) {
+        return 0;
+    }
+    if (out && outSize > 0) {
+        strncpy_s(out, (size_t)outSize, g_captureResult, _TRUNCATE);
+    }
+    InterlockedExchange(&g_captureResultReady, 0);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEInputGetKbmOriginalKeys(
+    int actionIndex, char* out, int outSize) {
+    if (!out || outSize < 2 || actionIndex < 0 ||
+        actionIndex >= kKbmActionCount) {
+        return 0;
+    }
+    out[0] = 0;
+    const int count = g_kbm.origKeyCount[actionIndex];
+    if (count <= 0) return 0;
+    size_t used = 0;
+    for (int k = 0; k < count; ++k) {
+        const int n = _snprintf_s(out + used, (size_t)outSize - used, _TRUNCATE,
+                                  "%s%s", used ? " / " : "",
+                                  g_kbm.origKeys[actionIndex][k]);
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (used >= (size_t)outSize - 1) break;
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
