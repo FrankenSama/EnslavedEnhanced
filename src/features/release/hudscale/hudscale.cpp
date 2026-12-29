@@ -4631,14 +4631,19 @@ bool InstallSubtitleScale() {
    The backing box is queued on the same UCanvas before the first glyph pass of
    each frame via UCanvas.DrawRect (a tiny UnrealScript helper over DrawTile,
    using the canvas's own DefaultTexture = WhiteSquareTexture) and the canvas
-   DrawColor / CurX / CurY are restored immediately.  hudgui.asi exports a
-   per-Present frame counter (EEHudGuiFrameCounter); fill passes collected in
-   one frame (one line or several wrapped lines, four outline passes + one fill
-   each) become the previous block on the next frame, whose union rect is
-   queued at the first subtitle pass before any of that frame's glyphs, so a
+   DrawColor / CurX / CurY are restored immediately.  One caption draw cycle
+   reaches the blitter as back-to-back passes (tens of microseconds apart: four
+   outline passes + one fill per line, several lines for a wrapped caption);
+   separate draw cycles are milliseconds apart.  Fill passes collected in one
+   draw cycle become the previous block on the next cycle, whose union rect is
+   queued at the first subtitle pass before any of that cycle's glyphs, so a
    two-line subtitle gets one clean translucent rectangle with no double
-   blending.  A new caption is skipped for that one warm-up frame instead of
-   drawing the old box.  Only active when SubtitleBoxOpacity > 0.
+   blending.  A new caption is skipped for that one warm-up cycle instead of
+   drawing the old box.  (An earlier version keyed cycles off hudgui's
+   per-Present frame counter; the caption renderer can run two draw cycles
+   without the Present count advancing between them, every ~30 frames, which
+   dropped the box on that frame and made the subtitle background flicker.)
+   Only active when SubtitleBoxOpacity > 0.
 
    Horizontal/vertical shifts (percent of canvas width/height) and a side safe
    margin apply to every subtitle pass on both paths, so text and box move
@@ -5117,12 +5122,15 @@ void LayoutSubtitleLine(void* canvas, float* x, float* y, float scaleX,
 /* ---- backing box batching --------------------------------------------------
    A subtitle is drawn as five passes per line (four 1px outline copies plus
    the fill) and a wrapped caption is several lines, each with its own five
-   passes, all inside one frame.  hudgui.asi exports a per-Present frame
-   counter; lines are collected during the frame and the union box for the
-   whole block is queued at the first subtitle pass of the next frame, before
-   that frame's glyphs, so the translucent rectangle sits behind every line
-   without double blending.  If the frame counter is unavailable the current
-   fill line gets its own box just before its glyphs. */
+   passes, all inside one draw cycle.  Passes inside one cycle are called
+   back-to-back (tens of microseconds apart); separate cycles are milliseconds
+   apart (the frame interval, or shorter when the renderer runs two caption
+   cycles in one Present).  A QPC gap therefore marks the start of each cycle:
+   lines are collected during the cycle and the union box for the whole block
+   is queued at the first subtitle pass of the next cycle, before that cycle's
+   glyphs, so the translucent rectangle sits behind every line without double
+   blending.  The first draw of a new caption is a warm-up cycle (no box yet)
+   instead of showing the old box. */
 
 struct SubtitleLineBox {
     float left, top, right, bottom;
@@ -5133,25 +5141,14 @@ SubtitleLineBox g_subFrameLines[kMaxSubtitleLines];
 int g_subFrameLineCount = 0;
 SubtitleLineBox g_subPrevLines[kMaxSubtitleLines];
 int g_subPrevLineCount = 0;
-unsigned g_subFrameId = 0;
-unsigned g_subPrevFrameId = 0;
 DWORD g_subLastPassTick = 0;
-
-typedef unsigned (__cdecl *SubtitleFrameCounterFn)(void);
-SubtitleFrameCounterFn g_subFrameCounterFn = NULL;
-bool g_subFrameCounterTried = false;
-
-unsigned GetSubtitleFrameId() {
-    if (!g_subFrameCounterTried) {
-        g_subFrameCounterTried = true;
-        HMODULE hud = GetModuleHandleA("hudgui.asi");
-        if (hud) {
-            g_subFrameCounterFn = (SubtitleFrameCounterFn)GetProcAddress(
-                hud, "EEHudGuiFrameCounter");
-        }
-    }
-    return g_subFrameCounterFn ? g_subFrameCounterFn() : 0u;
-}
+LARGE_INTEGER g_subClockFreq;
+LARGE_INTEGER g_subLastPassQpc;
+bool g_subHavePassQpc = false;
+/* A gap longer than this between passes means a new caption draw cycle.  The
+   measured gap is 13-19 ms between cycles at 60 FPS and 13-115 us between the
+   passes of one cycle, so 2 ms separates them with a wide margin. */
+const long long kSubtitleNewDrawGapUs = 2000;
 
 unsigned HashSubtitleText(const void* textPtr) {
     const wchar_t* text = (const wchar_t*)textPtr;
@@ -5222,8 +5219,7 @@ void DrawSubtitleUnionBox(void* fcanvas, void* canvas,
 void ResetSubtitleBoxState() {
     g_subFrameLineCount = 0;
     g_subPrevLineCount = 0;
-    g_subFrameId = 0;
-    g_subPrevFrameId = 0;
+    g_subHavePassQpc = false;
 }
 
 void HandleSubtitlePass(void* fcanvas, void* canvas, void* text,
@@ -5231,7 +5227,8 @@ void HandleSubtitlePass(void* fcanvas, void* canvas, void* text,
                         int textW, int textH, float padX, float padY,
                         bool fillPass, const char* route) {
     if (!g_settings.enabled || g_settings.subtitleBoxOpacity == 0) {
-        if (g_subFrameLineCount > 0 || g_subPrevLineCount > 0) {
+        if (g_subFrameLineCount > 0 || g_subPrevLineCount > 0 ||
+            g_subHavePassQpc) {
             ResetSubtitleBoxState();
         }
         return;
@@ -5241,45 +5238,35 @@ void HandleSubtitlePass(void* fcanvas, void* canvas, void* text,
         ResetSubtitleBoxState();
     }
     g_subLastPassTick = now;
-    const unsigned frame = GetSubtitleFrameId();
-    const unsigned textHash = HashSubtitleText(text);
-    if (frame == 0) {
-        static bool loggedNoFrame = false;
-        if (!loggedNoFrame) {
-            loggedNoFrame = true;
-            Log(EE_LEVEL_INFO, "hudscale: subtitle box: frame counter unavailable, "
-                "drawing per-line boxes");
-        }
-        if (fillPass && textW > 0 && textH > 0) {
-            SubtitleLineBox line;
-            line.left = left - padX;
-            line.top = top - padY;
-            line.right = left + (float)textW * scaleX + padX;
-            line.bottom = top + (float)textH * scaleY + padY;
-            line.textHash = textHash;
-            DrawSubtitleUnionBox(fcanvas, canvas, &line, 1, route);
-        }
-        return;
+    if (g_subClockFreq.QuadPart == 0) {
+        QueryPerformanceFrequency(&g_subClockFreq);
     }
-    if (frame != g_subFrameId) {
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    long long sincePassUs = 0;
+    if (g_subHavePassQpc && g_subClockFreq.QuadPart > 0) {
+        sincePassUs = (qpc.QuadPart - g_subLastPassQpc.QuadPart) *
+                      1000000LL / g_subClockFreq.QuadPart;
+    }
+    const bool newDraw = !g_subHavePassQpc ||
+                         sincePassUs > kSubtitleNewDrawGapUs;
+    g_subLastPassQpc = qpc;
+    g_subHavePassQpc = true;
+    const unsigned textHash = HashSubtitleText(text);
+    if (newDraw) {
         if (g_subFrameLineCount > 0) {
             memcpy(g_subPrevLines, g_subFrameLines,
                    sizeof(SubtitleLineBox) * (size_t)g_subFrameLineCount);
             g_subPrevLineCount = g_subFrameLineCount;
-            g_subPrevFrameId = g_subFrameId;
         }
-        g_subFrameId = frame;
         g_subFrameLineCount = 0;
-        const bool continuous = g_subPrevLineCount > 0 &&
-            g_subPrevFrameId != 0 &&
-            (DWORD)(frame - g_subPrevFrameId) <= 2u;
-        if (continuous &&
+        if (g_subPrevLineCount > 0 &&
             BlockHasHash(g_subPrevLines, g_subPrevLineCount, textHash)) {
-            /* First subtitle pass of a new frame for the same block: queue the
-               union box before this frame's glyphs are drawn. */
+            /* First subtitle pass of a new draw cycle for the same block:
+               queue the union box before this cycle's glyphs are drawn. */
             DrawSubtitleUnionBox(fcanvas, canvas, g_subPrevLines,
                                  g_subPrevLineCount, route);
-        } else if (!BlockHasHash(g_subPrevLines, g_subPrevLineCount, textHash)) {
+        } else if (g_subPrevLineCount > 0) {
             /* A different caption started: forget the old block. */
             g_subPrevLineCount = 0;
         }
