@@ -84,6 +84,7 @@ std::string g_framecapIniPath;
 std::string g_inputIniPath;
 std::string g_photoIniPath;
 std::string g_audioIniPath;
+std::string g_comfortIniPath;
 std::string g_logFolder;
 std::string g_logPath;
 ImFont* g_fontPhoto = NULL;
@@ -754,6 +755,96 @@ bool FlushAudioValues(bool force) {
     g_audioFlushFailed = !ok;
     if (ok) {
         g_audioWritten = g_audioValues;
+    }
+    return ok;
+}
+
+/* ---- motion / visual comfort values (plugins\comfort.ini, [Comfort]) ------ */
+
+struct ComfortValues {
+    int screenShake;
+    int cameraBob;
+    int speedFov;
+    int flashing;
+    int colourblind;
+};
+
+ComfortValues g_comfortValues;
+ComfortValues g_comfortWritten;
+
+const char* kComfortIniDefaults =
+    "; Enslaved Enhanced - motion and visual comfort settings\r\n"
+    "[Comfort]\r\n"
+    "; 1 = apply the settings below; 0 restores stock behaviour.\r\n"
+    "Enabled=1\r\n"
+    "; Camera screen-shake intensity, percent (0 = no shake, 100 = authored).\r\n"
+    "ScreenShakePercent=100\r\n"
+    "; Walking/running camera sway (bob) amplitude, percent (0 = still, 100 = authored).\r\n"
+    "CameraBobPercent=100\r\n"
+    "; Speed/boost field-of-view widening toward the base FOV, percent (0 = none, 100 = authored).\r\n"
+    "SpeedFovPercent=100\r\n"
+    "; 1 = suppress the pulsing pain/damage full-screen overlay (mi_painDamage).\r\n"
+    "FlashingReduction=0\r\n"
+    "; Colour-blind HUD tint preset: 0 = off, 1 = deuteranopia, 2 = protanopia, 3 = tritanopia.\r\n"
+    "ColourblindPreset=0\r\n";
+
+void LoadComfortValues() {
+    const char* ini = g_comfortIniPath.empty() ? NULL : g_comfortIniPath.c_str();
+    g_comfortValues.screenShake = GetPrivateProfileIntA("Comfort", "ScreenShakePercent", 100, ini);
+    if (g_comfortValues.screenShake < 0) g_comfortValues.screenShake = 0;
+    if (g_comfortValues.screenShake > 100) g_comfortValues.screenShake = 100;
+    g_comfortValues.cameraBob = GetPrivateProfileIntA("Comfort", "CameraBobPercent", 100, ini);
+    if (g_comfortValues.cameraBob < 0) g_comfortValues.cameraBob = 0;
+    if (g_comfortValues.cameraBob > 100) g_comfortValues.cameraBob = 100;
+    g_comfortValues.speedFov = GetPrivateProfileIntA("Comfort", "SpeedFovPercent", 100, ini);
+    if (g_comfortValues.speedFov < 0) g_comfortValues.speedFov = 0;
+    if (g_comfortValues.speedFov > 100) g_comfortValues.speedFov = 100;
+    g_comfortValues.flashing = GetPrivateProfileIntA("Comfort", "FlashingReduction", 0, ini) != 0 ? 1 : 0;
+    g_comfortValues.colourblind = GetPrivateProfileIntA("Comfort", "ColourblindPreset", 0, ini);
+    if (g_comfortValues.colourblind < 0) g_comfortValues.colourblind = 0;
+    if (g_comfortValues.colourblind > 3) g_comfortValues.colourblind = 3;
+    g_comfortWritten = g_comfortValues;
+}
+
+DWORD g_lastComfortFlush = 0;
+bool g_comfortFlushFailed = false;
+
+bool FlushComfortValues(bool force) {
+    if (memcmp(&g_comfortValues, &g_comfortWritten, sizeof(g_comfortValues)) == 0) {
+        return true;
+    }
+    const DWORD now = GetTickCount();
+    if (!force && now - g_lastComfortFlush < 120) {
+        return false;
+    }
+    if (force && g_comfortFlushFailed && now - g_lastComfortFlush < 1000) {
+        return false;
+    }
+    g_lastComfortFlush = now;
+    bool ok = true;
+    if (g_comfortValues.screenShake != g_comfortWritten.screenShake) {
+        ok &= WriteIniInt("Comfort", "ScreenShakePercent", g_comfortValues.screenShake,
+                          g_comfortIniPath, "comfort.ini");
+    }
+    if (g_comfortValues.cameraBob != g_comfortWritten.cameraBob) {
+        ok &= WriteIniInt("Comfort", "CameraBobPercent", g_comfortValues.cameraBob,
+                          g_comfortIniPath, "comfort.ini");
+    }
+    if (g_comfortValues.speedFov != g_comfortWritten.speedFov) {
+        ok &= WriteIniInt("Comfort", "SpeedFovPercent", g_comfortValues.speedFov,
+                          g_comfortIniPath, "comfort.ini");
+    }
+    if (g_comfortValues.flashing != g_comfortWritten.flashing) {
+        ok &= WriteIniInt("Comfort", "FlashingReduction", g_comfortValues.flashing,
+                          g_comfortIniPath, "comfort.ini");
+    }
+    if (g_comfortValues.colourblind != g_comfortWritten.colourblind) {
+        ok &= WriteIniInt("Comfort", "ColourblindPreset", g_comfortValues.colourblind,
+                          g_comfortIniPath, "comfort.ini");
+    }
+    g_comfortFlushFailed = !ok;
+    if (ok) {
+        g_comfortWritten = g_comfortValues;
     }
     return ok;
 }
@@ -2741,13 +2832,49 @@ void DrawAudioPage() {
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
+void DrawComfortPage() {
+    const float s = g_uiScale;
+    SectionHeader(Tr("Motion"));
+    RowSliderInt(Tr("Screen shake %"), &g_comfortValues.screenShake, 0, 100,
+                 "%d%%", "live");
+    RowSliderInt(Tr("Camera bob %"), &g_comfortValues.cameraBob, 0, 100,
+                 "%d%%", "live");
+    RowSliderInt(Tr("Speed FOV %"), &g_comfortValues.speedFov, 0, 100,
+                 "%d%%", "live");
+    Hint(Tr("100% is the authored camera motion. Screen shake scales combat and "
+            "scripted shakes, Camera bob scales walking sway, Speed FOV scales "
+            "the sprint/boost field-of-view widening (base FOV and cutscene "
+            "zooms are untouched)."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Flashing and colour"));
+    bool flashing = g_comfortValues.flashing != 0;
+    if (RowCheckbox(Tr("Flashing / strobe reduction"), &flashing, "live")) {
+        g_comfortValues.flashing = flashing ? 1 : 0;
+    }
+    Hint(Tr("Zeroes the pulsing pain/hit full-screen overlay (mi_painDamage). "
+            "Explosion, muzzle and world-light flashes are asset-driven and "
+            "stay as authored."));
+    const char* presets[] = { Tr("Off"), Tr("Deuteranopia"), Tr("Protanopia"),
+                              Tr("Tritanopia") };
+    int preset = g_comfortValues.colourblind;
+    if (RowCombo(Tr("Colour-blind HUD tint"), &preset, presets, 4, "live")) {
+        g_comfortValues.colourblind = preset;
+    }
+    Hint(Tr("Hue-rotates the HUD and hologram overlay while keeping white and "
+            "grey text unchanged (D3D10 renderer). Menus drawn on the same "
+            "overlay are tinted too; the F10 panel is not."));
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+}
+
 void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
     const char* const categories[] = { Tr("HUD"), Tr("Display"),
                                        Tr("Visuals"), Tr("Controls"),
-                                       Tr("Audio"), Tr("Photo"), Tr("Panel") };
+                                       Tr("Audio"), Tr("Comfort"), Tr("Photo"),
+                                       Tr("Panel") };
     const int categoryCount =
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
@@ -3023,6 +3150,9 @@ void DrawMainPanel() {
                 DrawAudioPage();
                 break;
             case 5:
+                DrawComfortPage();
+                break;
+            case 6:
                 DrawPhotoPage();
                 break;
             default:
@@ -3078,6 +3208,7 @@ void DrawPanel() {
     FlushInputValues(!g_open);
     FlushPhotoValues(!g_open);
     FlushAudioValues(!g_open);
+    FlushComfortValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -3151,6 +3282,7 @@ void ApplyPanelOpen(bool open) {
         FlushInputValues(true);
         FlushPhotoValues(true);
         FlushAudioValues(true);
+        FlushComfortValues(true);
     }
     g_open = open;
     SetPanelInputBlock(open);
@@ -5260,6 +5392,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         if (g_inputFlushFailed) FlushInputValues(true);
         if (g_photoFlushFailed) FlushPhotoValues(true);
         if (g_audioFlushFailed) FlushAudioValues(true);
+        if (g_comfortFlushFailed) FlushComfortValues(true);
         bool padCombo = false;
         if (foreground) {
             for (DWORD index = 0; index < XUSER_MAX_COUNT && !padCombo;
@@ -5416,6 +5549,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
         FlushInputValues(true);
         FlushPhotoValues(true);
         FlushAudioValues(true);
+        FlushComfortValues(true);
         SetCursorVisible(true);
     }
     ImVec2 menuCursorPos(0.0f, 0.0f);
@@ -5662,6 +5796,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_inputIniPath = directory.empty() ? std::string() : directory + "\\input.ini";
     g_photoIniPath = directory.empty() ? std::string() : directory + "\\photo.ini";
     g_audioIniPath = directory.empty() ? std::string() : directory + "\\audio.ini";
+    g_comfortIniPath = directory.empty() ? std::string() : directory + "\\comfort.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
         g_logFolder = (slash == std::string::npos) ? directory
@@ -5693,8 +5828,20 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             CloseHandle(file);
         }
     }
+    if (!g_comfortIniPath.empty() &&
+        GetFileAttributesA(g_comfortIniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE file = CreateFileA(g_comfortIniPath.c_str(), GENERIC_WRITE, 0, NULL,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, kComfortIniDefaults, (DWORD)strlen(kComfortIniDefaults),
+                      &written, NULL);
+            CloseHandle(file);
+        }
+    }
     LoadPhotoValues();
     LoadAudioValues();
+    LoadComfortValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 

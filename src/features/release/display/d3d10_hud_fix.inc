@@ -47,6 +47,8 @@
    -d3d10 command-line flag or AllowD3D10=True in the user MonkeyEngine.ini),
    so the D3D9 path never loads D3D10/DXGI or installs these hooks.          */
 
+#include "d3d10_overlay_tint_data.inc"
+
 static const unsigned char kD3D10OverlayVS[660] = {
     0x44, 0x58, 0x42, 0x43, 0x52, 0x61, 0x64, 0x2B, 0xBE, 0x41, 0x34, 0xBC,
     0xAF, 0x81, 0xE2, 0x12, 0xE2, 0x34, 0x09, 0xBC, 0x01, 0x00, 0x00, 0x00,
@@ -371,6 +373,10 @@ struct D3D10Overlay {
     ID3D10DepthStencilState* depth;
     ID3D10RasterizerState* raster;
     ID3D10SamplerState* sampler;
+    ID3D10VertexShader* tintVs;
+    ID3D10PixelShader* tintPs;
+    ID3D10Buffer* tintCb;
+    bool tintFailed;
     bool usedThisFrame;
 };
 
@@ -1078,6 +1084,10 @@ void ReleaseD3D10OverlayStates(D3D10Overlay& overlay) {
     if (overlay.depth) { overlay.depth->Release(); overlay.depth = NULL; }
     if (overlay.raster) { overlay.raster->Release(); overlay.raster = NULL; }
     if (overlay.sampler) { overlay.sampler->Release(); overlay.sampler = NULL; }
+    if (overlay.tintVs) { overlay.tintVs->Release(); overlay.tintVs = NULL; }
+    if (overlay.tintPs) { overlay.tintPs->Release(); overlay.tintPs = NULL; }
+    if (overlay.tintCb) { overlay.tintCb->Release(); overlay.tintCb = NULL; }
+    overlay.tintFailed = false;
 }
 
 bool CreateD3D10OverlayStates(D3D10DeviceEntry* entry) {
@@ -1097,6 +1107,40 @@ bool CreateD3D10OverlayStates(D3D10DeviceEntry* entry) {
             kD3D10OverlayPS, sizeof(kD3D10OverlayPS), &overlay.ps))) {
         Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay pixel shader creation failed");
         return false;
+    }
+    /* Optional colour-blind HUD tint pass (F-354); failure keeps the stock
+       overlay shader so the HUD still composites. */
+    if (!overlay.tintFailed && !(overlay.tintVs && overlay.tintPs && overlay.tintCb)) {
+        if (!overlay.tintVs) {
+            if (FAILED(device->CreateVertexShader(kD3D10OverlayTintVS,
+                    sizeof(kD3D10OverlayTintVS), &overlay.tintVs))) {
+                overlay.tintVs = NULL;
+            }
+        }
+        if (!overlay.tintPs) {
+            if (FAILED(device->CreatePixelShader(kD3D10OverlayTintPS,
+                    sizeof(kD3D10OverlayTintPS), &overlay.tintPs))) {
+                overlay.tintPs = NULL;
+            }
+        }
+        if (!overlay.tintCb) {
+            D3D10_BUFFER_DESC cbd;
+            ZeroMemory(&cbd, sizeof(cbd));
+            cbd.ByteWidth = 64;
+            cbd.Usage = D3D10_USAGE_DEFAULT;
+            cbd.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+            if (FAILED(device->CreateBuffer(&cbd, NULL, &overlay.tintCb))) {
+                overlay.tintCb = NULL;
+            }
+        }
+        if (!(overlay.tintVs && overlay.tintPs && overlay.tintCb)) {
+            overlay.tintFailed = true;
+            if (overlay.tintVs) { overlay.tintVs->Release(); overlay.tintVs = NULL; }
+            if (overlay.tintPs) { overlay.tintPs->Release(); overlay.tintPs = NULL; }
+            if (overlay.tintCb) { overlay.tintCb->Release(); overlay.tintCb = NULL; }
+            Log(EE_LEVEL_WARN, "display: D3D10 colour-blind overlay tint shaders "
+                "unavailable - presets are skipped");
+        }
     }
     if (!overlay.blend) {
         D3D10_BLEND_DESC blend;
@@ -1463,6 +1507,67 @@ ID3D10RenderTargetView* AcquireD3D10BackBufferRtv(
     return rtv;
 }
 
+typedef unsigned (__cdecl *ComfortPresetFn10)(void);
+ComfortPresetFn10 g_comfortPresetFn10 = NULL;
+unsigned g_lastLoggedTintPreset = 0;
+
+unsigned D3D10ColourblindPreset() {
+    if (!g_comfortPresetFn10) {
+        HMODULE comfort = GetModuleHandleA("comfort.asi");
+        if (comfort) {
+            g_comfortPresetFn10 = (ComfortPresetFn10)GetProcAddress(
+                comfort, "EEComfortGetColourblindPreset");
+        }
+    }
+    if (!g_comfortPresetFn10) return 0;
+    unsigned preset = 0;
+    __try {
+        preset = g_comfortPresetFn10();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        preset = 0;
+    }
+    return preset <= 3 ? preset : 0;
+}
+
+struct D3D10TintConstants {
+    float row0[4];
+    float row1[4];
+    float row2[4];
+    float params[4];
+};
+
+/* Luma-preserving hue rotations around (0.2126, 0.7152, 0.0722): rows sum
+   to 1, so white/grey are untouched. 1 deuteranopia (+70 deg), 2 protanopia
+   (+90 deg), 3 tritanopia (-80 deg). */
+void FillD3D10TintConstants(unsigned preset, D3D10TintConstants* c) {
+    static const float kRows[4][3][3] = {
+        { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } },
+        { { 0.561347f, -0.323205f, 0.761858f },
+          { 0.761858f, 0.561347f, -0.323205f },
+          { -0.323205f, 0.761858f, 0.561347f } },
+        { { 0.333333f, -0.244017f, 0.910684f },
+          { 0.910684f, 0.333333f, -0.244017f },
+          { -0.244017f, 0.910684f, 0.333333f } },
+        { { 0.449099f, 0.844030f, -0.293128f },
+          { -0.293128f, 0.449099f, 0.844030f },
+          { 0.844030f, -0.293128f, 0.449099f } }
+    };
+    if (preset > 3) preset = 0;
+    ZeroMemory(c, sizeof(*c));
+    for (int r = 0; r < 3; ++r) {
+        c->row0[r] = kRows[preset][0][r];
+    }
+    c->row0[3] = 0.0f;
+    c->row1[0] = kRows[preset][1][0];
+    c->row1[1] = kRows[preset][1][1];
+    c->row1[2] = kRows[preset][1][2];
+    c->row1[3] = 0.0f;
+    c->row2[0] = kRows[preset][2][0];
+    c->row2[1] = kRows[preset][2][1];
+    c->row2[2] = kRows[preset][2][2];
+    c->row2[3] = 0.0f;
+}
+
 void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (!swapChain || g_inD3D10InternalCall) {
         return;
@@ -1536,6 +1641,7 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     ID3D10RasterizerState* savedRaster = NULL;
     ID3D10SamplerState* savedSampler = NULL;
     ID3D10ShaderResourceView* savedSRV = NULL;
+    ID3D10Buffer* savedPSConstants = NULL;
     D3D10_PRIMITIVE_TOPOLOGY savedTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
     UINT savedViewportCount = 16;
     D3D10_VIEWPORT savedViewports[16];
@@ -1558,6 +1664,7 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     device->RSGetState(&savedRaster);
     device->PSGetSamplers(0, 1, &savedSampler);
     device->PSGetShaderResources(0, 1, &savedSRV);
+    device->PSGetConstantBuffers(0, 1, &savedPSConstants);
     device->IAGetPrimitiveTopology(&savedTopology);
     device->RSGetViewports(&savedViewportCount, savedViewports);
 
@@ -1574,8 +1681,31 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     device->IASetInputLayout(NULL);
     device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     device->GSSetShader(NULL);
-    device->VSSetShader(overlay.vs);
-    device->PSSetShader(overlay.ps);
+    const unsigned tintPreset = D3D10ColourblindPreset();
+    const bool useTint = tintPreset > 0 && overlay.tintVs && overlay.tintPs &&
+                         overlay.tintCb && !overlay.tintFailed;
+    if (useTint) {
+        D3D10TintConstants tintData;
+        FillD3D10TintConstants(tintPreset, &tintData);
+        device->UpdateSubresource(overlay.tintCb, 0, NULL, &tintData, 0, 0);
+        ID3D10Buffer* tintCb = overlay.tintCb;
+        device->PSSetConstantBuffers(0, 1, &tintCb);
+        device->VSSetShader(overlay.tintVs);
+        device->PSSetShader(overlay.tintPs);
+        if (g_lastLoggedTintPreset != tintPreset) {
+            g_lastLoggedTintPreset = tintPreset;
+            Log(EE_LEVEL_INFO, "display: colour-blind HUD overlay tint preset %u "
+                "active (D3D10 overlay composite)", tintPreset);
+        }
+    } else {
+        device->VSSetShader(overlay.vs);
+        device->PSSetShader(overlay.ps);
+        if (g_lastLoggedTintPreset != 0) {
+            g_lastLoggedTintPreset = 0;
+            Log(EE_LEVEL_INFO, "display: colour-blind HUD overlay tint off "
+                "(stock overlay shader)");
+        }
+    }
     device->PSSetSamplers(0, 1, &overlay.sampler);
     device->OMSetBlendState(overlay.blend, NULL, 0xFFFFFFFF);
     device->OMSetDepthStencilState(overlay.depth, 0);
@@ -1603,6 +1733,7 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     device->VSSetShader(savedVS);
     device->PSSetShader(savedPS);
     device->PSSetShaderResources(0, 1, &savedSRV);
+    device->PSSetConstantBuffers(0, 1, &savedPSConstants);
     device->PSSetSamplers(0, 1, &savedSampler);
     device->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
     device->OMSetDepthStencilState(savedDepth, savedStencilRef);
@@ -1636,6 +1767,7 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (savedRaster) savedRaster->Release();
     if (savedSampler) savedSampler->Release();
     if (savedSRV) savedSRV->Release();
+    if (savedPSConstants) savedPSConstants->Release();
     entry->overlay.usedThisFrame = false;
     entry->canvasOverlay.usedThisFrame = false;
     device->Release();

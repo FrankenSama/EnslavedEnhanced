@@ -36,7 +36,7 @@ int ListConfigTargets(ConfigFileRef* out, int maxOut) {
     static const char* const kPluginInis[] = {
         "display.ini", "visuals.ini", "hudscale.ini", "hudgui.ini",
         "framecap.ini", "introskip.ini", "input.ini", "photo.ini",
-        "glyphs.ini", "audio.ini"
+        "glyphs.ini", "audio.ini", "comfort.ini"
     };
     for (int i = 0; i < (int)(sizeof(kPluginInis) / sizeof(kPluginInis[0])) &&
                     count < maxOut;
