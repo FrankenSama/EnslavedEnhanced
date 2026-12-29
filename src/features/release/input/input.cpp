@@ -1425,12 +1425,20 @@ void RebuildKbmRemap() {
     for (int a = 0; a < kKbmActionCount; ++a) {
         if (!g_kbmBound[a][0]) continue;
         if (g_kbm.origKeyCount[a] == 0 && !g_kbm.canonical[a][0]) continue;
-        bool ownKey = g_kbm.canonical[a][0] &&
-            strcmp(g_kbmBound[a], g_kbm.canonical[a]) == 0;
-        for (int k = 0; k < g_kbm.origKeyCount[a] && !ownKey; ++k) {
-            if (strcmp(g_kbmBound[a], g_kbm.origKeys[a][k]) == 0) ownKey = true;
+        /* Only the canonical keyboardBindings key is actually dispatched by
+           the port's live keyboard path. Secondary Bindings aliases (for
+           example LeftMouseButton/F/LeftShift/MiddleMouseButton for Attack,
+           HeavyAttack, Block and Locator) are never honoured, so only the
+           canonical key counts as neutral; anything else is remapped to it. */
+        bool ownKey = false;
+        if (g_kbm.canonical[a][0]) {
+            ownKey = strcmp(g_kbmBound[a], g_kbm.canonical[a]) == 0;
+        } else {
+            for (int k = 0; k < g_kbm.origKeyCount[a] && !ownKey; ++k) {
+                if (strcmp(g_kbmBound[a], g_kbm.origKeys[a][k]) == 0) ownKey = true;
+            }
         }
-        if (ownKey) continue;   /* already one of the action's own keys */
+        if (ownKey) continue;   /* already the action's dispatched stock key */
         const int bi = KbmTokenIndexByName(g_kbmBound[a]);
         if (bi < 0) continue;
         if (g_kbmMapToken[bi] >= 0) continue;   /* first action wins */

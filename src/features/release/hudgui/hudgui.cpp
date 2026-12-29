@@ -681,12 +681,12 @@ const char* kBindPadTokens[16] = {
 };
 /* Popular PC keyboard/mouse preset (Steam guide "Keyboard/mouse controls"):
    WASD movement, arrows D-pad, mouse look/attack, F heavy, E action, Shift
-   block, Space jump.  Entries that name one of the action's stock keys are
-   neutral (the hub keeps the action's original bindings). */
+   block, Space jump, C cloud.  Entries that name the action's canonical
+   stock key are neutral (the hub keeps the action's original binding). */
 const char* kKbmPresetEnhanced[kBindKbmCount] = {
     "W", "S", "A", "D",
     "SpaceBar", "LeftMouseButton", "F", "E", "LeftShift", "RightMouseButton",
-    "MiddleMouseButton", "Q", "Tab", "BackSpace", "Escape",
+    "MiddleMouseButton", "Q", "C", "BackSpace", "Escape",
     "Up", "Down", "Left", "Right"
 };
 struct BindingValues {
