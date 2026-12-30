@@ -12,11 +12,15 @@
    the device's PSSetShaderResources / VSSetShaderResources /
    GSSetShaderResources vtable slots are wrapped; when a shader resource view
    that is one of the stock Xbox 360 button pages is bound, it is swapped for
-   our own atlas of the selected style. Our atlases keep the exact normalised
-   cell layout of the stock pages at 4x resolution (2048x1024 / 512x512 BC3),
-   so glyph metrics, UVs, text layout and HUD scaling are untouched and the
+   the selected style's atlas. Every atlas keeps the exact normalised cell
+   layout of the stock pages at 4x resolution (2048x1024 / 512x512 BC3), so
+   glyph metrics, UVs, text layout and HUD scaling are untouched and the
    glyphs are crisp at any resolution. The replacement texture is created with
-   the same sRGB/linear format as the page it replaces.
+   the same sRGB/linear format as the page it replaces. Style 1 (PlayStation)
+   uses the game's own shipped PS3 Eurostile30 button art and PS3 skin A/B
+   callout icons re-laid into the 360 cell layout (atlas assets only, no code
+   path difference); styles 2 and 3 (Steam Deck, Switch Pro) are own-generated
+   atlases.
 
    Page views are classified lazily the first time they are bound (only when a
    non-stock style is active): BC3/BC1 512x256 and 128x128 textures are read
@@ -31,8 +35,9 @@
    (64x64 and 32x32 glossy green A / red B) through the
    mi_bespoke_aButton / mi_bespoke_bButton materials. Those stock icons are
    recognised by their decoded pixel hash and swapped for the selected
-   style's own 256x256 menu_a.dds / menu_b.dds, so main menu, pause and
-   dialog callouts follow the style too.
+   style's 256x256 menu_a.dds / menu_b.dds (the PS3 skin's a/b_button_alpha_ps3
+   icons for PlayStation), so main menu, pause and dialog callouts follow the
+   style too.
 
    Style selector: glyphs.ini [Glyphs] Style=0..3 (0 = Xbox, stock art
    pass-through; 1 PlayStation; 2 Steam Deck; 3 Switch Pro). F10 Controls
@@ -183,8 +188,8 @@ bool ReadSettingsFile(const std::string& path, GlyphSettings* out) {
     }
     /* Legacy (StylesVersion < 2) six-style list: 0 Xbox 360 stock, 1 Original
        PS3, 2 Steam Deck, 3 Xbox Series, 4 DualSense, 5 Switch Pro. The current
-       list is 0 Xbox (stock), 1 PlayStation (the old DualSense art), 2 Steam
-       Deck, 3 Switch Pro: keep Steam Deck, map DualSense -> PlayStation,
+       list is 0 Xbox (stock), 1 PlayStation (the game's shipped PS3 art), 2
+       Steam Deck, 3 Switch Pro: keep Steam Deck, map DualSense -> PlayStation,
        Switch Pro -> 3, and the removed Original PS3 / Xbox Series -> Xbox. */
     bool migrated = false;
     if (stylesVersion < 2) {
