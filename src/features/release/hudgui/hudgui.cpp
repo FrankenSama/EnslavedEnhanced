@@ -2148,14 +2148,14 @@ void DrawStatsBox() {
                 g_vaUsedMiB, g_vaTotalMiB, pct);
     char line3[160];
     if (g_vramValid) {
-        _snprintf_s(line3, sizeof(line3), _TRUNCATE,
-                    Tr("Free Block: %u MiB  |  VRAM: %u MiB free"),
-                    g_freeBlockMiB, g_vramFreeMiB);
+        TrFormat(line3, (int)sizeof(line3),
+                 "Free Block: %u MiB  |  VRAM: %u MiB free",
+                 g_freeBlockMiB, g_vramFreeMiB);
     } else {
         /* D3D10 panel has no IDirect3DDevice9 texture-memory query; do not
            show a misleading "0 MiB free" (F-325). */
-        _snprintf_s(line3, sizeof(line3), _TRUNCATE,
-                    Tr("Free Block: %u MiB"), g_freeBlockMiB);
+        TrFormat(line3, (int)sizeof(line3), "Free Block: %u MiB",
+                 g_freeBlockMiB);
     }
     const float padX = 13.0f * s;
     const float padY = 9.0f * s;
@@ -2704,18 +2704,16 @@ void DrawDisplayPage() {
                             _TRUNCATE, "%s",
                             Tr("Saved. The matching monitor preset will be chosen at the next launch."));
             } else {
-                _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
-                            _TRUNCATE,
-                            Tr("Saved. Restart the game to apply %dx%d."),
-                            g_displayValues.width, g_displayValues.height);
+                TrFormat(g_displaySaveNote, (int)sizeof(g_displaySaveNote),
+                         "Saved. Restart the game to apply %dx%d.",
+                         g_displayValues.width, g_displayValues.height);
             }
             g_displaySaveNoteOk = true;
         } else {
-            _snprintf_s(g_displaySaveNote, sizeof(g_displaySaveNote),
-                        _TRUNCATE,
-                        Tr("Could not save %s. Check that the file is not "
-                           "read-only or locked."),
-                        "display.ini");
+            TrFormat(g_displaySaveNote, (int)sizeof(g_displaySaveNote),
+                     "Could not save %s. Check that the file is not "
+                     "read-only or locked.",
+                     "display.ini");
             g_displaySaveNoteOk = false;
         }
     }
@@ -2731,18 +2729,20 @@ void DrawDisplayPage() {
         ZeroMemory(&desc, sizeof(desc));
         if (SUCCEEDED(g_swapChain10->GetDesc(&desc))) {
             char nowText[128];
-            _snprintf_s(nowText, sizeof(nowText), _TRUNCATE,
-                        Tr("Now: %ux%u %s"), desc.BufferDesc.Width,
-                        desc.BufferDesc.Height,
-                        desc.Windowed ? Tr("windowed") : Tr("fullscreen"));
+            TrFormat(nowText, (int)sizeof(nowText), "Now: %ux%u %s",
+                     desc.BufferDesc.Width, desc.BufferDesc.Height,
+                     desc.Windowed ? TrRaw("windowed") : TrRaw("fullscreen"));
             const size_t nowLen = strlen(nowText);
             _snprintf_s(nowText + nowLen, sizeof(nowText) - nowLen,
                         _TRUNCATE, " (D3D10)");
             ImGui::TextColored(ImVec4(0.76f, 0.86f, 0.96f, 1.0f), "%s", nowText);
         }
-        ImGui::TextColored(kDimTextColor, Tr("Desktop: %ux%u"),
-                           (unsigned)GetSystemMetrics(SM_CXSCREEN),
-                           (unsigned)GetSystemMetrics(SM_CYSCREEN));
+        char desktopText[128];
+        ImGui::TextColored(kDimTextColor, "%s",
+                           TrFormat(desktopText, (int)sizeof(desktopText),
+                                    "Desktop: %ux%u",
+                                    (unsigned)GetSystemMetrics(SM_CXSCREEN),
+                                    (unsigned)GetSystemMetrics(SM_CYSCREEN)));
     } else if (g_device) {
         IDirect3DSwapChain9* chain = NULL;
         D3DPRESENT_PARAMETERS present;
@@ -2750,10 +2750,10 @@ void DrawDisplayPage() {
         if (SUCCEEDED(g_device->GetSwapChain(0, &chain)) && chain) {
             if (SUCCEEDED(chain->GetPresentParameters(&present))) {
                 char nowText[128];
-                _snprintf_s(nowText, sizeof(nowText), _TRUNCATE,
-                            Tr("Now: %ux%u %s"), present.BackBufferWidth,
-                            present.BackBufferHeight,
-                            present.Windowed ? Tr("windowed") : Tr("fullscreen"));
+                TrFormat(nowText, (int)sizeof(nowText), "Now: %ux%u %s",
+                         present.BackBufferWidth, present.BackBufferHeight,
+                         present.Windowed ? TrRaw("windowed")
+                                          : TrRaw("fullscreen"));
                 ImGui::TextColored(ImVec4(0.76f, 0.86f, 0.96f, 1.0f), "%s", nowText);
             }
             chain->Release();
@@ -2761,8 +2761,11 @@ void DrawDisplayPage() {
         D3DDISPLAYMODE mode;
         ZeroMemory(&mode, sizeof(mode));
         if (SUCCEEDED(g_device->GetDisplayMode(0, &mode))) {
-            ImGui::TextColored(kDimTextColor, Tr("Desktop: %ux%u @%u Hz"),
-                               mode.Width, mode.Height, mode.RefreshRate);
+            char desktopText[128];
+            ImGui::TextColored(kDimTextColor, "%s",
+                               TrFormat(desktopText, (int)sizeof(desktopText),
+                                        "Desktop: %ux%u @%u Hz", mode.Width,
+                                        mode.Height, mode.RefreshRate));
         }
     }
 
@@ -2840,10 +2843,10 @@ void DrawVisualsPage() {
     const float linearScale =
         sqrtf((float)g_visualValues.renderScale / 100.0f);
     char scaleNote[320];
-    _snprintf_s(scaleNote, sizeof(scaleNote), _TRUNCATE,
-                Tr("Renders above the window, then downsamples. 100%% = off. "
-                   "Current linear scale: %.2fx. Applies on the next launch."),
-                linearScale);
+    TrFormat(scaleNote, (int)sizeof(scaleNote),
+             "Renders above the window, then downsamples. 100%% = off. "
+             "Current linear scale: %.2fx. Applies on the next launch.",
+             (double)linearScale);
     Hint(scaleNote);
 
     if (g_backend == kPanelBackendDx10) {
@@ -3027,8 +3030,17 @@ void DrawPanelPage() {
     {
         const char* languageItems[kUiLanguageCount + 1];
         languageItems[0] = Tr("Automatic (Windows language)");
+        /* The Arabic native name needs shaping too, so it reads correctly in
+           the dropdown whichever panel language is active. */
+        static char arabicNativeName[64];
         for (int i = 0; i < kUiLanguageCount; ++i) {
-            languageItems[i + 1] = kUiLanguages[i].nativeName;
+            if (strcmp(kUiLanguages[i].code, "ar") == 0) {
+                ShapeArabicText(kUiLanguages[i].nativeName, arabicNativeName,
+                                (int)sizeof(arabicNativeName));
+                languageItems[i + 1] = arabicNativeName;
+            } else {
+                languageItems[i + 1] = kUiLanguages[i].nativeName;
+            }
         }
         int languageIndex = 0;
         if (_stricmp(g_settings.language, "auto") != 0) {
@@ -3756,11 +3768,11 @@ void DrawMainPanel() {
         if (g_iniWriteError &&
             GetTickCount() - g_iniWriteErrorTick < 8000) {
             char writeError[256];
-            _snprintf_s(writeError, sizeof(writeError), _TRUNCATE,
-                        Tr("Could not save %s. Check that the file is not "
-                           "read-only or locked."),
-                        g_iniWriteErrorFile[0] ? g_iniWriteErrorFile
-                                               : "the INI file");
+            TrFormat(writeError, (int)sizeof(writeError),
+                     "Could not save %s. Check that the file is not "
+                     "read-only or locked.",
+                     g_iniWriteErrorFile[0] ? g_iniWriteErrorFile
+                                            : "the INI file");
             Notice(writeError, ImVec4(0.96f, 0.62f, 0.42f, 1.0f));
         }
         ImGui::EndChild();

@@ -485,6 +485,25 @@ void SetConfigStatus(bool ok, const char* format, ...) {
     va_end(args);
 }
 
+/* Formats a translated status message: the logical translation is formatted
+   first (so printf arguments keep their order) and Arabic is shaped to visual
+   order afterwards. */
+void SetConfigStatusTr(bool ok, const char* key, ...) {
+    char logical[384];
+    char shown[384];
+    const char* format = TrRaw(key);
+    va_list args;
+    va_start(args, key);
+    _vsnprintf_s(logical, sizeof(logical), _TRUNCATE, format, args);
+    va_end(args);
+    if (UiLanguageIsRtl(g_panelLanguage)) {
+        ShapeArabicText(logical, shown, (int)sizeof(shown));
+    } else {
+        _snprintf_s(shown, sizeof(shown), _TRUNCATE, "%s", logical);
+    }
+    SetConfigStatus(ok, "%s", shown);
+}
+
 void DrawProfileSection() {
     const float s = g_uiScale;
     SectionHeader(Tr("Preset profiles"));
@@ -514,13 +533,13 @@ void DrawProfileSection() {
                         _snprintf_s(g_lastProfileBackup,
                                     sizeof(g_lastProfileBackup), _TRUNCATE,
                                     "%s", leaf);
-                        SetConfigStatus(true, Tr("Loaded profile %s (%d settings). Backup: backups\\%s"),
-                                        profiles[i].name.c_str(), keys, leaf);
+                        SetConfigStatusTr(true, "Loaded profile %s (%d settings). Backup: backups\\%s",
+                                          profiles[i].name.c_str(), keys, leaf);
                         Log(EE_LEVEL_INFO, "hudgui: loaded profile %s (%d keys, backup %s)",
                             profiles[i].name.c_str(), keys, leaf);
                     } else {
-                        SetConfigStatus(false, Tr("Could not apply profile %s. Check that the INI files are writable."),
-                                        profiles[i].name.c_str());
+                        SetConfigStatusTr(false, "Could not apply profile %s. Check that the INI files are writable.",
+                                          profiles[i].name.c_str());
                     }
                 }
             }
@@ -543,12 +562,12 @@ void DrawProfileSection() {
             } else {
                 const int restored = RestoreConfigBackup(g_lastProfileBackup);
                 if (restored < 0) {
-                    SetConfigStatus(false, Tr("Could not restore %s."),
-                                    g_lastProfileBackup);
+                    SetConfigStatusTr(false, "Could not restore %s.",
+                                      g_lastProfileBackup);
                 } else {
                     ReloadAllConfigValues();
-                    SetConfigStatus(true, Tr("Restored %d files from %s. Restart the game to apply them."),
-                                    restored, g_lastProfileBackup);
+                    SetConfigStatusTr(true, "Restored %d files from %s. Restart the game to apply them.",
+                                      restored, g_lastProfileBackup);
                     Log(EE_LEVEL_INFO, "hudgui: undid the last profile load "
                         "(%d config files restored from %s, safety backup %s)",
                         restored, g_lastProfileBackup, safety);
@@ -577,8 +596,8 @@ void DrawBackupSection() {
             SetConfigStatus(false, "%s",
                             Tr("Could not back up the settings. Check that EnslavedEnhanced is writable."));
         } else {
-            SetConfigStatus(true, Tr("Backed up %d files to backups\\%s"),
-                            copied, leaf);
+            SetConfigStatusTr(true, "Backed up %d files to backups\\%s",
+                              copied, leaf);
         }
     }
     ImGui::SameLine(0.0f, 6.0f * s);
@@ -597,12 +616,12 @@ void DrawBackupSection() {
             } else {
                 const int restored = RestoreConfigBackup(latest);
                 if (restored < 0) {
-                    SetConfigStatus(false, Tr("Could not restore %s."),
-                                    latest.c_str());
+                    SetConfigStatusTr(false, "Could not restore %s.",
+                                      latest.c_str());
                 } else {
                     ReloadAllConfigValues();
-                    SetConfigStatus(true, Tr("Restored %d files from %s. Restart the game to apply them."),
-                                    restored, latest.c_str());
+                    SetConfigStatusTr(true, "Restored %d files from %s. Restart the game to apply them.",
+                                      restored, latest.c_str());
                     Log(EE_LEVEL_INFO, "hudgui: restored %d config files from %s "
                         "(safety backup %s)", restored, latest.c_str(), safety);
                 }

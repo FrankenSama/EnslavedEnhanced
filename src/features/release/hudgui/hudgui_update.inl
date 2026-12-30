@@ -368,8 +368,8 @@ void DrawUpdateSection() {
     SectionHeader(Tr("Updates"));
     {
         char versionLine[160];
-        _snprintf_s(versionLine, sizeof(versionLine), _TRUNCATE,
-                    Tr("Installed version: %s"), EE_VERSION);
+        TrFormat(versionLine, (int)sizeof(versionLine),
+                 "Installed version: %s", EE_VERSION);
         Hint(versionLine);
         LONG updateState = kUpdateIdle;
         char updateTag[64] = "";
@@ -387,15 +387,15 @@ void DrawUpdateSection() {
             Notice(Tr("Checking for updates..."), kDimTextColor);
         } else if (updateState == kUpdateUpToDate) {
             char line[320];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("No newer release found (latest on GitHub: %s)."),
-                        updateTag);
+            TrFormat(line, (int)sizeof(line),
+                     "No newer release found (latest on GitHub: %s).",
+                     updateTag);
             Notice(line, ImVec4(0.45f, 0.86f, 0.62f, 1.0f));
         } else if (updateState == kUpdateAvailable) {
             char line[320];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("Update available: %s (you have v%s)."), updateTag,
-                        EE_VERSION);
+            TrFormat(line, (int)sizeof(line),
+                     "Update available: %s (you have v%s).", updateTag,
+                     EE_VERSION);
             Notice(line, ImVec4(0.96f, 0.82f, 0.35f, 1.0f));
             if (BlueButton(Tr("Open release page"))) {
                 ShellExecuteA(NULL, "open", kUpdateReleasesPage, NULL, NULL,
@@ -403,8 +403,8 @@ void DrawUpdateSection() {
             }
         } else if (updateState == kUpdateFailed) {
             char line[384];
-            _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        Tr("Could not check for updates: %s"), updateError);
+            TrFormat(line, (int)sizeof(line),
+                     "Could not check for updates: %s", updateError);
             Notice(line, ImVec4(0.96f, 0.52f, 0.45f, 1.0f));
         }
         Hint(Tr("Checks GitHub for a newer release. Requires an internet connection."));

@@ -25,8 +25,9 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
-- **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Español, Français, Deutsch,
-  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski and Русский; panel only.
+- **F10 / L3+R3 Settings panel**, localized in 13 languages: English, Español, Français, Deutsch,
+  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski, Русский, Українська and
+  العربية; panel only (Arabic is shaped right-to-left).
 - **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)
 - **Startup logos skip**
 - **Optional debug menu**
@@ -124,8 +125,8 @@ An existing `.ini` is never overwritten by an update; delete one and the next la
 with the current defaults. The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the
 previous run as `EnslavedEnhanced.log.previous.log`. For a support report, attach both logs and the
 relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** buttons get you there.
-The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru`
-(`auto` follows the Windows display language).
+The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru|uk|ar`
+(`auto` follows the Windows display language; `uk` is Ukrainian and `ar` is Arabic).
 
 ## Notes and known limitations
 
