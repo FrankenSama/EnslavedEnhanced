@@ -39,6 +39,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <string>
@@ -93,8 +94,8 @@ struct Settings {
     unsigned textScale;         /* HUD text size, percent of the HUD factor */
     unsigned tripsStatusScale;      /* Trip's Status size, percent of the factor */
     unsigned overlayScale;      /* Trip locator ring size, percent of authored */
-    int      overlayOffsetX;    /* ring shift, percent of the screen width */
-    int      overlayOffsetY;    /* ring shift, percent of the screen height */
+    float    overlayOffsetX;    /* ring shift, percent of the screen width (0.5 step) */
+    float    overlayOffsetY;    /* ring shift, percent of the screen height (0.5 step) */
     int      commandOffsetX;    /* command icons shift, percent of screen */
     int      commandOffsetY;
     unsigned overlayIconScale;  /* command icons, percent; 0 follows the ring */
@@ -169,14 +170,15 @@ void ResetDynamicHudRuntime() {
 extern "C" { unsigned g_hideUi = 0; }
 
 /* Defaults locked in from the owner's tuning sessions, 2026-11-28 and
-   re-locked 2026-12-30 from the owner's definitive HUD arrangement (F-382):
+   re-locked 2026-12-30 from the owner's definitive HUD arrangement (F-383):
    ScalePercent 92, whole sheet, BarIconOffsetX -3, BarIconOffsetY -7,
-   BarIconScale 68, Trip's Status 81, locator ring 70 at 0/0 (offset 0,0),
-   subtitles 130, backing box off, orb text offset 50,39.
+   BarIconScale 68, Trip's Status 81, locator ring 70 at -6/-9.5 (halfway
+   between 0/0 and the PS3 position -12/-19), subtitles 130, backing box off,
+   orb text offset 50,39.
    The sheet is only ever drawn whole: splitting it placed the glyphs precisely
    but cut the glow against the sub-rectangle edge (F-062 to F-065). */
 Settings g_settings = { true, 720, 8, 92, false, false,
-                        -3, -7, 68, 100, 81, 70, 0, 0, 0, 0, 300,
+                        -3, -7, 68, 100, 81, 70, -6.0f, -9.5f, 0, 0, 300,
                         100, 100, 720, 100, 1440, 100, 720, 130, 0, 0, 0, 0, 0, 50, 39,
                         false, 1234, false, false, 0, 3000, false, 100 };
 
@@ -1690,10 +1692,10 @@ const char* kDefaultIni =
     "\r\n"
     "; LB locator ring size, percent of the authored size.\r\n"
     "OverlayScale=70\r\n"
-    "; Ring shift, percent of the screen width (0 = default position; -12 is the PS3 position).\r\n"
-    "OverlayOffsetX=0\r\n"
-    "; Ring shift, percent of the screen height (0 = default position; -19 is the PS3 position).\r\n"
-    "OverlayOffsetY=0\r\n"
+    "; Ring shift, percent of the screen width (halves allowed; 0 = authored, -12 = PS3 position).\r\n"
+    "OverlayOffsetX=-6\r\n"
+    "; Ring shift, percent of the screen height (halves allowed; 0 = authored, -19 = PS3 position).\r\n"
+    "OverlayOffsetY=-9.5\r\n"
     "; Command icons around the ring as a 0-300 4K-reference percentage (300 default; 0 follows OverlayScale), scaled by canvas height below 4K and editable at 4K.\r\n"
     "OverlayIconScale=300\r\n"
     "; Command-wheel icon shift left/right, percent of the screen (0 = authored).\r\n"
@@ -1786,6 +1788,19 @@ int ReadHudInt(const char* key, const char* legacy, int fallback, const char* in
         value = GetPrivateProfileIntA("HUD", legacy, fallback, ini);
     }
     return value;
+}
+
+/* Ring offsets accept half-percent values (F-383: default -6 / -9.5); whole
+   numbers from older files parse the same way. */
+float ReadHudFloat(const char* key, float fallback, const char* ini) {
+    char buffer[64] = "";
+    if (ini != NULL) {
+        GetPrivateProfileStringA("HUD", key, "", buffer, sizeof(buffer), ini);
+    }
+    if (buffer[0] == '\0') {
+        return fallback;
+    }
+    return (float)atof(buffer);
 }
 
 void LoadSettings(const std::string& path) {
@@ -1929,20 +1944,20 @@ void LoadSettings(const std::string& path) {
         g_settings.overlayScale = 200;
     }
     g_settings.overlayOffsetX =
-        GetPrivateProfileIntA("HUD", "OverlayOffsetX", 0, ini);
-    if (g_settings.overlayOffsetX < -25) {
-        g_settings.overlayOffsetX = -25;
+        ReadHudFloat("OverlayOffsetX", -6.0f, ini);
+    if (g_settings.overlayOffsetX < -25.0f) {
+        g_settings.overlayOffsetX = -25.0f;
     }
-    if (g_settings.overlayOffsetX > 25) {
-        g_settings.overlayOffsetX = 25;
+    if (g_settings.overlayOffsetX > 25.0f) {
+        g_settings.overlayOffsetX = 25.0f;
     }
     g_settings.overlayOffsetY =
-        GetPrivateProfileIntA("HUD", "OverlayOffsetY", 0, ini);
-    if (g_settings.overlayOffsetY < -25) {
-        g_settings.overlayOffsetY = -25;
+        ReadHudFloat("OverlayOffsetY", -9.5f, ini);
+    if (g_settings.overlayOffsetY < -25.0f) {
+        g_settings.overlayOffsetY = -25.0f;
     }
-    if (g_settings.overlayOffsetY > 25) {
-        g_settings.overlayOffsetY = 25;
+    if (g_settings.overlayOffsetY > 25.0f) {
+        g_settings.overlayOffsetY = 25.0f;
     }
     g_settings.overlayIconScale =
         (unsigned)GetPrivateProfileIntA("HUD", "OverlayIconScale", 300, ini);
@@ -3841,7 +3856,7 @@ void ScaleTripRadialTile(void* canvas, void* material,
         if (!logged) {
             logged = true;
             Log(EE_LEVEL_INFO, "hudscale: Trip radial tile %gx%g at %g,%g; "
-                "ring %u%%, offset %d,%d%%, icons %s",
+                "ring %u%%, offset %g,%g%%, icons %s",
                 g_ringW, g_ringH, g_ringX, g_ringY,
                 g_settings.overlayScale, g_settings.overlayOffsetX,
                 g_settings.overlayOffsetY,

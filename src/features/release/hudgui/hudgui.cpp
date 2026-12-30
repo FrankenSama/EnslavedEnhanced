@@ -364,7 +364,8 @@ struct HudValues {
     int textScale;
     int uiTextScale;
     int overlayScale;
-    int overlayOffsetX, overlayOffsetY, overlayIconScale;
+    float overlayOffsetX, overlayOffsetY;
+    int overlayIconScale;
     int commandOffsetX, commandOffsetY;
     int hudMode;
     int dynamicHudDelayMs;
@@ -389,8 +390,25 @@ int ReadKeyCompat(const char* key, const char* legacy, int fallback) {
     return value;
 }
 
+float ReadKeyFloat(const char* key, float fallback) {
+    char buffer[64] = "";
+    if (!g_hudIniPath.empty()) {
+        GetPrivateProfileStringA("HUD", key, "", buffer, sizeof(buffer),
+                                 g_hudIniPath.c_str());
+    }
+    if (buffer[0] == '\0') {
+        return fallback;
+    }
+    return (float)atof(buffer);
+}
+
 bool WriteKey(const char* key, int value) {
     return WriteIniInt("HUD", key, value, g_hudIniPath, "hudscale.ini");
+}
+
+bool WriteKeyFloat(const char* key, float value) {
+    return WriteIniFloat("HUD", key, value, g_hudIniPath, "hudscale.ini",
+                         "%g");
 }
 
 void LoadHudValues() {
@@ -422,8 +440,12 @@ void LoadHudValues() {
     g_values.uiTextScale     = ReadKey("UiTextScale", 100);
     g_values.captionDX       = ReadKey("CaptionDX", 0);
     g_values.overlayScale    = ReadKey("OverlayScale", 70);
-    g_values.overlayOffsetX  = ReadKey("OverlayOffsetX", 0);
-    g_values.overlayOffsetY  = ReadKey("OverlayOffsetY", 0);
+    g_values.overlayOffsetX  = ReadKeyFloat("OverlayOffsetX", -6.0f);
+    if (g_values.overlayOffsetX < -25.0f) g_values.overlayOffsetX = -25.0f;
+    if (g_values.overlayOffsetX > 25.0f) g_values.overlayOffsetX = 25.0f;
+    g_values.overlayOffsetY  = ReadKeyFloat("OverlayOffsetY", -9.5f);
+    if (g_values.overlayOffsetY < -25.0f) g_values.overlayOffsetY = -25.0f;
+    if (g_values.overlayOffsetY > 25.0f) g_values.overlayOffsetY = 25.0f;
     g_values.overlayIconScale = ReadKey("OverlayIconScale", 300);
     if (g_values.overlayIconScale < 0) {
         g_values.overlayIconScale = 0;
@@ -504,9 +526,9 @@ bool FlushHudValues(bool force) {
     if (g_values.overlayScale != g_written.overlayScale)
         ok &= WriteKey("OverlayScale", g_values.overlayScale);
     if (g_values.overlayOffsetX != g_written.overlayOffsetX)
-        ok &= WriteKey("OverlayOffsetX", g_values.overlayOffsetX);
+        ok &= WriteKeyFloat("OverlayOffsetX", g_values.overlayOffsetX);
     if (g_values.overlayOffsetY != g_written.overlayOffsetY)
-        ok &= WriteKey("OverlayOffsetY", g_values.overlayOffsetY);
+        ok &= WriteKeyFloat("OverlayOffsetY", g_values.overlayOffsetY);
     if (g_values.overlayIconScale != g_written.overlayIconScale)
         ok &= WriteKey("OverlayIconScale", g_values.overlayIconScale);
     if (g_values.commandOffsetX != g_written.commandOffsetX)
@@ -2516,8 +2538,10 @@ void DrawHudPage() {
     SectionHeader(Tr("Trip's Status"));
     RowSliderInt(Tr("Status size %"), &g_values.tripsStatusScale, 25, 300, "%d%%", "live");
     RowSliderInt(Tr("Locator ring %"), &g_values.overlayScale, 25, 200, "%d%%", "live");
-    RowSliderInt(Tr("Ring offset X %"), &g_values.overlayOffsetX, -25, 25, "%d%%", "live");
-    RowSliderInt(Tr("Ring offset Y %"), &g_values.overlayOffsetY, -25, 25, "%d%%", "live");
+    RowSliderFloat(Tr("Ring offset X %"), &g_values.overlayOffsetX, -25.0f, 25.0f, "%.1f%%", "live");
+    g_values.overlayOffsetX = floorf(g_values.overlayOffsetX * 2.0f + 0.5f) / 2.0f;
+    RowSliderFloat(Tr("Ring offset Y %"), &g_values.overlayOffsetY, -25.0f, 25.0f, "%.1f%%", "live");
+    g_values.overlayOffsetY = floorf(g_values.overlayOffsetY * 2.0f + 0.5f) / 2.0f;
     RowSliderInt(Tr("Command icon %"), &g_values.overlayIconScale, 0, 300, "%d%%", "live");
     RowSliderInt(Tr("Wheel offset X %"), &g_values.commandOffsetX, -25, 25, "%d%%", "live");
     RowSliderInt(Tr("Wheel offset Y %"), &g_values.commandOffsetY, -25, 25, "%d%%", "live");
@@ -2557,8 +2581,8 @@ void DrawHudPage() {
         g_values.textScale = 100;
         g_values.uiTextScale = 100;
         g_values.overlayScale = 70;
-        g_values.overlayOffsetX = 0;
-        g_values.overlayOffsetY = 0;
+        g_values.overlayOffsetX = -6.0f;
+        g_values.overlayOffsetY = -9.5f;
         g_values.overlayIconScale = 300;
         g_values.commandOffsetX = 0;
         g_values.commandOffsetY = 0;
@@ -2566,7 +2590,7 @@ void DrawHudPage() {
         g_values.dynamicHudDelayMs = 3000;
         g_values.hideHud = 0;
     }
-    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset 0/0, "
+    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -6/-9.5, "
             "icon 300, UI text 100."));
 }
 
