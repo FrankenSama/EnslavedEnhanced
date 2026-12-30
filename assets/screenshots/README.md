@@ -1,5 +1,7 @@
 # Screenshot gallery - DXVK edition 4K before/after showcase (2026-12-26)
 
+> **Note (F-374):** the foliage backlight comparisons (`12-before-after-foliage-backlight.jpg` and the `foliage-backlight-*` 4k/individual/zoom captures) document a material preset that has since been removed from the mod; the images are kept as historical captures of that build.
+
 Clean 4K captures taken on the local `dxvk-edition` line (F-314 binaries for most pairs, the fixed F-317
 `display.asi` for the F-318 motion-blur comparison, the F-319 `display.asi` for GTAO
 (F-317 depth fix + XeGTAO cherry-picks), and the F-322 `display.asi` for GTAO with MSAA 4x) running

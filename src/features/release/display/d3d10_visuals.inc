@@ -249,9 +249,9 @@ void LogD3D10ShaderCreated(const char* kind, unsigned hash,
    it. The material blobs (Wave 3 / F-307) declare the same cbuffer plus
    EE_SpecAAParams (offset 96: x strength, y variance, z algorithm mode),
    two reserved float4s occupying the shared shadow PCSS slots (offsets 112
-   and 128) and EE_MaterialParams at offset 144 (x wrapped skin, y foliage
-   backlight, z reshade sheen) in a 160-byte (10 float4) buffer, so all
-   material/light extras stay live without another bake. Material-blob
+   and 128) and EE_MaterialParams at offset 144 (x wrapped skin, y unused -
+   foliage backlight removed, z reshade sheen) in a 160-byte (10 float4)
+   buffer, so all material/light extras stay live without another bake. Material-blob
    registry capacity is 4096 entries (2210 material blobs in the F-307 map).
    The engine's own
    constant buffers (b0 $Globals, b2
@@ -422,12 +422,12 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     /* [8] EE_ShadowPCSSParams1 (shadow blobs): x search radius */
     params[8][0] = g_visuals.shadowPCSSSearchRadius;
     /* [9] EE_MaterialParams (material blobs at offset 144): x wrapped skin,
-       y foliage/translucency backlight, z reshade Fresnel sheen, w reserved.
-       F-308: live Classic/Enhanced presets map to the tuned strengths here. */
+       y unused (foliage backlight removed; always 0), z reshade Fresnel
+       sheen, w reserved. F-308: live Classic/Enhanced presets map to the
+       tuned strengths here. */
     params[9][0] = g_visuals.skinWrapMode == EE_MATERIAL_PRESET_ENHANCED
         ? EE_SKIN_WRAP_ENHANCED : 0.0f;
-    params[9][1] = g_visuals.foliageBacklightMode == EE_MATERIAL_PRESET_ENHANCED
-        ? EE_FOLIAGE_BACKLIGHT_ENHANCED : 0.0f;
+    params[9][1] = 0.0f;
     params[9][2] = g_visuals.reshadeLightingMode == EE_MATERIAL_PRESET_ENHANCED
         ? EE_RESHADE_LIGHTING_ENHANCED : 0.0f;
     params[9][3] = 0.0f;

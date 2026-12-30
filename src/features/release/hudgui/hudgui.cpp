@@ -530,7 +530,6 @@ bool FlushHudValues(bool force) {
 void ResolveInputHub();
 
 struct InputValues {
-    int menuMouseEnabled;
     int menuCursorSize;
     int rawMouseInput;
     int rawMouseSensitivity;
@@ -547,8 +546,6 @@ InputValues g_inputWritten;
 
 void LoadInputValues() {
     const char* ini = g_inputIniPath.empty() ? NULL : g_inputIniPath.c_str();
-    g_inputValues.menuMouseEnabled =
-        GetPrivateProfileIntA("MenuMouse", "Enabled", 0, ini) != 0 ? 1 : 0;
     g_inputValues.menuCursorSize =
         GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
     if (g_inputValues.menuCursorSize < 25) g_inputValues.menuCursorSize = 25;
@@ -609,10 +606,6 @@ bool FlushInputValues(bool force) {
     }
     g_lastInputFlush = now;
     bool ok = true;
-    if (g_inputValues.menuMouseEnabled != g_inputWritten.menuMouseEnabled) {
-        ok &= WriteIniInt("MenuMouse", "Enabled", g_inputValues.menuMouseEnabled,
-                          g_inputIniPath, "input.ini");
-    }
     if (g_inputValues.menuCursorSize != g_inputWritten.menuCursorSize) {
         ok &= WriteIniInt("MenuMouse", "CursorSize", g_inputValues.menuCursorSize,
                           g_inputIniPath, "input.ini");
@@ -1000,7 +993,7 @@ void PhotoApplyHubConfiguration();
 const char* kPhotoIniDefaults =
     "; Enslaved Enhanced - Photo Mode settings\r\n"
     "[Photo]\r\n"
-    "; 1 = Photo Mode hotkey (P / View+Back+R3) active. It only changes\r\n"
+    "; 1 = Photo Mode hotkey (P / Select+R3) active. It only changes\r\n"
     "; anything while Photo Mode is toggled on in gameplay.\r\n"
     "Enabled=1\r\n"
     "; Framing grid: 0 = off, 1 = rule of thirds, 2 = golden ratio.\r\n"
@@ -1424,11 +1417,10 @@ struct VisualValues {
     float gtaoBias;
     int specularAAMode;     /* D3D10 Specular AA algorithm: 0 classic, 1 Toksvig */
     int skinWrapMode;       /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
-    int foliageBacklightMode; /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
     int reshadeLightingMode;  /* D3D10 material lighting preset: 0 Classic, 1 Enhanced */
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, EE_PCSS_DEFAULT_ENABLED, (float)EE_PCSS_DEFAULT_SCALE, (float)EE_PCSS_DEFAULT_MIN_RADIUS, (float)EE_PCSS_DEFAULT_MAX_RADIUS, (float)EE_PCSS_DEFAULT_SEARCH_RADIUS, 0, 1.0f, 120.0f, 4.0f, 0, EE_MATERIAL_PRESET_CLASSIC, EE_MATERIAL_PRESET_CLASSIC };
 
 float ClampVisualFloat(float v, float fallback, float lo, float hi) {
     if (!_finite(v)) v = fallback;
@@ -1478,9 +1470,9 @@ void LoadVisualValues() {
     g_visualValues.bloomStrength = ClampVisualFloat((float)atof(buffer), 1.0f, 0.0f, 2.0f);
     GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.mipBias = ClampVisualFloat((float)atof(buffer), 0.0f, -3.0f, 1.0f);
-    if (g_visualValues.mipBias < -3.0f) {
-        g_visualValues.mipBias = -3.0f;
+    g_visualValues.mipBias = ClampVisualFloat((float)atof(buffer), 0.0f, -1.0f, 1.0f);
+    if (g_visualValues.mipBias < -1.0f) {
+        g_visualValues.mipBias = -1.0f;
     }
     if (g_visualValues.mipBias > 1.0f) {
         g_visualValues.mipBias = 1.0f;
@@ -1521,11 +1513,6 @@ void LoadVisualValues() {
                               g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     g_visualValues.skinWrapMode =
         GetPrivateProfileIntA("Visuals", "SkinWrapMode",
-                              EE_MATERIAL_PRESET_CLASSIC,
-                              g_visualsIniPath.c_str()) != 0
-            ? EE_MATERIAL_PRESET_ENHANCED : EE_MATERIAL_PRESET_CLASSIC;
-    g_visualValues.foliageBacklightMode =
-        GetPrivateProfileIntA("Visuals", "FoliageBacklightMode",
                               EE_MATERIAL_PRESET_CLASSIC,
                               g_visualsIniPath.c_str()) != 0
             ? EE_MATERIAL_PRESET_ENHANCED : EE_MATERIAL_PRESET_CLASSIC;
@@ -1641,11 +1628,6 @@ bool FlushVisualValues(bool force) {
     }
     if (g_visualValues.skinWrapMode != g_visualWritten.skinWrapMode) {
         ok &= WriteVisualInt("SkinWrapMode", g_visualValues.skinWrapMode);
-    }
-    if (g_visualValues.foliageBacklightMode !=
-        g_visualWritten.foliageBacklightMode) {
-        ok &= WriteVisualInt("FoliageBacklightMode",
-                             g_visualValues.foliageBacklightMode);
     }
     if (g_visualValues.reshadeLightingMode !=
         g_visualWritten.reshadeLightingMode) {
@@ -2528,28 +2510,6 @@ void DrawHudPage() {
     RowSliderInt(Tr("UI text %"), &g_values.uiTextScale, 50, 300, "%d%%", "live");
     Hint(Tr("Plain Canvas text (tips, prompts, orb number) and UI scene text (menus, EXTRAS, tutorial tips)."));
 
-    SectionHeader(Tr("Subtitles"));
-    RowSliderInt(Tr("Text size %"), &g_values.subtitleScale, 50, 300, "%d%%", "live");
-    Hint(Tr("Scales dialogue and cutscene subtitles live. 130% matches the console."));
-    RowSliderInt(Tr("Backing box %"), &g_values.subtitleBoxOpacity, 0, 100, "%d%%", "live");
-    RowSliderInt(Tr("Horizontal shift %"), &g_values.subtitleOffsetX, -25, 25, "%d%%", "live");
-    RowSliderInt(Tr("Vertical shift %"), &g_values.subtitleOffsetY, -25, 25, "%d%%", "live");
-    RowSliderInt(Tr("Side safe margin %"), &g_values.subtitleSafeMarginX, 0, 25, "%d%%", "live");
-    Hint(Tr("Shift and safe margin move every subtitle and its box; safe margin keeps lines inside the screen edges (for 16:10, 21:9 and 2:1)."));
-    ResolveSubtitleFont();
-    if (g_subtitleFontGet && g_subtitleFontSet) {
-        int choice = g_subtitleFontGet() == 0 ? 1 : 0;
-        const char* fonts[] = { Tr("Game default"), "Eurostile" };
-        if (RowCombo(Tr("Font"), &choice, fonts, 2, "")) {
-            if (!g_subtitleFontSet(choice == 0 ? 1 : 0)) {
-                Hint(Tr("Could not save the font choice; see the log."));
-            }
-        }
-        Hint(Tr("Applies on the next launch; the size is live."));
-    } else {
-        Hint(Tr("Font choice: hudscale not ready yet."));
-    }
-
     ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
     if (BlueButton(Tr("Reset HUD to established defaults"))) {
         g_values.enabled = 1;
@@ -2562,12 +2522,7 @@ void DrawHudPage() {
         g_values.orbTextDY = 39;
         g_values.debugOrb = 0;
         g_values.debugOrbValue = 1234;
-        g_values.subtitleScale = 130;
         g_values.captionDX = 0;
-        g_values.subtitleBoxOpacity = 0;
-        g_values.subtitleOffsetX = 0;
-        g_values.subtitleOffsetY = 0;
-        g_values.subtitleSafeMarginX = 0;
         g_values.textScale = 100;
         g_values.uiTextScale = 100;
         g_values.overlayScale = 70;
@@ -2973,11 +2928,6 @@ void DrawVisualsPage() {
                  materialPresetItems, 2, "live");
         Hint(Tr("Enhanced softly wraps warm light around shadowed skin so "
                 "faces and bodies look less harshly lit."));
-        RowCombo(Tr("Foliage backlight"),
-                 &g_visualValues.foliageBacklightMode, materialPresetItems, 2,
-                 "live");
-        Hint(Tr("Enhanced lets sunlight glow through leaves, grass and other "
-                "backlit surfaces for a more natural forest look."));
         RowCombo(Tr("Reshaded lighting"),
                  &g_visualValues.reshadeLightingMode, materialPresetItems, 2,
                  "live");
@@ -2991,9 +2941,8 @@ void DrawVisualsPage() {
     }
 
     SectionHeader(Tr("Texture"));
-    RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
+    RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -1.0f, 1.0f,
                    "%.2f", "live");
-    Hint(Tr("Negative values sample higher-resolution mips for sharper textures, but can shimmer at a distance in motion; 0 = the game's default. SSAA reduces shimmer."));
 
     SectionHeader(Tr("Models"));
     RowSliderInt(Tr("Model LOD bias"), &g_visualValues.modelLodBias, -3, 3, "%d",
@@ -3029,7 +2978,6 @@ void DrawVisualsPage() {
         g_visualValues.gtaoBias = 4.0f;
         g_visualValues.specularAAMode = 0;
         g_visualValues.skinWrapMode = EE_MATERIAL_PRESET_CLASSIC;
-        g_visualValues.foliageBacklightMode = EE_MATERIAL_PRESET_CLASSIC;
         g_visualValues.reshadeLightingMode = EE_MATERIAL_PRESET_CLASSIC;
     }
 }
@@ -3139,15 +3087,6 @@ void DrawControlsPage() {
     const float s = g_uiScale;
     ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
     SectionHeader(Tr("Mouse in menus"));
-    bool menuMouse = g_inputValues.menuMouseEnabled != 0;
-    if (RowCheckbox(Tr("Enable mouse in menus (mouse / pad hotswap)"), &menuMouse,
-                    "live")) {
-        g_inputValues.menuMouseEnabled = menuMouse ? 1 : 0;
-    }
-    if (!menuMouse) {
-        Hint(Tr("Off: standard game input - the controller wins in menus while "
-                "connected."));
-    }
     RowSliderInt(Tr("Menu cursor size %"), &g_inputValues.menuCursorSize, 50, 400,
                  "%d%%", "live");
     Hint(Tr("Scales the drawn menu cursor in every window mode (100% = 18 px "
@@ -3219,7 +3158,8 @@ void DrawControlsPage() {
         ImGui::OpenPopup("##rebind_popup");
     }
     Hint(Tr("Keyboard/mouse and gamepad buttons can be rebound here. Defaults "
-            "leave the game untouched. Prompts follow your bindings."));
+            "use the Enhanced keyboard/mouse layout and leave the game's own "
+            "bindings untouched. Prompts follow your bindings."));
 
     ResolveInputHub();
     if (g_bindCaptureRow >= 0) {
@@ -3269,9 +3209,9 @@ void DrawControlsPage() {
                                    preset == 1 ? Tr("Current: Enhanced") :
                                                  Tr("Current: Custom"));
         }
-        Hint(Tr("Original = the game's own layout. Enhanced = popular PC layout: "
-                "WASD move, mouse attack/aim, F heavy attack, E action, Shift "
-                "block, Space jump, arrow keys D-pad."));
+        Hint(Tr("Enhanced (default) = popular PC layout: WASD move, mouse "
+                "attack/aim, F heavy attack, E action, Shift block, Space jump, "
+                "arrow keys D-pad. Original = the game's own layout."));
         ImGui::BeginChild("##bindlist", ImVec2(0.0f, 340.0f * s), true);
         ImGui::Columns(3, "##bindcols", false);
         ImGui::SetColumnWidth(0, 240.0f * s);
@@ -3354,7 +3294,7 @@ void DrawControlsPage() {
         if (BlueButton(Tr("Reset bindings to defaults"))) {
             bool changed = false;
             for (int i = 0; i < kBindKbmCount; ++i) {
-                changed |= WriteKbmBinding(i, "");
+                changed |= WriteKbmBinding(i, kKbmPresetEnhanced[i]);
             }
             for (int i = 0; i < kBindPadCount; ++i) {
                 changed |= WritePadBinding(i, kBindPadDefaults[i]);
@@ -3384,7 +3324,7 @@ void DrawPhotoPage() {
 
     SectionHeader(Tr("Photo Mode"));
     bool photoEnabled = g_photoValues.enabled != 0;
-    if (RowCheckbox(Tr("Enable Photo Mode (P / View+Back+R3)"), &photoEnabled,
+    if (RowCheckbox(Tr("Enable Photo Mode (P / Select+R3)"), &photoEnabled,
                     "live")) {
         g_photoValues.enabled = photoEnabled ? 1 : 0;
     }
@@ -3434,10 +3374,6 @@ void DrawPhotoPage() {
 
 void DrawAudioPage() {
     const float s = g_uiScale;
-    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
-    Hint(Tr("Volume stays in the game's own Audio Options (Effects and Music; "
-            "dialogue follows Effects)."));
-    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
     SectionHeader(Tr("Mono downmix"));
     bool mono = g_audioValues.mono != 0;
     if (RowCheckbox(Tr("Mono downmix"), &mono, "live")) {
@@ -3447,6 +3383,38 @@ void DrawAudioPage() {
             "for single-sided hearing or mono speakers. Applied at the "
             "DirectSound output buffer in audio.asi; off leaves the mix as "
             "authored."));
+
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    SectionHeader(Tr("Subtitles"));
+    RowSliderInt(Tr("Text size %"), &g_values.subtitleScale, 50, 300, "%d%%", "live");
+    Hint(Tr("Scales dialogue and cutscene subtitles live. 130% matches the console."));
+    RowSliderInt(Tr("Backing box %"), &g_values.subtitleBoxOpacity, 0, 100, "%d%%", "live");
+    RowSliderInt(Tr("Horizontal shift %"), &g_values.subtitleOffsetX, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Vertical shift %"), &g_values.subtitleOffsetY, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Side safe margin %"), &g_values.subtitleSafeMarginX, 0, 25, "%d%%", "live");
+    Hint(Tr("Shift and safe margin move every subtitle and its box; safe margin keeps lines inside the screen edges (for 16:10, 21:9 and 2:1)."));
+    ResolveSubtitleFont();
+    if (g_subtitleFontGet && g_subtitleFontSet) {
+        int choice = g_subtitleFontGet() == 0 ? 1 : 0;
+        const char* fonts[] = { Tr("Game default"), "Eurostile" };
+        if (RowCombo(Tr("Font"), &choice, fonts, 2, "")) {
+            if (!g_subtitleFontSet(choice == 0 ? 1 : 0)) {
+                Hint(Tr("Could not save the font choice; see the log."));
+            }
+        }
+        Hint(Tr("Applies on the next launch; the size is live."));
+    } else {
+        Hint(Tr("Font choice: hudscale not ready yet."));
+    }
+    ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
+    if (BlueButton(Tr("Reset subtitles to defaults"))) {
+        g_values.subtitleScale = 130;
+        g_values.captionDX = 0;
+        g_values.subtitleBoxOpacity = 0;
+        g_values.subtitleOffsetX = 0;
+        g_values.subtitleOffsetY = 0;
+        g_values.subtitleSafeMarginX = 0;
+    }
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
 }
 
@@ -4833,7 +4801,7 @@ IDirect3D9* WINAPI Direct3DCreate9Detour(UINT sdkVersion) {
 }
 
 /* ---- Photo Mode (Wave 1) --------------------------------------------------
-   P / View+Back+R3 enters the game's own debug camera through the shared input
+   P / Select+R3 enters the game's own debug camera through the shared input
    hub, freezes the world (TimeDilation 0), sets FOV/speed, hides the debug HUD
    and draws only our framing grid + help over the frame. Enter captures the
    clean D3D10 backbuffer (before our overlay is drawn) as a PNG under
@@ -5578,8 +5546,7 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
      2. RVA 0x009AF8C0 (UITexture::Draw, jump hook): picks the cursor draw
         out via the hub's EEInputGetMenuCursorTexture and hides it while the
         hub parks the cursor for a pad takeover (EE_INPUT_UI_CURSOR_SUPPRESSED),
-        the panel or Photo Mode owns input, or [MenuMouse] Enabled=0 in a
-        non-fullscreen window (stock behaviour).
+        the panel or Photo Mode owns input.
      3. Arrow Texture2D surface-size getters (Texture2D vtable +0x124/+0x128,
         wrapped lazily when the cursor texture is first seen): the draw
         request's width/height is overwritten inside UITexture::Draw by this
@@ -5589,16 +5556,13 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
         the 32x32 Arrow texture grows by 36/32 at 2160p). Top-left stays
         anchored at MousePosition.
      4. RVA 0x01189090 (FViewport cursor-position getter, jump hook): only
-        for GameUISceneClient's per-frame poll (return address 0x009A670B)
-        while [MenuMouse] Enabled=1, maps raw client pixels into backbuffer
-        pixels when borderless renders below the monitor size (for example
-        1080p on a 4K desktop). Without this the engine's MousePosition, hover,
+        for GameUISceneClient's per-frame poll (return address 0x009A670B),
+        maps raw client pixels into backbuffer pixels when borderless renders
+        below the monitor size (for example 1080p on a 4K desktop). Without this the engine's MousePosition, hover,
         clicks and native cursor were all off by the stretch ratio.
 
-   With [MenuMouse] Enabled=1 the native cursor is used instead of the old
-   synthetic overlay arrow, in all window modes. With [MenuMouse] Enabled=0
-   the stock behaviour is kept: native cursor untouched (and unscaled) in
-   fullscreen, hidden in borderless/windowed. */
+   The native cursor is used instead of the old synthetic overlay arrow in
+   all window modes (mouse in menus is always on). */
 typedef void (__fastcall *UiTextureDrawFn)(void* self, void* unused,
                                            void* list, void* params);
 typedef float (__fastcall *TextureSurfaceSizeFn)(void* self, void* unused);
@@ -5691,8 +5655,7 @@ bool IsMenuCursorTexture(void* self) {
 float __fastcall ArrowTextureWidthDetour(void* self, void* unused) {
     const float width = g_realTextureSurfaceWidth
         ? g_realTextureSurfaceWidth(self, unused) : 0.0f;
-    if (g_inputValues.menuMouseEnabled != 0 && self &&
-        self == g_menuCursorArrowTexture) {
+    if (self && self == g_menuCursorArrowTexture) {
         return width * MenuCursorScale();
     }
     return width;
@@ -5701,8 +5664,7 @@ float __fastcall ArrowTextureWidthDetour(void* self, void* unused) {
 float __fastcall ArrowTextureHeightDetour(void* self, void* unused) {
     const float height = g_realTextureSurfaceHeight
         ? g_realTextureSurfaceHeight(self, unused) : 0.0f;
-    if (g_inputValues.menuMouseEnabled != 0 && self &&
-        self == g_menuCursorArrowTexture) {
+    if (self && self == g_menuCursorArrowTexture) {
         return height * MenuCursorScale();
     }
     return height;
@@ -5750,8 +5712,8 @@ void EnsureMenuCursorArrowHooked(void* cursorTexture) {
    from FViewport::GetCursorPosition (RVA 0x01189090) in raw client pixels.
    Hover, clicks and the engine-drawn cursor would all be off by that ratio.
    This hook only adjusts the call made by GameUISceneClient's per-frame
-   mouse update (return address RVA 0x009A670B) while [MenuMouse] Enabled=1,
-   mapping client pixels into backbuffer pixels; other viewport callers
+   mouse update (return address RVA 0x009A670B), mapping client pixels into
+   backbuffer pixels; other viewport callers
    (gameplay mouse look) are untouched. */
 void __fastcall ViewportGetMousePosDetour(void* self, void* unused,
                                           int* outPos) {
@@ -5761,9 +5723,6 @@ void __fastcall ViewportGetMousePosDetour(void* self, void* unused,
     if (!outPos || !self || !g_nativeCursorBase ||
         _ReturnAddress() != (void*)(g_nativeCursorBase +
                                     kRvaUiMousePositionPollReturn)) {
-        return;
-    }
-    if (g_inputValues.menuMouseEnabled == 0) {
         return;
     }
     int backWidth = 0, backHeight = 0;
@@ -5798,43 +5757,31 @@ void __fastcall ViewportGetMousePosDetour(void* self, void* unused,
 void __fastcall UiTextureDrawDetour(void* self, void* unused, void* list,
                                     void* params) {
     if (self && IsMenuCursorTexture(self)) {
-        const bool menuMouse = g_inputValues.menuMouseEnabled != 0;
         bool draw = true;
-        if (menuMouse) {
-            if (!g_nativeMenuCursorGatePatched) {
-                /* Gate patch failed: the engine only draws in fullscreen;
-                   the synthetic overlay fallback covers every mode. */
-                draw = false;
-            } else {
-                const unsigned bits = g_inputGetUiState
-                    ? g_inputGetUiState() : 0;
-                if (g_open || g_photoActive ||
-                    (bits & (EE_INPUT_UI_BLOCKED |
-                             EE_INPUT_UI_CURSOR_SUPPRESSED)) != 0) {
-                    draw = false;
-                }
-            }
+        if (!g_nativeMenuCursorGatePatched) {
+            /* Gate patch failed: the engine only draws in fullscreen;
+               the synthetic overlay fallback covers every mode. */
+            draw = false;
         } else {
-            /* Stock behaviour while mouse-in-menus is off. */
-            const int fullscreen = g_inputGetGameViewportFullscreen
-                ? g_inputGetGameViewportFullscreen() : 1;
-            if (!fullscreen) {
+            const unsigned bits = g_inputGetUiState
+                ? g_inputGetUiState() : 0;
+            if (g_open || g_photoActive ||
+                (bits & (EE_INPUT_UI_BLOCKED |
+                         EE_INPUT_UI_CURSOR_SUPPRESSED)) != 0) {
                 draw = false;
             }
         }
         if (!draw) {
             return;
         }
-        if (menuMouse) {
-            EnsureMenuCursorArrowHooked(self);
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                Log(EE_LEVEL_INFO, "hudgui: native menu cursor in every "
-                    "window mode (render height %.0f px, CursorSize %d%% "
-                    "-> %.2fx)", MenuCursorBackbufferHeight(),
-                    g_inputValues.menuCursorSize, MenuCursorScale());
-            }
+        EnsureMenuCursorArrowHooked(self);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            Log(EE_LEVEL_INFO, "hudgui: native menu cursor in every "
+                "window mode (render height %.0f px, CursorSize %d%% "
+                "-> %.2fx)", MenuCursorBackbufferHeight(),
+                g_inputValues.menuCursorSize, MenuCursorScale());
         }
     }
     if (g_realUiTextureDraw) {
@@ -5916,8 +5863,7 @@ bool InstallNativeMenuCursorHooks(uintptr_t base) {
     g_nativeMenuCursorGatePatched = true;
     Log(EE_LEVEL_INFO, "hudgui: native menu cursor hooked (UITexture::Draw at "
         "%08X, fullscreen gate at %08X, mouse position at %08X); "
-        "borderless/windowed cursor enabled by [MenuMouse] Enabled, scaled by "
-        "CursorSize",
+        "borderless/windowed cursor enabled, scaled by CursorSize",
         (unsigned)(uintptr_t)drawTarget, (unsigned)(uintptr_t)gate,
         (unsigned)(uintptr_t)mousePosTarget);
     return true;
@@ -5959,7 +5905,7 @@ void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
     }
     g_keyWasDown = down;
 
-    /* Photo Mode toggle (P or View/Back+R3) and in-photo hotkeys. The hub
+    /* Photo Mode toggle (P or Select+R3) and in-photo hotkeys. The hub
        consumes the gamepad chord and exposes it as a counter. */
     ResolveInputHub();
     bool photoToggleRequest = false;

@@ -36,8 +36,8 @@ The first public release of the recommended **DXVK edition**. Enslaved now runs 
 - **Ground Truth Ambient Occlusion (GTAO)** - quarter-resolution horizon-based ambient occlusion with temporal smoothing, depth-aware blur and full-resolution apply. Off by default, live toggle in F10 -> Visuals. Works with MSAA Off, 2x, 4x and 8x (the multisampled depth is resolved for the AO pass).
 - **Improved shadow quality** - 32-tap rotated PCF and PCSS soft shadows across the shadow variants, a 3x3 shadow-mask denoise pass, and fixes for over-lit main-menu faces and harsh cutscene shadow edges.
 - **Post-processing and motion blur** - GT7 tonemapper with dither, 16-sample bloom, and a 15-tap depth-guarded motion blur controlled by the game's DISPLAY OPTIONS > MOTION BLUR switch.
-- **Material lighting and Specular AA** - live Classic/Enhanced presets for Skin wrap, Foliage backlight and Reshaded lighting, plus Classic/Toksvig Specular AA, under F10 -> Visuals -> Material lighting (D3D10).
-- **World and texture detail** - 16x anisotropic filtering, live Texture LOD bias, Model LOD bias, every-frame 1024x1024 water reflections, foliage distance uncull and Massive-LOD high-detail buildings.
+- **Material lighting and Specular AA** - live Classic/Enhanced presets for Skin wrap and Reshaded lighting, plus Classic/Toksvig Specular AA, under F10 -> Visuals -> Material lighting (D3D10).
+- **World and texture detail** - 16x anisotropic filtering, live Texture LOD bias (-1.00 to 1.00), Model LOD bias, every-frame 1024x1024 water reflections, foliage distance uncull and Massive-LOD high-detail buildings.
 - **Every optional visual effect has a live off switch** in F10 -> Visuals or `visuals.ini`, and the panel shows plain-language hints for the main toggles.
 
 **F10 panel and quality of life**

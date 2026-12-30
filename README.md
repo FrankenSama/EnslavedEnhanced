@@ -37,7 +37,7 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 - Percentage-Closer Soft Shadows (PCSS)
 - Anti-Aliasing (SSAA, MSAA, SMAA 1X)
 - Ground Truth Ambient Occlusion (GTAO)
-- Classic/Enhanced Material Lighting (Skin Wrap, Foliage Backlight, Reshaded Lighting) 
+- Classic/Enhanced Material Lighting (Skin Wrap, Reshaded Lighting)
 - Specular Anti Aliasing
 - Texture & Model LOD bias
 - 10-bit SDR output

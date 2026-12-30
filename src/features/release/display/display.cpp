@@ -229,7 +229,6 @@ struct VisualSettings {
     float specularAAVariance; /* D3D10 material Specular AA variance scale */
     int   specularAAMode;   /* D3D10 Specular AA algorithm: 0 legacy, 1 Toksvig-style */
     int   skinWrapMode;     /* D3D10 material preset: 0 Classic, 1 Enhanced */
-    int   foliageBacklightMode; /* D3D10 material preset: 0 Classic, 1 Enhanced */
     int   reshadeLightingMode;  /* D3D10 material preset: 0 Classic, 1 Enhanced */
     int   shadowDenoise;    /* D3D10 shadow-mask 3x3 denoise pass on/off */
     int   shadowPCSS;       /* D3D10 opt-in PCSS blocker search + adaptive PCF */
@@ -250,7 +249,6 @@ struct VisualSettings {
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 0, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
                              0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 0,
-                             EE_MATERIAL_PRESET_CLASSIC,
                              EE_MATERIAL_PRESET_CLASSIC,
                              EE_MATERIAL_PRESET_CLASSIC, 1,
                              EE_PCSS_DEFAULT_ENABLED,
@@ -491,8 +489,8 @@ void ReadVisualsIni(bool force = false) {
     GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.mipBias = (float)atof(buffer);
-    if (g_visuals.mipBias < -3.0f) {
-        g_visuals.mipBias = -3.0f;
+    if (g_visuals.mipBias < -1.0f) {
+        g_visuals.mipBias = -1.0f;
     }
     if (g_visuals.mipBias > 1.0f) {
         g_visuals.mipBias = 1.0f;
@@ -540,10 +538,6 @@ void ReadVisualsIni(bool force = false) {
        1 = Enhanced with the tuned strengths from visual_defaults.h). */
     g_visuals.skinWrapMode = GetPrivateProfileIntA(
         "Visuals", "SkinWrapMode", EE_MATERIAL_PRESET_CLASSIC,
-        g_visualsIniPath.c_str()) != 0 ? EE_MATERIAL_PRESET_ENHANCED
-                                       : EE_MATERIAL_PRESET_CLASSIC;
-    g_visuals.foliageBacklightMode = GetPrivateProfileIntA(
-        "Visuals", "FoliageBacklightMode", EE_MATERIAL_PRESET_CLASSIC,
         g_visualsIniPath.c_str()) != 0 ? EE_MATERIAL_PRESET_ENHANCED
                                        : EE_MATERIAL_PRESET_CLASSIC;
     g_visuals.reshadeLightingMode = GetPrivateProfileIntA(
@@ -5582,7 +5576,7 @@ const char* kDefaultVisualsIni =
     "; Maximum motion-blur offset as a fraction of the screen, 0.001-0.100.\r\n"
     "MotionBlurMaxUV=0.02\r\n"
     "\r\n"
-    "; Global texture LOD bias, -3.0-1.0 (negative is sharper).\r\n"
+    "; Global texture LOD bias, -1.0-1.0 (negative is sharper).\r\n"
     "MipBias=0.0\r\n"
     "; Model LOD bias, -3 highest detail to +3 lowest (0 = stock).\r\n"
     "ModelLodBias=0\r\n"
@@ -5606,8 +5600,6 @@ const char* kDefaultVisualsIni =
     "SpecularAAMode=0\r\n"
     "; D3D10 material lighting preset: 0 = Classic (stock look), 1 = Enhanced (strength 0.65).\r\n"
     "SkinWrapMode=0\r\n"
-    "; D3D10 material lighting preset: 0 = Classic (stock look), 1 = Enhanced (strength 0.65).\r\n"
-    "FoliageBacklightMode=0\r\n"
     "; D3D10 material lighting preset: 0 = Classic (stock look), 1 = Enhanced (strength 0.55).\r\n"
     "ReshadeLightingMode=0\r\n"
     "\r\n"
@@ -6014,8 +6006,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f gtao=%d "
         "gtaoStrength=%.2f gtaoRadius=%.0f gtaoBias=%.1f gtaoSteps=%d "
         "gtaoSlices=%d gtaoDebug=%d specAAMode=%d skinWrapMode=%d "
-        "foliageBacklightMode=%d reshadeLightingMode=%d skinWrap=%.2f "
-        "foliageBacklight=%.2f reshadeLighting=%.2f",
+        "reshadeLightingMode=%d skinWrap=%.2f reshadeLighting=%.2f",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
         g_visuals.saturation, g_visuals.msaa, g_visuals.postAA,
         g_visuals.shadowRadius,
@@ -6025,12 +6016,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         g_visuals.gtao, g_visuals.gtaoStrength, g_visuals.gtaoRadius,
         g_visuals.gtaoBias, g_visuals.gtaoSteps, g_visuals.gtaoSlices,
         g_visuals.gtaoDebug, g_visuals.specularAAMode,
-        g_visuals.skinWrapMode, g_visuals.foliageBacklightMode,
+        g_visuals.skinWrapMode,
         g_visuals.reshadeLightingMode,
         g_visuals.skinWrapMode == EE_MATERIAL_PRESET_ENHANCED
             ? EE_SKIN_WRAP_ENHANCED : 0.0f,
-        g_visuals.foliageBacklightMode == EE_MATERIAL_PRESET_ENHANCED
-            ? EE_FOLIAGE_BACKLIGHT_ENHANCED : 0.0f,
         g_visuals.reshadeLightingMode == EE_MATERIAL_PRESET_ENHANCED
             ? EE_RESHADE_LIGHTING_ENHANCED : 0.0f);
 

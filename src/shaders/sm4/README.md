@@ -200,31 +200,41 @@ codegen difference; 0 buffer/resource/input/output mismatches; 7 hashes from the
 887-blob map became identical and were removed, 13 new `SV_IsFrontFace`-class diffs added;
 `shaderinject10\ps` has 956 blobs total (63 post/shadow/motion + 893 material).
 
-## Wave 3 material/light extras (F-307)
+## Wave 3 material/light extras (F-307; foliage backlight removed in F-374)
 
 `wave3_Material.usf` / `wave3_MaterialTemplate.usf` are generated from the F-268
-`specaa_*` sources (kept for history) and are the sources for the F-307 material-map bake.
+`specaa_*` sources (kept for history) and are the sources for the F-307 material-map bake,
+re-baked in F-374 without the foliage backlight block.
 They extend the `EEParams` b4 cbuffer to the full 10 float4s (160 bytes): fields 7 and 8 are
 reserved placeholders occupying the shared shadow PCSS slots, and field 9 is
-`EE_MaterialParams` at offset 144 (x = `SkinWrap`, y = `FoliageBacklight`, z = `ReshadeLighting`,
+`EE_MaterialParams` at offset 144 (x = `SkinWrap`, y unused/always 0, z = `ReshadeLighting`,
 w reserved). `EE_SpecAAParams.z` selects the Specular AA algorithm (0 = F-268 classic width
 heuristic, 1 = Toksvig-style variance remap using RMS normal derivative energy and a sqrt
 response). All live values are delivered by `display.asi` (`d3d10_visuals.inc`); defaults
-0 / classic reproduce the F-268 look. Since F-308, `visuals.ini` keys `SkinWrapMode`,
-`FoliageBacklightMode` and `ReshadeLightingMode` select Classic (`0`, strengths 0) or Enhanced
-(`1`, strengths 0.65 / 0.65 / 0.55 from `src/include/visual_defaults.h`) in F10 Visuals >
-Material lighting (D3D10); no shader bake is needed to change those strengths. The light
-additions live in `GetMaterialPointLightTransfer`:
+0 / classic reproduce the F-268 look. Since F-308, `visuals.ini` keys `SkinWrapMode` and
+`ReshadeLightingMode` select Classic (`0`, strengths 0) or Enhanced (`1`, strengths 0.65 / 0.55
+from `src/include/visual_defaults.h`) in F10 Visuals > Material lighting (D3D10); no shader
+bake is needed to change those strengths. The light additions live in
+`GetMaterialPointLightTransfer`:
 - **wrapped skin:** PHONG only; adds `DiffuseColor * (1.0, 0.88, 0.76) * max(wrap(N.L) - saturate(N.L), 0) * SkinWrap` (wrap = `saturate((N.L + 0.45) / 1.45)`), scaled by attenuation and shadow;
-- **foliage backlight:** PHONG only; adds `DiffuseColor * (0.94, 1.0, 0.80) * saturate(-N.L)^2 * 0.85 * FoliageBacklight` (light through leaves/foliage and other backlit surfaces), scaled by attenuation only — not by `ShadowFactor`, because transmitted light must not be killed by the shadow map on back-lit surfaces;
 - **reshade sheen:** PHONG and ANISOTROPIC; adds `SpecularColor * (1 - saturate(N.V))^3 * saturate(N.L + 0.15) * 0.85 * ReshadeLighting`, scaled by attenuation and shadow.
 - **Specular AA mode:** both PHONG and ANISOTROPIC lerp between the F-268 width heuristic and
   `1 + (P - 1) / sqrt(1 + sigma2 * max(P - 1, 0))` where `sigma2 = 0.5*(|dN/dx|^2 + |dN/dy|^2)*VarianceScale`.
 
+**F-374 (2026-12-30): foliage backlight removed.** The PHONG foliage backlight extra
+(`FoliageBacklight`, `EE_MaterialParams.y`) was removed entirely: its shader block was deleted
+from both `wave3_*` sources, the material map was re-baked with the same recipe (`bake_wave3.py`:
+title reached at 494 s, capture `LocalShaderCache_wave3.upk` 53,606,012 B `1C79CE69D334EF7E`;
+`analyze_wave3.py`: 2210 unique original hashes accepted, 0 buffer/resource/IO mismatches,
+2136 modified blobs changed, 74 ANISOTROPIC variants unchanged; manifest/validation overwritten),
+installed to `shaderinject10\ps` (repo + live, 2273 blobs: 63 + 2210). The F-307 manifest and
+validation are kept as `wave3_manifest_f307.txt` / `wave3_validation_f307.txt`. `display.asi`
+always uploads 0 in `EE_MaterialParams.y`; the `FoliageBacklightMode` key and F10 combo are gone.
+
 Bake recipe: same as F-268 (`bake_wave3.py` / `analyze_wave3.py` in
 `research/artifacts/wave3-material-20261225/`): copy the `wave3_*` sources into `Engine\Shaders`,
 rename `RefShaderCache-PC-D3D-SM4.upk` away, delete the per-user LocalShaderCache, launch to
-the title screen (~6-8 min), capture `LocalShaderCache_wave3.upk`, restore every game/owner
+the title screen (~8-11 min), capture `LocalShaderCache_wave3.upk`, restore every game/owner
 file byte+mtime exact, then join against `LocalShaderCache_original.upk`, validate RDEF layouts
 with the EEParams cbuffer stripped, write the new material blobs into `shaderinject10\ps` and
 update the manifest/validation report.

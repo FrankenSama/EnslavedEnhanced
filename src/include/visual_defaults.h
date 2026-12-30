@@ -15,11 +15,11 @@
 
 /* D3D10 material lighting presets (F-308; visuals.ini *Mode keys, live):
    0 = Classic (stock look, strength 0), 1 = Enhanced. The Enhanced values
-   are the EE_MaterialParams strengths uploaded to the material shaders. */
+   are the EE_MaterialParams strengths uploaded to the material shaders
+   (x wrapped skin, z reshade sheen; y was foliage backlight, removed). */
 #define EE_MATERIAL_PRESET_CLASSIC    0
 #define EE_MATERIAL_PRESET_ENHANCED   1
 #define EE_SKIN_WRAP_ENHANCED         0.65f
-#define EE_FOLIAGE_BACKLIGHT_ENHANCED 0.65f
 #define EE_RESHADE_LIGHTING_ENHANCED  0.55f
 
 /* Turns a default into the text written to visuals.ini. */

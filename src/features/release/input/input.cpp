@@ -17,11 +17,11 @@
      NTCam_DebugCamController.disableDebugCam() directly, so the game's
      static debug-camera mode 2 is never entered; the synthetic L3 ->
      L3+R3 chord pulses remain as a fallback if those calls fail.
-   - Photo Mode: View/Back + R3 (hidden from the game; hudgui takes the toggle
+   - Photo Mode: Select/Back + R3 (hidden from the game; hudgui takes the toggle
      through EEInputTakePhotoChord). EEInputInjectDebugCamToggle lets Photo
      Mode toggle the debug camera from any input device.
 
-   Mouse in menus (Wave 1, [MenuMouse] Enabled=0 by default):
+   Mouse in menus (Wave 1; always on - default since the 1.0.0 cleanup):
    - hotswap: when the mouse or keyboard is the active device in a menu, the
      pad is reported absent so the game switches to its keyboard/mouse UI;
      the first pad input is reported connected in that same call. Gameplay
@@ -82,7 +82,6 @@ void LoadBindingProfile(const char* ini);
 bool IsKbmToken(const char* token);
 
 struct HubSettings {
-    int menuMouseEnabled;
     int cursorSize;
     int rawMouseInput;
     int rawMouseSensitivity;
@@ -94,24 +93,21 @@ struct HubSettings {
     char toggleWalkKey[40];
 };
 
-HubSettings g_settings = { 0, 150, 0, 100, 0, 0, 0, 100, 100, { 0 } };
+HubSettings g_settings = { 150, 0, 100, 0, 0, 0, 100, 100, { 0 } };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
 const char* kDefaultIni =
     "; Enslaved Enhanced shared input hub settings.\r\n"
     "[MenuMouse]\r\n"
-    "; 0 = stock input behaviour (controller wins while connected; no menu cursor in borderless/windowed).\r\n"
-    "; 1 = last device used wins in menus: moving the mouse switches the game to\r\n"
-    ";     keyboard/mouse menus immediately (with the game's native cursor in\r\n"
-    ";     every window mode) and the first controller input switches back.\r\n"
-    ";     Gameplay keeps the pad untouched.\r\n"
-    "Enabled=0\r\n"
+    "; Mouse in menus is always on: the last device used wins in menus - moving the\r\n"
+    "; mouse switches the game to keyboard/mouse menus immediately (with the game's\r\n"
+    "; native cursor in every window mode) and the first controller input switches\r\n"
+    "; back. Hotswap only acts while a menu is waiting for the mouse, so gameplay\r\n"
+    "; always keeps the controller exactly as the game intends.\r\n"
     "; Native menu cursor height in percent of the 1080p design (100 = 18 px at\r\n"
     "; 1080p, 36 px at 4K); scales with the render height.\r\n"
     "CursorSize=150\r\n"
-    "; Hotswap only acts while a menu is waiting for the mouse, so gameplay always\r\n"
-    "; keeps the controller exactly as the game intends.\r\n"
     "[Controls]\r\n"
     "; 1 = raw mouse input for the gameplay camera: Windows Raw Input (unaccelerated,\r\n"
     "; full report rate) drives the chase camera yaw and vertical curve by mouse\r\n"
@@ -135,7 +131,31 @@ const char* kDefaultIni =
     "StickResponsePercent=100\r\n"
     "; Optional walk toggle key (UE3 key name, e.g. CapsLock). Pressing it in gameplay\r\n"
     "; toggles walking: left-stick / movement speed is capped to a walk. Empty = off.\r\n"
-    "ToggleWalkKey=\r\n";
+    "ToggleWalkKey=\r\n"
+    "; Default gameplay keyboard/mouse layout = the Enhanced preset (F10 -> Controls\r\n"
+    "; -> Rebind controls -> Enhanced): WASD move, mouse attack/aim, F heavy attack,\r\n"
+    "; E action, Shift block, Space jump, arrow keys D-pad. Click Original in Rebind\r\n"
+    "; controls for the game's own layout (clears the Kbm_* keys).\r\n"
+    "[Bindings]\r\n"
+    "Kbm_MoveForward=W\r\n"
+    "Kbm_MoveBack=S\r\n"
+    "Kbm_MoveLeft=A\r\n"
+    "Kbm_MoveRight=D\r\n"
+    "Kbm_Jump=SpaceBar\r\n"
+    "Kbm_Attack=LeftMouseButton\r\n"
+    "Kbm_HeavyAttack=F\r\n"
+    "Kbm_Grab=E\r\n"
+    "Kbm_Block=LeftShift\r\n"
+    "Kbm_Aim=RightMouseButton\r\n"
+    "Kbm_Locator=MiddleMouseButton\r\n"
+    "Kbm_Distract=Q\r\n"
+    "Kbm_Cloud=C\r\n"
+    "Kbm_Back=BackSpace\r\n"
+    "Kbm_Pause=Escape\r\n"
+    "Kbm_DPadUp=Up\r\n"
+    "Kbm_DPadDown=Down\r\n"
+    "Kbm_DPadLeft=Left\r\n"
+    "Kbm_DPadRight=Right\r\n";
 
 std::string ModuleDirectory() {
     HMODULE self = NULL;
@@ -171,8 +191,6 @@ void WriteDefaultIniIfMissing(const std::string& path) {
 void LoadSettings() {
     const char* ini = g_iniPath.empty() ? NULL : g_iniPath.c_str();
     HubSettings next;
-    next.menuMouseEnabled =
-        GetPrivateProfileIntA("MenuMouse", "Enabled", 0, ini) != 0 ? 1 : 0;
     next.cursorSize =
         GetPrivateProfileIntA("MenuMouse", "CursorSize", 150, ini);
     if (next.cursorSize < 25) next.cursorSize = 25;
@@ -210,7 +228,6 @@ void LoadSettings() {
         }
     }
     const bool changed = !g_loggedSettingsValid ||
-        next.menuMouseEnabled != g_settings.menuMouseEnabled ||
         strcmp(next.toggleWalkKey, g_settings.toggleWalkKey) != 0 ||
         next.cursorSize != g_settings.cursorSize ||
         next.rawMouseInput != g_settings.rawMouseInput ||
@@ -223,10 +240,9 @@ void LoadSettings() {
     g_settings = next;
     if (changed) {
         g_loggedSettingsValid = 1;
-        Log(EE_LEVEL_INFO, "input: mouse-in-menus %s (cursor %d%%); raw mouse %s "
+        Log(EE_LEVEL_INFO, "input: mouse-in-menus on (cursor %d%%); raw mouse %s "
             "(sensitivity %d%%, acceleration %d%%, invert X/Y %d/%d); sticks "
             "deadzone %d%%, response %d%%; walk toggle %s",
-            g_settings.menuMouseEnabled ? "on" : "off",
             g_settings.cursorSize,
             g_settings.rawMouseInput ? "on" : "off",
             g_settings.rawMouseSensitivity,
@@ -2199,7 +2215,7 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
     bool aimingNow = false;
     if (g_active == ActiveKeyboard) bits |= EE_INPUT_UI_HOTSWAP_MOUSE;
     if (g_active == ActivePad) bits |= EE_INPUT_UI_HOTSWAP_PAD;
-    if (g_settings.menuMouseEnabled) bits |= EE_INPUT_UI_MENU_MOUSE_ON;
+    bits |= EE_INPUT_UI_MENU_MOUSE_ON;
     if (g_padSwitchPending || g_cursorParked) bits |= EE_INPUT_UI_CURSOR_SUPPRESSED;
     if (g_padConnected) bits |= EE_INPUT_UI_PAD_CONNECTED;
     if (GameIsForeground()) bits |= EE_INPUT_UI_FOREGROUND;
@@ -2696,11 +2712,6 @@ void CompletePendingPadSwitch(DWORD now) {
    immediately when a menu session ends (e.g., gameplay started with the
    mouse) so the controller is not left reported absent for up to 2 s. */
 void ServiceMenuHotswap() {
-    if (!g_settings.menuMouseEnabled) {
-        CancelPadSwitch();
-        UnparkMenuCursor();
-        return;
-    }
     const DWORD now = GetTickCount();
     UpdateUiStateCache(now);
     const LONG uiBits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
@@ -2870,7 +2881,7 @@ bool TopSceneIsPromptOnlyConfirm() {
 }
 
 bool MenuClickTranslationActive(bool* confirmModal) {
-    if (!g_settings.menuMouseEnabled || g_blockMask != 0) return false;
+    if (g_blockMask != 0) return false;
     /* The mouse owns the menus when the pad does not: ActiveKeyboard with a
        controller present, or ActiveUnknown when no pad is connected at all
        (the game is natively in keyboard/mouse mode then). */
@@ -2957,7 +2968,7 @@ void PollMenuMouseClicks() {
    Debug camera : LB + RB  (LB/RB hidden; a synthetic L3 -> L3+R3 press sequence
                   is fed to the game's own debug-camera chord so the built-in
                   camera enters/leaves exactly as before).
-   Photo Mode   : View/Back + R3 (hidden from the game; hudgui takes the toggle
+   Photo Mode   : Select/Back + R3 (hidden from the game; hudgui takes the toggle
                   request through EEInputTakePhotoChord). */
 bool g_lbRbChordHeld = false;
 bool g_backR3ChordHeld = false;
@@ -4313,7 +4324,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
                 InterlockedIncrement(&g_photoStepRequests);
             }
             /* Roll snap/reset on stick clicks. Suppress them while the panel
-               chord (L3+R3) or the Photo Mode exit chord (View/Back+R3) is
+               chord (L3+R3) or the Photo Mode exit chord (Select/Back+R3) is
                being completed so those chords never change the roll. */
             const bool bothThumbs =
                 (b & XINPUT_GAMEPAD_LEFT_THUMB) &&
@@ -4342,12 +4353,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
 
     UpdateUiStateCache(now);
     bool hotswapChanged = false;
-    if (!g_settings.menuMouseEnabled) {
-        g_active = ActiveUnknown;
-        CancelPadSwitch();
-        UnparkMenuCursor();
-        ResetKeyboardMouseTracking();
-    } else if (userIndex == 0 && realConnected) {
+    if (userIndex == 0 && realConnected) {
         /* Hotswap acts only while the UI scene is asking for the mouse cursor
            (frontend, pause and other menus). In gameplay bRenderCursor is
            false, so the controller is left completely alone. */
@@ -4511,7 +4517,7 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         }
         if ((realButtons & XINPUT_GAMEPAD_BACK) &&
             (realButtons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
-            /* Photo Mode toggle chord (View/Back + R3): consumed by the hub so
+            /* Photo Mode toggle chord (Select/Back + R3): consumed by the hub so
                the game does not run the R3 cloud action. */
             buttons &= (WORD)~(XINPUT_GAMEPAD_BACK |
                                XINPUT_GAMEPAD_RIGHT_THUMB);
@@ -4933,8 +4939,8 @@ extern "C" __declspec(dllexport) void* __cdecl EEInputGetMenuCursorTexture(void)
 
 /* FViewport::IsFullscreen() is the viewport's first flag dword at +0x5C
    (the same bit UISceneClient::PostRender calls at vtable slot +0x54).
-   hudgui uses it to keep the stock fullscreen-only cursor behaviour while
-   [MenuMouse] Enabled=0. Returns 0 (not fullscreen) when unknown. */
+   kept for compatibility; mouse in menus always uses the native cursor in
+   every window mode. Returns 0 (not fullscreen) when unknown. */
 extern "C" __declspec(dllexport) int __cdecl EEInputGetGameViewportFullscreen(void) {
     int fullscreen = 0;
     __try {

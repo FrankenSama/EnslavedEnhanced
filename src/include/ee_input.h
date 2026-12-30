@@ -14,7 +14,7 @@
      EEInputGetGameViewportFullscreen() 1 when the game viewport is fullscreen
      EEInputReloadSettings()           re-read plugins\input.ini now
      EEInputInjectDebugCamToggle()     toggle the built-in debug camera (L3+R3)
-     EEInputTakePhotoChord()           consume a View/Back+R3 Photo Mode press
+     EEInputTakePhotoChord()           consume a Select/Back+R3 Photo Mode press
      EEInputGetLastActivityTick()      GetTickCount of the last raw player input
      EEInputGetLastCombatTick()        GetTickCount of the last combat/aim/damage signal
      EEInputGetLastLocatorTick()       GetTickCount of the last LB locator-ring signal
@@ -39,7 +39,7 @@ extern "C" {
 #define EE_INPUT_UI_RENDER_CURSOR   0x0008u /* UISceneClient.bRenderCursor */
 #define EE_INPUT_UI_DISPLAYING_CURSOR 0x0010u /* GameViewportClient.bDisplayingUIMouseCursor */
 #define EE_INPUT_UI_PAD_CONNECTED   0x0020u /* physical XInput slot 0 connected */
-#define EE_INPUT_UI_MENU_MOUSE_ON   0x0080u /* [MenuMouse] Enabled=1 */
+#define EE_INPUT_UI_MENU_MOUSE_ON   0x0080u /* mouse in menus is on (always) */
 #define EE_INPUT_UI_FOREGROUND      0x0100u /* game window is foreground */
 #define EE_INPUT_UI_BLOCKED         0x0200u /* panel/photo capture owns input */
 #define EE_INPUT_UI_CINEMATIC       0x0400u /* PlayerController.bCinematicMode */

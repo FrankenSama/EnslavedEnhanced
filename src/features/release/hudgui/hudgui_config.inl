@@ -472,6 +472,9 @@ bool ApplyProfileFile(const std::string& path, int* written) {
 /* ---- Panel page UI -------------------------------------------------------- */
 char g_configStatus[256] = "";
 bool g_configStatusOk = true;
+/* Backup folder created by the last profile load this session; "Undo last
+   profile load" restores it (with a fresh pre-restore safety copy). */
+char g_lastProfileBackup[64] = "";
 
 void SetConfigStatus(bool ok, const char* format, ...) {
     g_configStatusOk = ok;
@@ -508,6 +511,9 @@ void DrawProfileSection() {
                     int keys = 0;
                     if (ApplyProfileFile(profiles[i].path, &keys)) {
                         ReloadAllConfigValues();
+                        _snprintf_s(g_lastProfileBackup,
+                                    sizeof(g_lastProfileBackup), _TRUNCATE,
+                                    "%s", leaf);
                         SetConfigStatus(true, Tr("Loaded profile %s (%d settings). Backup: backups\\%s"),
                                         profiles[i].name.c_str(), keys, leaf);
                         Log(EE_LEVEL_INFO, "hudgui: loaded profile %s (%d keys, backup %s)",
@@ -524,6 +530,34 @@ void DrawProfileSection() {
         }
     }
     Hint(Tr("Loads the profile's settings; your current INI files are backed up first. Display changes apply on the next launch."));
+    if (BlueButton(Tr("Undo last profile load"))) {
+        if (!g_lastProfileBackup[0]) {
+            SetConfigStatus(false, "%s", Tr("No profile load to undo."));
+        } else {
+            char safety[64];
+            const int backed = CreateConfigBackupImpl("pre-restore-", NULL,
+                                                      safety, sizeof(safety));
+            if (backed < 0) {
+                SetConfigStatus(false, "%s",
+                                Tr("Could not back up the settings. Check that EnslavedEnhanced is writable."));
+            } else {
+                const int restored = RestoreConfigBackup(g_lastProfileBackup);
+                if (restored < 0) {
+                    SetConfigStatus(false, Tr("Could not restore %s."),
+                                    g_lastProfileBackup);
+                } else {
+                    ReloadAllConfigValues();
+                    SetConfigStatus(true, Tr("Restored %d files from %s. Restart the game to apply them."),
+                                    restored, g_lastProfileBackup);
+                    Log(EE_LEVEL_INFO, "hudgui: undid the last profile load "
+                        "(%d config files restored from %s, safety backup %s)",
+                        restored, g_lastProfileBackup, safety);
+                    g_lastProfileBackup[0] = '\0';
+                }
+            }
+        }
+    }
+    ImGui::SameLine(0.0f, 6.0f * s);
     if (BlueButton(Tr("Open profiles folder"))) {
         if (EnsureDirectoryA(ProfilesRoot())) {
             ShellExecuteA(NULL, "open", ProfilesRoot().c_str(), NULL, NULL,
