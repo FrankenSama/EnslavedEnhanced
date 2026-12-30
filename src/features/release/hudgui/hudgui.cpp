@@ -405,8 +405,8 @@ void LoadHudValues() {
     g_values.orbTextDY       = ReadKey("OrbTextDY", 39);
     g_values.debugOrb        = ReadKey("DebugOrb", 0) != 0 ? 1 : 0;
     g_values.debugOrbValue   = ReadKey("DebugOrbValue", 1234);
-    g_values.subtitleScale   = ReadKey("SubtitleScale", 145);
-    g_values.subtitleBoxOpacity = ReadKey("SubtitleBoxOpacity", 50);
+    g_values.subtitleScale   = ReadKey("SubtitleScale", 130);
+    g_values.subtitleBoxOpacity = ReadKey("SubtitleBoxOpacity", 0);
     if (g_values.subtitleBoxOpacity < 0) g_values.subtitleBoxOpacity = 0;
     if (g_values.subtitleBoxOpacity > 100) g_values.subtitleBoxOpacity = 100;
     g_values.subtitleOffsetX = ReadKey("SubtitleOffsetX", 0);
@@ -422,8 +422,8 @@ void LoadHudValues() {
     g_values.uiTextScale     = ReadKey("UiTextScale", 100);
     g_values.captionDX       = ReadKey("CaptionDX", 0);
     g_values.overlayScale    = ReadKey("OverlayScale", 70);
-    g_values.overlayOffsetX  = ReadKey("OverlayOffsetX", -12);
-    g_values.overlayOffsetY  = ReadKey("OverlayOffsetY", -19);
+    g_values.overlayOffsetX  = ReadKey("OverlayOffsetX", 0);
+    g_values.overlayOffsetY  = ReadKey("OverlayOffsetY", 0);
     g_values.overlayIconScale = ReadKey("OverlayIconScale", 300);
     if (g_values.overlayIconScale < 0) {
         g_values.overlayIconScale = 0;
@@ -2557,8 +2557,8 @@ void DrawHudPage() {
         g_values.textScale = 100;
         g_values.uiTextScale = 100;
         g_values.overlayScale = 70;
-        g_values.overlayOffsetX = -12;
-        g_values.overlayOffsetY = -19;
+        g_values.overlayOffsetX = 0;
+        g_values.overlayOffsetY = 0;
         g_values.overlayIconScale = 300;
         g_values.commandOffsetX = 0;
         g_values.commandOffsetY = 0;
@@ -2566,7 +2566,7 @@ void DrawHudPage() {
         g_values.dynamicHudDelayMs = 3000;
         g_values.hideHud = 0;
     }
-    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
+    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset 0/0, "
             "icon 300, UI text 100."));
 }
 
@@ -3478,9 +3478,9 @@ void DrawAudioPage() {
     }
     ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
     if (BlueButton(Tr("Reset subtitles to defaults"))) {
-        g_values.subtitleScale = 145;
+        g_values.subtitleScale = 130;
         g_values.captionDX = 0;
-        g_values.subtitleBoxOpacity = 50;
+        g_values.subtitleBoxOpacity = 0;
         g_values.subtitleOffsetX = 0;
         g_values.subtitleOffsetY = 0;
         g_values.subtitleSafeMarginX = 0;
