@@ -4231,16 +4231,22 @@ void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
             } else if (det < -1e-6f) {
                 vpSign = -1;
                 /* The mirrored water-reflection capture VP shares the main
-                   view's PreViewTranslation X/Y (the mirror plane is
-                   near-horizontal, so Y can tilt by a fraction of a unit)
-                   and differs in Z; other negative-determinant 96-byte
-                   matrices (screen-space quad transforms) have a tiny
-                   determinant and unrelated translation. */
+                   view's PreViewTranslation X/Y and differs in Z. The water
+                   plane is only near-horizontal, so while the camera moves
+                   the mirrored X/Y drift from the main view by tens of units
+                   (up to ~730 in the live Chapter 5 probe; the earlier 8-unit
+                   F-326 window dropped the F-290 near-plane clip on those
+                   frames and the smeared pillar flickered back into the
+                   water). Keep a generous 2048-unit window: unrelated
+                   negative-determinant 96-byte matrices seen during level
+                   transitions sit ~12k-20k away in X/Y, and screen-space
+                   quad transforms have a tiny determinant excluded by
+                   det < -100. */
                 if (entry->lastMainVpPvValid && det < -100.0f) {
                     const float dx = cb[20] - entry->lastMainVpPvX;
                     const float dy = cb[21] - entry->lastMainVpPvY;
-                    reflectionVp = dx > -8.0f && dx < 8.0f &&
-                                   dy > -8.0f && dy < 8.0f;
+                    reflectionVp = dx > -2048.0f && dx < 2048.0f &&
+                                   dy > -2048.0f && dy < 2048.0f;
                 }
             }
             /* Reverse clip z for the main view only; the mirrored water
