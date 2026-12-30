@@ -1614,11 +1614,13 @@ bool TopSceneIsGameplay() {
         FindProperty(g_ui.uiSceneClientClass, "ActiveScenes",
                      &g_ui.activeScenesOff, NULL);
     }
-    if (!InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass) ||
-        g_ui.activeScenesOff <= 0) {
-        return false;
-    }
     __try {
+        /* InstanceValid dereferences the cached scene client, which can be a
+           freed object for a poll or two around a level travel. */
+        if (!InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass) ||
+            g_ui.activeScenesOff <= 0) {
+            return false;
+        }
         const unsigned char* client = (const unsigned char*)g_ui.uiSceneClient;
         void** scenes = *(void** const*)(client + g_ui.activeScenesOff);
         const unsigned sceneCount =
@@ -1642,12 +1644,17 @@ bool KbmRemapContextActive() {
     if (InterlockedCompareExchange(&g_captureMode, 0, 0) != 0) return false;
     if (!GameIsForeground()) return false;
     if (!g_ui.playerController) return false;
-    if (g_ui.inputEnabledOff > 0 &&
-        !ReadBoolProperty(g_ui.playerController, g_ui.inputEnabledOff,
-                          g_ui.inputEnabledMask)) {
+    __try {
+        if (g_ui.inputEnabledOff > 0 &&
+            !ReadBoolProperty(g_ui.playerController, g_ui.inputEnabledOff,
+                              g_ui.inputEnabledMask)) {
+            return false;
+        }
+        return TopSceneIsGameplay();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ui.playerController = NULL;
         return false;
     }
-    return TopSceneIsGameplay();
 }
 
 bool KbmVkIsExtended(int vk) {
@@ -1919,12 +1926,17 @@ bool WalkContextActive() {
     if (g_blockMask != 0 || g_photoActive) return false;
     if (InterlockedCompareExchange(&g_captureMode, 0, 0) != 0) return false;
     if (!GameIsForeground()) return false;
-    if (g_ui.inputEnabledOff > 0 &&
-        !ReadBoolProperty(g_ui.playerController, g_ui.inputEnabledOff,
-                          g_ui.inputEnabledMask)) {
+    __try {
+        if (g_ui.inputEnabledOff > 0 &&
+            !ReadBoolProperty(g_ui.playerController, g_ui.inputEnabledOff,
+                              g_ui.inputEnabledMask)) {
+            return false;
+        }
+        return TopSceneIsGameplay();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ui.playerController = NULL;
         return false;
     }
-    return TopSceneIsGameplay();
 }
 
 void PollWalkToggle() {
@@ -2785,12 +2797,14 @@ void ServiceMenuHotswap() {
    (ENTER OK / ESCAPE BACK). With the mouse there is nothing to hover or
    click: the dialog only answers Enter (accept) and Escape (back). */
 bool TopSceneIsPromptOnlyConfirm() {
-    if (!g_mainBase ||
-        !InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass)) {
+    if (!g_mainBase) {
         return false;
     }
     bool confirm = false;
     __try {
+        if (!InstanceValid(g_ui.uiSceneClient, g_ui.uiSceneClientClass)) {
+            return false;
+        }
         if (g_ui.activeScenesOff == 0 &&
             !FindProperty(g_ui.uiSceneClientClass, "ActiveScenes",
                           &g_ui.activeScenesOff, NULL)) {
@@ -3367,9 +3381,28 @@ void RefreshPhotoDebugCamCache() {
         g_photoGame.ntdDebugCamOff <= 0) {
         return;
     }
-    void* resolved = *(void**)((unsigned char*)g_photoGame.playerController +
-                               g_photoGame.ntdDebugCamOff);
-    if (!ObjectClassIs(resolved, g_photoGame.debugCamClass)) {
+    /* The cached controller can be freed by a level travel (checkpoint
+       restart / return to main menu) before the next poll resolves the new
+       one. ReconcilePhotoDebugCamera calls this on every XInput/DirectInput
+       poll, outside ApplyPhotoState's guard, so never dereference the cached
+       pointer unguarded: a stale controller must clear itself, not fault
+       inside the input hook (F-370). */
+    void* resolved = NULL;
+    __try {
+        if (!g_photoGame.playerControllerClass ||
+            !InstanceValid(g_photoGame.playerController,
+                           g_photoGame.playerControllerClass)) {
+            g_photoGame.playerController = NULL;
+            SetPhotoDebugCam(NULL);
+            return;
+        }
+        resolved = *(void**)((unsigned char*)g_photoGame.playerController +
+                             g_photoGame.ntdDebugCamOff);
+        if (!ObjectClassIs(resolved, g_photoGame.debugCamClass)) {
+            resolved = NULL;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_photoGame.playerController = NULL;
         resolved = NULL;
     }
     SetPhotoDebugCam(resolved);
@@ -3818,6 +3851,12 @@ void ApplyPhotoState(DWORD now) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_photoGame.worldInfo = NULL;
+        /* Drop the cached controller / camera as well: after a level travel
+           the old objects are freed, and keeping a stale pointer here used to
+           fault later in RefreshPhotoDebugCamCache (unguarded) on the next
+           XInput/ DirectInput poll. The next poll re-resolves the live one. */
+        g_photoGame.playerController = NULL;
+        g_photoGame.cameraController = NULL;
         g_photoGame.debugCam = NULL;
         g_photoGame.cam = NULL;
         g_photoGame.hud = NULL;
@@ -3862,7 +3901,7 @@ int DebugCameraModeFromCache() {
      just drop ownership; Photo Mode is turned off by hudgui's guard (or the
      next P press).
    - An external debug camera not owned by Photo Mode is never hijacked. */
-bool ReconcilePhotoDebugCamera(DWORD now) {
+bool ReconcilePhotoDebugCameraInner(DWORD now) {
     (void)now;
     RefreshPhotoDebugCamCache();
     const bool want = InterlockedCompareExchange(&g_photoActive, 0, 0) != 0;
@@ -3965,6 +4004,24 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
         g_photoEnterByChord = true;
     }
     return false;
+}
+
+/* SEH wrapper: ReconcilePhotoDebugCamera runs on every poll outside
+   ApplyPhotoState's guard, so a stale object pointer around a level travel
+   must never escape as an access violation inside the input hook. On a fault
+   drop the cached controller / debug camera and let the next poll resolve
+   them again (F-370). */
+bool ReconcilePhotoDebugCamera(DWORD now) {
+    bool changed = false;
+    __try {
+        changed = ReconcilePhotoDebugCameraInner(now);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_photoGame.playerController = NULL;
+        g_photoGame.debugCam = NULL;
+        g_photoEnterByChord = false;
+        changed = false;
+    }
+    return changed;
 }
 
 /* Game-thread Photo Mode service. Called from the XInput and DirectInput
