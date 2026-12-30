@@ -18,6 +18,8 @@
      EEInputGetLastActivityTick()      GetTickCount of the last raw player input
      EEInputGetLastCombatTick()        GetTickCount of the last combat/aim/damage signal
      EEInputGetLastLocatorTick()       GetTickCount of the last LB locator-ring signal
+     EEInputGetLastPickupTick()        GetTickCount of the last item pickup (health pack, tech orb)
+     EEInputGetLastAmmoTick()          GetTickCount of the last D-pad left/right ammo selection
 
    `source` is one bit from EE_INPUT_BLOCK_*; each owner toggles only its own
    bit, so one feature closing can never release another feature's capture.
@@ -46,6 +48,7 @@ extern "C" {
 #define EE_INPUT_UI_DEBUG_MODE1     0x0800u /* free debug camera controller active */
 #define EE_INPUT_UI_DEBUG_MODE2     0x1000u /* static debug camera active */
 #define EE_INPUT_UI_CURSOR_SUPPRESSED 0x2000u /* menu cursor parked for mouse -> pad switch */
+#define EE_INPUT_UI_GAMEPLAY_LIVE   0x4000u /* live gameplay: input enabled, gameplay scene, player pawn valid */
 
 typedef void (__cdecl *EEInputSetBlockFn)(unsigned source, int enabled);
 typedef unsigned (__cdecl *EEInputGetBlockFn)(void);
@@ -60,6 +63,8 @@ typedef unsigned (__cdecl *EEInputTakePhotoChordFn)(void);
 typedef unsigned long (__cdecl *EEInputGetLastActivityTickFn)(void);
 typedef unsigned long (__cdecl *EEInputGetLastCombatTickFn)(void);
 typedef unsigned long (__cdecl *EEInputGetLastLocatorTickFn)(void);
+typedef unsigned long (__cdecl *EEInputGetLastPickupTickFn)(void);
+typedef unsigned long (__cdecl *EEInputGetLastAmmoTickFn)(void);
 typedef int (__cdecl *EEInputTakePhotoWheelFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadFovFn)(void);
 typedef int (__cdecl *EEInputTakePhotoPadPresetFn)(void);

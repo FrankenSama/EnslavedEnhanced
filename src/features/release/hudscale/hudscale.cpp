@@ -152,8 +152,9 @@ bool g_dynLoggedHidden = false;
 bool g_dynLoggedShown = false;
 
 void ResetDynamicHudRuntime() {
-    /* Dynamic mode starts hidden: only aiming, combat or damage reveals the
-       HUD (F-349 owner feedback - raw keyboard/mouse/pad input must not). */
+    /* Dynamic mode starts hidden: only aiming, combat/damage, the locator
+       ring, item pickups and D-pad ammo selection reveal the HUD (F-349
+       owner feedback - raw movement/look input must not). */
     g_dynLastStateTick = GetTickCount();
     g_dynFadeInternal = 0.0f;
     g_dynHudFade = 0.0f;
@@ -2771,11 +2772,14 @@ void ApplyBarMaterialScalars(void* self) {
        alpha around the DrawText helper call;
      - once faded out (g_dynHudHide) TileDetour/TextDetour skip the HUD canvas
        draws entirely, exactly like the Always Off hide path.
-   The only Dynamic HUD triggers are aiming (the active movement type is
+   The Dynamic HUD triggers are aiming (the active movement type is
    MKMovementType_Monkey_Aim), combat/damage (input hub combat clock, now
-   backed by enemy encounter tracking and health drops) and the LB locator
-   ring (m_bIsLookingAtTrip / raw LB, hub locator clock). They come from the
-   shared input hub, which already polls every frame and owns the lookups.
+   backed by enemy encounter tracking and health drops), the LB locator ring
+   (m_bIsLookingAtTrip / raw LB, hub locator clock), item pickups (health
+   packs via m_Health rise and tech orbs via m_iNumTechOrbs rise, hub pickup
+   clock) and D-pad left/right ammo selection (staff shot swap, hub ammo
+   clock). They come from the shared input hub, which already polls every
+   frame and owns the lookups.
    Raw keyboard/mouse/controller input does NOT reveal the HUD (owner feedback
    F-349): once a trigger ends, the HUD stays for the idle delay and then
    fades out again. Player-facing precedence stays: Photo Mode (g_hideUi) >
@@ -2784,14 +2788,17 @@ void ApplyBarMaterialScalars(void* self) {
 typedef unsigned long (__cdecl *GetTickExportFn)(void);
 GetTickExportFn g_inputCombatFn = NULL;
 GetTickExportFn g_inputLocatorFn = NULL;
+GetTickExportFn g_inputPickupFn = NULL;
+GetTickExportFn g_inputAmmoFn = NULL;
 
 bool DynamicHubResolve() {
-    if (g_inputCombatFn && g_inputLocatorFn) {
+    if (g_inputCombatFn && g_inputLocatorFn && g_inputPickupFn &&
+        g_inputAmmoFn) {
         return true;
     }
     HMODULE hub = GetModuleHandleA("input.asi");
     if (!hub) {
-        return false;
+        return g_inputCombatFn != NULL || g_inputLocatorFn != NULL;
     }
     if (!g_inputCombatFn) {
         g_inputCombatFn = (GetTickExportFn)GetProcAddress(
@@ -2801,7 +2808,22 @@ bool DynamicHubResolve() {
         g_inputLocatorFn = (GetTickExportFn)GetProcAddress(
             hub, "EEInputGetLastLocatorTick");
     }
-    return g_inputCombatFn != NULL || g_inputLocatorFn != NULL;
+    if (!g_inputPickupFn) {
+        g_inputPickupFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastPickupTick");
+    }
+    if (!g_inputAmmoFn) {
+        g_inputAmmoFn = (GetTickExportFn)GetProcAddress(
+            hub, "EEInputGetLastAmmoTick");
+    }
+    return g_inputCombatFn != NULL || g_inputLocatorFn != NULL ||
+           g_inputPickupFn != NULL || g_inputAmmoFn != NULL;
+}
+
+void MergeDynamicTrigger(DWORD* active, DWORD tick) {
+    if (tick != 0 && (*active == 0 || (LONG)(tick - *active) > 0)) {
+        *active = tick;
+    }
 }
 
 void UpdateDynamicHudState() {
@@ -2815,21 +2837,22 @@ void UpdateDynamicHudState() {
     if (g_dynLastStateTick == 0) {
         g_dynLastStateTick = now;
     }
-    /* Latest combat/aim/damage or locator-ring clock from the input hub. With
-       no trigger yet both stay 0 and the HUD stays hidden. */
+    /* Latest combat/aim/damage, locator-ring, item-pickup or D-pad ammo
+       clock from the input hub. With no trigger yet all stay 0 and the HUD
+       stays hidden. */
     DWORD active = 0;
     if (DynamicHubResolve()) {
         if (g_inputCombatFn) {
-            const DWORD t = (DWORD)g_inputCombatFn();
-            if (t != 0) {
-                active = t;
-            }
+            MergeDynamicTrigger(&active, (DWORD)g_inputCombatFn());
         }
         if (g_inputLocatorFn) {
-            const DWORD t = (DWORD)g_inputLocatorFn();
-            if (t != 0 && (active == 0 || (LONG)(t - active) > 0)) {
-                active = t;
-            }
+            MergeDynamicTrigger(&active, (DWORD)g_inputLocatorFn());
+        }
+        if (g_inputPickupFn) {
+            MergeDynamicTrigger(&active, (DWORD)g_inputPickupFn());
+        }
+        if (g_inputAmmoFn) {
+            MergeDynamicTrigger(&active, (DWORD)g_inputAmmoFn());
         }
     }
     const DWORD delay = g_settings.dynamicHudDelayMs;
@@ -2872,7 +2895,7 @@ void UpdateDynamicHudState() {
             g_dynLoggedShown = true;
             g_dynLoggedHidden = false;
             Log(EE_LEVEL_INFO, "hudscale: dynamic HUD visible (aim, combat, "
-                "damage or locator ring)");
+                "damage, locator ring, pickup or D-pad ammo)");
         }
     }
 }

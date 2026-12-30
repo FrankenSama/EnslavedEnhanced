@@ -93,7 +93,7 @@ struct HubSettings {
     char toggleWalkKey[40];
 };
 
-HubSettings g_settings = { 150, 0, 100, 0, 0, 0, 100, 100, { 0 } };
+HubSettings g_settings = { 150, 1, 100, 0, 0, 0, 100, 100, { 0 } };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
@@ -109,11 +109,12 @@ const char* kDefaultIni =
     "; 1080p, 36 px at 4K); scales with the render height.\r\n"
     "CursorSize=150\r\n"
     "[Controls]\r\n"
-    "; 1 = raw mouse input for the gameplay camera: Windows Raw Input (unaccelerated,\r\n"
-    "; full report rate) drives the chase camera yaw and vertical curve by mouse\r\n"
-    "; displacement instead of the stock mouse-as-virtual-stick path. 0 = stock.\r\n"
+    "; 1 = raw mouse input for the gameplay camera (default): Windows Raw Input\r\n"
+    "; (unaccelerated, full report rate) drives the chase camera yaw and vertical\r\n"
+    "; curve by mouse displacement instead of the stock mouse-as-virtual-stick\r\n"
+    "; path. 0 = stock.\r\n"
     "; Menu cursor, aiming, Photo Mode and cutscenes keep their stock mouse input.\r\n"
-    "RawMouseInput=0\r\n"
+    "RawMouseInput=1\r\n"
     "; Raw mouse look sensitivity in percent (100 = calibrated default). The game's\r\n"
     "; own Mouse Sensitivity slider still scales the result.\r\n"
     "RawMouseSensitivity=100\r\n"
@@ -196,7 +197,7 @@ void LoadSettings() {
     if (next.cursorSize < 25) next.cursorSize = 25;
     if (next.cursorSize > 400) next.cursorSize = 400;
     next.rawMouseInput =
-        GetPrivateProfileIntA("Controls", "RawMouseInput", 0, ini) != 0 ? 1 : 0;
+        GetPrivateProfileIntA("Controls", "RawMouseInput", 1, ini) != 0 ? 1 : 0;
     next.rawMouseSensitivity =
         GetPrivateProfileIntA("Controls", "RawMouseSensitivity", 100, ini);
     if (next.rawMouseSensitivity < 10) next.rawMouseSensitivity = 10;
@@ -318,6 +319,8 @@ volatile LONG g_uiStateBits = 0;
 volatile LONG g_lastActivityTick = 0;
 volatile LONG g_lastCombatTick = 0;
 volatile LONG g_lastLocatorTick = 0;   /* LB locator ring / UsingTripMenu */
+volatile LONG g_lastPickupTick = 0;    /* health pack / tech orb pickup (m_Health / m_iNumTechOrbs rise) */
+volatile LONG g_lastAmmoTick = 0;      /* D-pad left/right ammo selection */
 
 void NotePlayerActivity() {
     InterlockedExchange(&g_lastActivityTick, (LONG)GetTickCount());
@@ -556,10 +559,12 @@ struct UiLookup {
     int pawnOff;              /* Controller.Pawn */
     int inCombatOff, inCombatMask;
     int healthOff;            /* NTPawn.m_Health */
+    int numTechOrbsOff;       /* MKPawn_Monkey.m_iNumTechOrbs */
     int movementComponentOff; /* Pawn.MovementComponent */
     int activeMoveTypeOff;    /* MovementComponent.ActiveMovementType */
     void* trackedPawn;
     float trackedHealth;
+    int trackedTechOrbs;
     /* Combat encounter tracking (F-350): enemies currently fighting the party. */
     void* worldInfoClass;     /* NTWorldInfo / WorldInfo */
     void* ntaiControllerClass;/* NTAIController */
@@ -1461,6 +1466,7 @@ void CaptureKbmOriginals(void* playerInput, int bindingsOffset,
    changes) ---------------------------------------------------------------- */
 int g_kbmMapToken[kKbmTokenCount];       /* physical token -> emitted token */
 bool g_kbmSwallowToken[kKbmTokenCount];
+unsigned char g_kbmTokenDpad[kKbmTokenCount]; /* mapped action: 1 = DPadLeft, 2 = DPadRight */
 void KbmInjectToken(int target, bool down);
 void KbmReleaseInjectedKeys();
 /* Track canonical keys/buttons injected down for each physical token so a
@@ -1536,6 +1542,18 @@ void RebuildKbmRemap() {
     for (int i = 0; i < kKbmTokenCount; ++i) {
         g_kbmMapToken[i] = -1;
         g_kbmSwallowToken[i] = false;
+        g_kbmTokenDpad[i] = 0;
+    }
+    /* Physical keys that select the staff shot type (D-pad left/right actions,
+       indices 17/18) feed the Dynamic HUD ammo clock. This works with or
+       without an active remap: the bound key when the profile overrides the
+       action, otherwise the captured canonical key (the game's own layout). */
+    for (int a = 17; a <= 18; ++a) {
+        const char* tokenName = g_kbmBound[a][0] ? g_kbmBound[a]
+                                                 : g_kbm.canonical[a];
+        if (!tokenName[0]) continue;
+        const int ti = KbmTokenIndexByName(tokenName);
+        if (ti >= 0) g_kbmTokenDpad[ti] = (unsigned char)(a == 17 ? 1 : 2);
     }
     bool eligible[kKbmActionCount];
     memset(eligible, 0, sizeof(eligible));
@@ -1791,6 +1809,26 @@ bool KbmMouseMessageIsDown(UINT msg) {
            msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
 }
 
+/* Called from the low-level hooks with g_kbmInjectLock held. A physical press
+   of the key bound to D-pad left/right (staff shot type swap) stamps the
+   Dynamic HUD ammo clock while the hub reports live gameplay (not menus,
+   cutscenes, Photo Mode or the panel). */
+void NoteKbmTokenAmmo(int token) {
+    if (token < 0 || token >= kKbmTokenCount) return;
+    const unsigned char dir = g_kbmTokenDpad[token];
+    if (dir == 0) return;
+    const LONG bits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+    if (!(bits & EE_INPUT_UI_GAMEPLAY_LIVE)) return;
+    const DWORD ammoNow = GetTickCount();
+    InterlockedExchange(&g_lastAmmoTick, (LONG)ammoNow);
+    static DWORD lastKbmAmmoLog = 0;
+    if (lastKbmAmmoLog == 0 || ammoNow - lastKbmAmmoLog >= 250) {
+        lastKbmAmmoLog = ammoNow;
+        Log(EE_LEVEL_INFO, "input: D-pad %s ammo select (keyboard)",
+            dir == 1 ? "left" : "right");
+    }
+}
+
 LRESULT CALLBACK KbmLowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION && lParam &&
         (wParam == WM_KEYDOWN || wParam == WM_KEYUP ||
@@ -1804,6 +1842,7 @@ LRESULT CALLBACK KbmLowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
                 bool swallow = false;
                 AcquireSRWLockExclusive(&g_kbmInjectLock);
                 InterlockedExchange(&g_kbmPhysDown[token], down ? 1 : 0);
+                if (down) NoteKbmTokenAmmo(token);
                 if (InterlockedCompareExchange(&g_photoKeyLatch[token], 0, 0) != 0) {
                     /* Held from before Photo Mode: swallow repeats and the
                        final key-up until the key has been released once. */
@@ -1859,6 +1898,7 @@ LRESULT CALLBACK KbmLowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam) {
                 const bool down = KbmMouseMessageIsDown((UINT)wParam);
                 bool swallow = false;
                 AcquireSRWLockExclusive(&g_kbmInjectLock);
+                if (down) NoteKbmTokenAmmo(token);
                 if (InterlockedCompareExchange(&g_kbmContextActive, 0, 0) != 0) {
                     const int target = g_kbmMapToken[token];
                     if (target >= 0 || g_kbmSwallowToken[token]) {
@@ -2337,6 +2377,8 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
                              &g_ui.inCombatOff, &g_ui.inCombatMask);
                 FindProperty(g_ui.mkPawnClass, "m_Health",
                              &g_ui.healthOff, NULL);
+                FindProperty(g_ui.mkPawnClass, "m_iNumTechOrbs",
+                             &g_ui.numTechOrbsOff, NULL);
                 FindProperty(g_ui.mkPawnClass, "MovementComponent",
                              &g_ui.movementComponentOff, NULL);
             }
@@ -2387,18 +2429,52 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
             void* pawn = *(void* const*)((const unsigned char*)g_ui.playerController +
                                          g_ui.pawnOff);
             if (pawn && InstanceValid(pawn, g_ui.mkPawnClass)) {
+                const bool pawnChanged = (g_ui.trackedPawn != pawn);
+                if (pawnChanged) {
+                    g_ui.trackedPawn = pawn;
+                    if (g_ui.healthOff > 0) {
+                        g_ui.trackedHealth =
+                            *(const float*)((const unsigned char*)pawn + g_ui.healthOff);
+                    }
+                    if (g_ui.numTechOrbsOff > 0) {
+                        g_ui.trackedTechOrbs =
+                            *(const int*)((const unsigned char*)pawn + g_ui.numTechOrbsOff);
+                    }
+                }
                 if (g_ui.healthOff > 0) {
                     const float health = *(const float*)((const unsigned char*)pawn +
                                                          g_ui.healthOff);
-                    if (g_ui.trackedPawn != pawn) {
-                        g_ui.trackedPawn = pawn;
-                        g_ui.trackedHealth = health;
-                    } else {
+                    if (!pawnChanged) {
                         if (health < g_ui.trackedHealth - 0.01f) {
                             InterlockedExchange(&g_lastCombatTick, (LONG)now);
+                        } else if (health > g_ui.trackedHealth + 0.01f) {
+                            /* Health pack pickup: MKTouchedPickup_Health.GiveTo ->
+                               MKPawn_Monkey.Heal raises m_Health (only allowed
+                               below max), so a rise is a health pack. */
+                            InterlockedExchange(&g_lastPickupTick, (LONG)now);
+                            Log(EE_LEVEL_INFO, "input: pickup health pack "
+                                "(m_Health %.2f -> %.2f)",
+                                g_ui.trackedHealth, health);
                         }
-                        g_ui.trackedHealth = health;
                     }
+                    g_ui.trackedHealth = health;
+                }
+                if (g_ui.numTechOrbsOff > 0) {
+                    const int orbs = *(const int*)((const unsigned char*)pawn +
+                                                   g_ui.numTechOrbsOff);
+                    if (!pawnChanged && orbs > g_ui.trackedTechOrbs) {
+                        /* Tech orb pickup: MKPawn_Monkey.TechOrbCollected adds
+                           to m_iNumTechOrbs; spending orbs only lowers it. */
+                        InterlockedExchange(&g_lastPickupTick, (LONG)now);
+                        static DWORD lastOrbLog = 0;
+                        if (lastOrbLog == 0 || now - lastOrbLog >= 1000) {
+                            lastOrbLog = now;
+                            Log(EE_LEVEL_INFO, "input: pickup tech orbs "
+                                "(m_iNumTechOrbs %d -> %d)",
+                                g_ui.trackedTechOrbs, orbs);
+                        }
+                    }
+                    g_ui.trackedTechOrbs = orbs;
                 }
                 if (g_ui.movementComponentOff > 0 && g_ui.activeMoveTypeOff > 0) {
                     void* move = *(void* const*)((const unsigned char*)pawn +
@@ -2445,6 +2521,24 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
         if (ReadBoolProperty(g_ui.gameViewport, g_ui.displayingCursorOff,
                              g_ui.displayingCursorMask)) {
             bits |= EE_INPUT_UI_DISPLAYING_CURSOR;
+        }
+        /* Live gameplay context for Photo Mode entry: the hub's own player
+           controller/pawn/scene check, independent of HUD draw timing. */
+        if ((bits & (EE_INPUT_UI_FOREGROUND | EE_INPUT_UI_BLOCKED |
+                     EE_INPUT_UI_RENDER_CURSOR | EE_INPUT_UI_CINEMATIC |
+                     EE_INPUT_UI_DEBUG_MODE1 | EE_INPUT_UI_DEBUG_MODE2)) ==
+                EE_INPUT_UI_FOREGROUND &&
+            InterlockedCompareExchange(&g_photoActive, 0, 0) == 0 &&
+            g_ui.playerController && g_ui.pawnOff > 0 &&
+            g_ui.inputEnabledOff > 0 && g_ui.mkPawnClass &&
+            ReadBoolProperty(g_ui.playerController, g_ui.inputEnabledOff,
+                             g_ui.inputEnabledMask) &&
+            TopSceneIsGameplay()) {
+            void* livePawn = *(void* const*)((const unsigned char*)g_ui.playerController +
+                                             g_ui.pawnOff);
+            if (livePawn && InstanceValid(livePawn, g_ui.mkPawnClass)) {
+                bits |= EE_INPUT_UI_GAMEPLAY_LIVE;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_ui.mkInput = NULL;
@@ -4198,6 +4292,35 @@ void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
     }
 }
 
+/* Dynamic HUD ammo clock: a fresh press of D-pad left/right (or the pad
+   buttons a Pad_DPadLeft/Right rebind maps to them) while the game is in live
+   gameplay. Menus, cutscenes, Photo Mode and the panel do not stamp it. */
+WORD g_padAmmoPrevButtons = 0;
+
+void NotePadAmmoSelect(WORD buttons, DWORD now) {
+    const WORD cur = (WORD)(buttons & (XINPUT_GAMEPAD_DPAD_LEFT |
+                                       XINPUT_GAMEPAD_DPAD_RIGHT));
+    const WORD pressed = (WORD)(cur & ~g_padAmmoPrevButtons);
+    g_padAmmoPrevButtons = cur;
+    if (pressed == 0) {
+        return;
+    }
+    const LONG bits = InterlockedCompareExchange(&g_uiStateBits, 0, 0);
+    if (!(bits & EE_INPUT_UI_FOREGROUND)) {
+        return;
+    }
+    if (bits & (EE_INPUT_UI_RENDER_CURSOR | EE_INPUT_UI_CINEMATIC)) {
+        return;
+    }
+    if (g_blockMask != 0 ||
+        InterlockedCompareExchange(&g_photoActive, 0, 0) != 0) {
+        return;
+    }
+    InterlockedExchange(&g_lastAmmoTick, (LONG)now);
+    Log(EE_LEVEL_INFO, "input: D-pad %s ammo select (pad)",
+        (pressed & XINPUT_GAMEPAD_DPAD_LEFT) ? "left" : "right");
+}
+
 DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
     if (!g_realGetState) {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -4232,6 +4355,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         CancelPadSwitch();
         UnparkMenuCursor();
         ResetKeyboardMouseTracking();
+        if (userIndex == 0) {
+            NotePadAmmoSelect(0, now);
+        }
         UpdateUiStateCache(now);
         return result;
     }
@@ -4487,6 +4613,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         buttons |= injectButtons;
         state->Gamepad.wButtons = buttons;
         state->dwPacketNumber = (DWORD)InterlockedIncrement(&syntheticPacket);
+        if (userIndex == 0) {
+            NotePadAmmoSelect(0, now);
+        }
         UpdateUiStateCache(now);
         return ERROR_SUCCESS;
     }
@@ -4498,11 +4627,15 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         memset(state, 0, sizeof(XINPUT_STATE));
         state->dwPacketNumber = (DWORD)InterlockedIncrement(&g_fakeXInputPacket);
         ApplyPhotoGamepadState(state, 0);
+        NotePadAmmoSelect(0, now);
         UpdateUiStateCache(now);
         return ERROR_SUCCESS;
     }
 
     if (reportDisconnected) {
+        if (userIndex == 0) {
+            NotePadAmmoSelect(0, now);
+        }
         UpdateUiStateCache(now);
         return ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -4532,6 +4665,13 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             ApplyPadRemap(state, buttons, state->Gamepad.bLeftTrigger,
                           state->Gamepad.bRightTrigger);
         }
+    }
+    if (userIndex == 0) {
+        WORD ammoButtons = 0;
+        if (result == ERROR_SUCCESS && state && !g_photoActive) {
+            ammoButtons = state->Gamepad.wButtons;
+        }
+        NotePadAmmoSelect(ammoButtons, now);
     }
     UpdateUiStateCache(now);
     return result;
@@ -4919,6 +5059,18 @@ extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastCombatTick(
    m_bIsLookingAtTrip flag (set for the whole UsingTripMenu state). */
 extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastLocatorTick(void) {
     return (unsigned long)InterlockedCompareExchange(&g_lastLocatorTick, 0, 0);
+}
+
+/* Item pickup clock: a rise in MKPawn_Monkey.m_Health (health pack pickup via
+   MKTouchedPickup_Health.GiveTo -> Heal) or in m_iNumTechOrbs (TechOrbCollected). */
+extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastPickupTick(void) {
+    return (unsigned long)InterlockedCompareExchange(&g_lastPickupTick, 0, 0);
+}
+
+/* Ammo selection clock: D-pad left/right (staff shot type swap) pressed in
+   live gameplay, from the pad or a keyboard remap of the DPadLeft/Right actions. */
+extern "C" __declspec(dllexport) unsigned long __cdecl EEInputGetLastAmmoTick(void) {
+    return (unsigned long)InterlockedCompareExchange(&g_lastAmmoTick, 0, 0);
 }
 
 /* The game's native UI cursor texture (Cursors.Arrow, held in

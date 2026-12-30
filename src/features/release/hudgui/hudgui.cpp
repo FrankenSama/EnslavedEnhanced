@@ -2465,7 +2465,7 @@ void DrawHudPage() {
     }
     if (g_values.hudMode == 1) {
         RowSliderInt(Tr("Idle delay"), &g_values.dynamicHudDelayMs, 500, 15000, "%d ms", "live");
-        Hint(Tr("Fades out after this idle time and returns on aiming, combat, damage or the LB locator ring. Photo Mode still hides everything; subtitles never hide."));
+        Hint(Tr("Fades out after this idle time and returns on aiming, combat, damage, item pickups, D-pad ammo selection or the LB locator ring. Photo Mode still hides everything; subtitles never hide."));
     } else if (g_values.hudMode == 2) {
         Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
     } else {
@@ -4908,11 +4908,17 @@ void EnterPhotoMode() {
         const unsigned tick = g_hudTileTick();
         gameplayHudLive = tick != 0 && GetTickCount() - tick < 1000;
     }
+    /* The hub's live-gameplay bit (input enabled, gameplay UIScene on top,
+       player pawn valid, foreground, not blocked) covers the moment right
+       after a cutscene or load when the HUD tiles have not drawn yet; the
+       tile clock remains as the fallback if no hub is loaded. */
+    const bool hubGameplayLive = (uiState & EE_INPUT_UI_GAMEPLAY_LIVE) != 0;
     if (!foreground || menuOpen || cinematic || debugCamActive ||
-        !gameplayHudLive) {
+        (!gameplayHudLive && !hubGameplayLive)) {
         Log(EE_LEVEL_INFO, "photo: ignored (foreground=%d menu=%d cinematic=%d "
-            "debugCam=%d hudLive=%d)", foreground ? 1 : 0, menuOpen ? 1 : 0,
-            cinematic ? 1 : 0, debugCamActive ? 1 : 0, gameplayHudLive ? 1 : 0);
+            "debugCam=%d hudLive=%d hubLive=%d)", foreground ? 1 : 0,
+            menuOpen ? 1 : 0, cinematic ? 1 : 0, debugCamActive ? 1 : 0,
+            gameplayHudLive ? 1 : 0, hubGameplayLive ? 1 : 0);
         return;
     }
     g_photoActive = true;

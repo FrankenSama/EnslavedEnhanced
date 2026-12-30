@@ -32,20 +32,6 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 - **Startup logos skip**
 - **Optional debug menu**
 
-**ENHANCEMENTS (1.0.0)**
-- **Photo Mode** (F10 -> Photo, or **P** / **Select+R3** in live gameplay): freezes the game world, free camera, optional framing grids, FOV/focal-length presets, roll/tilt, frame stepping, clean 24-bit PNG captures to `Pictures\Enslaved Enhanced`
-- **Mouse in menus** (always on): scaled native cursor in every window mode, instant mouse/controller switching, left-click OK / right-click Back on confirmation prompts
-- **Rebindable controls** (F10 -> Controls): keyboard/mouse + gamepad binding table, Original/Enhanced keyboard/mouse presets (**Enhanced** default), optional Walk toggle
-- **Raw mouse input** (off by default) with sensitivity/acceleration, stick deadzone/response tuning and split raw-mouse inversion
-- **Modern controller glyphs** (F10 -> Controls): Xbox (stock), PlayStation (the game's shipped PS3 art), Steam Deck, Switch Pro; prompts follow your rebinds
-- **Dynamic HUD**: Always on / Dynamic (auto-hide) / Always off with idle delay; returns on aiming, combat, damage or the LB locator ring
-- **Subtitle readability** (F10 -> Audio -> Subtitles): text size, backing box, horizontal/vertical shift, side safe margin
-- **Comfort** (F10 -> Comfort): screen-shake, camera-bob and sprint-FOV sliders, flashing/strobe reduction, colour-blind HUD tint presets
-- **Audio** (F10 -> Audio): optional mono downmix
-- **Preset profiles & settings backups** (F10 -> Panel): 16:9, 16:10, 21:9 / 2:1 and Steam Deck / Handheld profiles, mod-INI backup/restore and **Undo last profile load** (game saves are never touched)
-- **Safe mode**: `-eesafe` launch option, `EE_SAFE_MODE=1` or an empty `safe-mode.flag`
-- **Gamepad chords**: F10 panel = **L3+R3**; debug camera = **LB+RB**; Photo Mode = **Select/Back+R3**
-
 **VISUALS**
 - GT7 tonemapper
 - High Quality Motion Blur
@@ -58,6 +44,19 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 - 10-bit SDR output
 - Higher Quality Water Reflections
 - foliage/Massive-LOD distance fixes
+
+**Extras**
+- **Photo Mode** (**P** / **Select+R3** in live gameplay): freezes the game world, free camera, optional framing grids, FOV/focal-length presets, roll/tilt, frame stepping, clean 24-bit PNG captures to `Pictures\Enslaved Enhanced`
+- **Rebindable controls** (F10 -> Controls): keyboard/mouse + gamepad binding table, Original/Enhanced keyboard/mouse presets (**Enhanced** default), optional Walk toggle
+- **Raw mouse input** (on by default) with sensitivity/acceleration, stick deadzone/response tuning and split raw-mouse inversion
+- **Modern controller glyphs** (F10 -> Controls): Xbox (stock), PlayStation (stock), Steam Deck, Switch Pro; prompts follow your rebinds
+- **Dynamic HUD**: Always on / Dynamic (auto-hide) / Always off with idle delay; returns on aiming, combat, damage, item pickups, D-pad ammo selection or the LB locator ring
+- **Subtitle readability** (F10 -> Audio -> Subtitles): text size, backing box, horizontal/vertical shift, side safe margin
+- **Comfort** (F10 -> Comfort): screen-shake, camera-bob and sprint-FOV sliders, flashing/strobe reduction, colour-blind HUD tint presets
+- **Audio** (F10 -> Audio): optional mono downmix
+- **Preset profiles & settings backups** (F10 -> Panel): 16:9, 16:10, 21:9 / 2:1 and Steam Deck / Handheld profiles, mod-INI backup/restore and **Undo last profile load** (game saves are never touched)
+- **Safe mode**: `-eesafe` launch option, `EE_SAFE_MODE=1` or an empty `safe-mode.flag`
+- **Gamepad chords**: F10 panel = **L3+R3**; debug camera = **LB+RB**; Photo Mode = **Select/Back+R3**
 
 ## Screenshots
 
