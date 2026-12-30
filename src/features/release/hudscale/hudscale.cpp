@@ -7247,7 +7247,16 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             const float centreX = (float)width * 0.5f;
             const float layoutH = (float)width * 9.0f / 16.0f;
             const bool lit = authored > 0.95f && authored < 1.05f;
-            const bool desc = lit &&
+            /* The cost label (e.g. "45000") is a digit-only lit node drawn in
+               the same box, right-aligned near the description's right edge.
+               When an upgrade is available to purchase the cost is non-empty
+               and at 21:9 it lands inside the description window; it used to be
+               collected as the first description token, so the paragraph was
+               re-wrapped from the cost's X (a one-word-per-line column at the
+               right edge). Only non-counter text is description copy; the
+               digit-only cost falls through to the right-anchored title path
+               (as it did in the acquired/UNLOCKED state, where cost is empty). */
+            const bool desc = lit && !UpgradeOrbCounterNode(node) &&
                 ux >= centreX + 0.19f * layoutH &&
                 ux < centreX + 0.65f * layoutH &&
                 uy >= 0.51f * height && uy <= 0.72f * height;

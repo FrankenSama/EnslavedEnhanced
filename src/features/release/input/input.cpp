@@ -80,6 +80,7 @@ volatile LONG g_rawInputEnabled = 0;
 /* ---- settings (plugins\input.ini) ---------------------------------------- */
 void LoadBindingProfile(const char* ini);
 bool IsKbmToken(const char* token);
+int PadTokenIndex(const char* token);
 
 struct HubSettings {
     int cursorSize;
@@ -91,9 +92,10 @@ struct HubSettings {
     int stickDeadzonePercent;
     int stickResponsePercent;
     char toggleWalkKey[40];
+    char toggleWalkPad[16];
 };
 
-HubSettings g_settings = { 150, 1, 100, 0, 0, 0, 100, 100, { 0 } };
+HubSettings g_settings = { 150, 1, 100, 0, 0, 0, 100, 100, { 0 }, { 0 } };
 DWORD g_lastSettingsLoad = 0;
 int g_loggedSettingsValid = 0;
 
@@ -133,6 +135,10 @@ const char* kDefaultIni =
     "; Optional walk toggle key (UE3 key name, e.g. CapsLock). Pressing it in gameplay\r\n"
     "; toggles walking: left-stick / movement speed is capped to a walk. Empty = off.\r\n"
     "ToggleWalkKey=\r\n"
+    "; Optional walk toggle controller button (pad token: A B X Y LB RB LT RT L3 R3\r\n"
+    "; Back Start DUp DDown DLeft DRight). Set from the Rebind controls popup's\r\n"
+    "; Walk toggle row (gamepad column). Empty = off.\r\n"
+    "ToggleWalkPad=\r\n"
     "; Default gameplay keyboard/mouse layout = the Enhanced preset (F10 -> Controls\r\n"
     "; -> Rebind controls -> Enhanced): WASD move, mouse attack/aim, F heavy attack,\r\n"
     "; E action, Shift block, Space jump, arrow keys D-pad. Click Original in Rebind\r\n"
@@ -228,8 +234,19 @@ void LoadSettings() {
                       _TRUNCATE);
         }
     }
+    next.toggleWalkPad[0] = 0;
+    {
+        char walkPad[16] = { 0 };
+        GetPrivateProfileStringA("Controls", "ToggleWalkPad", "", walkPad,
+                                 sizeof(walkPad), ini);
+        if (PadTokenIndex(walkPad) >= 0) {
+            strncpy_s(next.toggleWalkPad, sizeof(next.toggleWalkPad), walkPad,
+                      _TRUNCATE);
+        }
+    }
     const bool changed = !g_loggedSettingsValid ||
         strcmp(next.toggleWalkKey, g_settings.toggleWalkKey) != 0 ||
+        strcmp(next.toggleWalkPad, g_settings.toggleWalkPad) != 0 ||
         next.cursorSize != g_settings.cursorSize ||
         next.rawMouseInput != g_settings.rawMouseInput ||
         next.rawMouseSensitivity != g_settings.rawMouseSensitivity ||
@@ -243,7 +260,7 @@ void LoadSettings() {
         g_loggedSettingsValid = 1;
         Log(EE_LEVEL_INFO, "input: mouse-in-menus on (cursor %d%%); raw mouse %s "
             "(sensitivity %d%%, acceleration %d%%, invert X/Y %d/%d); sticks "
-            "deadzone %d%%, response %d%%; walk toggle %s",
+            "deadzone %d%%, response %d%%; walk toggle key %s, pad %s",
             g_settings.cursorSize,
             g_settings.rawMouseInput ? "on" : "off",
             g_settings.rawMouseSensitivity,
@@ -252,7 +269,8 @@ void LoadSettings() {
             g_settings.rawMouseInvertY,
             g_settings.stickDeadzonePercent,
             g_settings.stickResponsePercent,
-            g_settings.toggleWalkKey[0] ? g_settings.toggleWalkKey : "off");
+            g_settings.toggleWalkKey[0] ? g_settings.toggleWalkKey : "off",
+            g_settings.toggleWalkPad[0] ? g_settings.toggleWalkPad : "off");
     }
     InterlockedExchange(&g_rawInputEnabled, g_settings.rawMouseInput ? 1 : 0);
     LoadBindingProfile(ini);
@@ -1976,6 +1994,7 @@ DWORD WINAPI KbmLowLevelHookThread(LPVOID) {
 const float kWalkMaxMagnitude = 0.35f;
 volatile LONG g_walkModeOn = 0;
 bool g_walkPrevDown = false;
+bool g_walkPadPrevDown = false;
 bool g_walkOverrideOwned = false;
 
 bool WalkContextActive() {
@@ -1995,24 +2014,56 @@ bool WalkContextActive() {
     }
 }
 
+void ToggleWalkMode(const char* kind, const char* token) {
+    const LONG was = InterlockedCompareExchange(&g_walkModeOn, 0, 0);
+    const LONG nowOn = was ? 0 : 1;
+    InterlockedExchange(&g_walkModeOn, nowOn);
+    Log(EE_LEVEL_INFO, "input: walk mode %s (%s %s)",
+        nowOn ? "on" : "off", kind, token);
+}
+
+/* Keyboard/mouse walk toggle key (polled here) and gamepad walk toggle button
+   (polled in XInputGetStateDetour from the physical pad state). Either or both
+   can be set; walk mode is only cleared when neither binding exists. */
 void PollWalkToggle() {
     const int ti = KbmTokenIndexByName(g_settings.toggleWalkKey);
+    const bool padConfigured = PadTokenIndex(g_settings.toggleWalkPad) >= 0;
     if (ti < 0) {
-        if (InterlockedExchange(&g_walkModeOn, 0) != 0) {
-            Log(EE_LEVEL_INFO, "input: walk mode off (no toggle key)");
+        if (!padConfigured && InterlockedExchange(&g_walkModeOn, 0) != 0) {
+            Log(EE_LEVEL_INFO, "input: walk mode off (no toggle binding)");
         }
         g_walkPrevDown = false;
+        if (!padConfigured) {
+            return;
+        }
+    }
+    if (ti < 0) {
         return;
     }
     const bool down = (GetAsyncKeyState(kKbmTokens[ti].vk) & 0x8000) != 0;
     const bool edge = down && !g_walkPrevDown;
     g_walkPrevDown = down;
     if (edge && WalkContextActive()) {
-        const LONG was = InterlockedCompareExchange(&g_walkModeOn, 0, 0);
-        const LONG nowOn = was ? 0 : 1;
-        InterlockedExchange(&g_walkModeOn, nowOn);
-        Log(EE_LEVEL_INFO, "input: walk mode %s (key %s)",
-            nowOn ? "on" : "off", g_settings.toggleWalkKey);
+        ToggleWalkMode("key", g_settings.toggleWalkKey);
+    }
+}
+
+void PollWalkPadToggle(WORD buttons, BYTE leftTrigger, BYTE rightTrigger) {
+    const int pi = PadTokenIndex(g_settings.toggleWalkPad);
+    bool down = false;
+    if (pi >= 0) {
+        if (pi == PAD_LT) {
+            down = leftTrigger > 64;
+        } else if (pi == PAD_RT) {
+            down = rightTrigger > 64;
+        } else {
+            down = (buttons & kPadBits[pi]) != 0;
+        }
+    }
+    const bool edge = down && !g_walkPadPrevDown;
+    g_walkPadPrevDown = down;
+    if (edge && WalkContextActive()) {
+        ToggleWalkMode("pad", g_settings.toggleWalkPad);
     }
 }
 
@@ -4345,6 +4396,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
         PadIsActive((const XInputState*)state) : false;
     if (userIndex == 0) {
         PollCapture(realConnected ? realButtons : 0, realLT, realRT);
+        PollWalkPadToggle(realConnected ? realButtons : 0,
+                          realConnected ? realLT : 0,
+                          realConnected ? realRT : 0);
     }
 
     if (g_blockMask != 0) {

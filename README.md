@@ -47,7 +47,7 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 
 **Extras**
 - **Photo Mode** (**P** / **Select+R3** in live gameplay): freezes the game world, free camera, optional framing grids, FOV/focal-length presets, roll/tilt, frame stepping, clean 24-bit PNG captures to `Pictures\Enslaved Enhanced`
-- **Rebindable controls** (F10 -> Controls): keyboard/mouse + gamepad binding table, Original/Enhanced keyboard/mouse presets (**Enhanced** default), optional Walk toggle
+- **Rebindable controls** (F10 -> Controls): keyboard/mouse + gamepad binding table, Original/Enhanced keyboard/mouse presets (**Enhanced** default), optional Walk toggle (keyboard key and/or gamepad button)
 - **Raw mouse input** (on by default) with sensitivity/acceleration, stick deadzone/response tuning and split raw-mouse inversion
 - **Modern controller glyphs** (F10 -> Controls): Xbox (stock), PlayStation (stock), Steam Deck, Switch Pro; prompts follow your rebinds
 - **Dynamic HUD**: Always on / Dynamic (auto-hide) / Always off with idle delay; returns on aiming, combat, damage, item pickups, D-pad ammo selection or the LB locator ring

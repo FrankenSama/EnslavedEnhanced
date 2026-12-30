@@ -539,6 +539,7 @@ struct InputValues {
     int stickDeadzonePercent;
     int stickResponsePercent;
     char toggleWalkKey[40];
+    char toggleWalkPad[16];
 };
 
 InputValues g_inputValues;
@@ -551,7 +552,7 @@ void LoadInputValues() {
     if (g_inputValues.menuCursorSize < 25) g_inputValues.menuCursorSize = 25;
     if (g_inputValues.menuCursorSize > 400) g_inputValues.menuCursorSize = 400;
     g_inputValues.rawMouseInput =
-        GetPrivateProfileIntA("Controls", "RawMouseInput", 0, ini) != 0 ? 1 : 0;
+        GetPrivateProfileIntA("Controls", "RawMouseInput", 1, ini) != 0 ? 1 : 0;
     g_inputValues.rawMouseSensitivity =
         GetPrivateProfileIntA("Controls", "RawMouseSensitivity", 100, ini);
     if (g_inputValues.rawMouseSensitivity < 10) g_inputValues.rawMouseSensitivity = 10;
@@ -578,6 +579,14 @@ void LoadInputValues() {
         GetPrivateProfileStringA("Controls", "ToggleWalkKey", "", buffer,
                                  sizeof(buffer), ini);
         strncpy_s(g_inputValues.toggleWalkKey, sizeof(g_inputValues.toggleWalkKey),
+                  buffer, _TRUNCATE);
+    }
+    g_inputValues.toggleWalkPad[0] = 0;
+    {
+        char buffer[16] = { 0 };
+        GetPrivateProfileStringA("Controls", "ToggleWalkPad", "", buffer,
+                                 sizeof(buffer), ini);
+        strncpy_s(g_inputValues.toggleWalkPad, sizeof(g_inputValues.toggleWalkPad),
                   buffer, _TRUNCATE);
     }
     g_inputWritten = g_inputValues;
@@ -691,10 +700,13 @@ BindingValues g_bindValues;
 int g_bindCaptureRow = -1;
 int g_bindCaptureCol = -1;   /* 0 = keyboard/mouse, 1 = gamepad */
 /* Rebind table rows (the Walk toggle row sits where Sprint used to be; it
-   uses the keyboard/mouse column and stores its key in [Controls]
-   ToggleWalkKey). kbm >= 0 = Kbm_* action index, kWalkBindKbm = walk toggle,
-   -1 = no keyboard/mouse binding; pad >= 0 = Pad_* action index. */
+   uses both columns: the keyboard/mouse column stores [Controls] ToggleWalkKey
+   and the gamepad column stores [Controls] ToggleWalkPad). kbm >= 0 =
+   Kbm_* action index, kWalkBindKbm = walk toggle, -1 = no keyboard/mouse
+   binding; pad >= 0 = Pad_* action index, kWalkBindPad = walk toggle gamepad
+   button, -1 = no gamepad binding. */
 const int kWalkBindKbm = -2;
+const int kWalkBindPad = -2;
 struct BindRowDef { const char* label; int kbm; int pad; };
 const int kBindRowCount = 20;
 const BindRowDef kBindRows[kBindRowCount] = {
@@ -704,7 +716,7 @@ const BindRowDef kBindRows[kBindRowCount] = {
     { "Grab / Interact", 7, 1 }, { "Block", 8, 7 }, { "Aim", 9, 6 },
     { "Locator Trip", 10, 4 }, { "Distract", 11, 5 },
     { "Cloud", 12, 8 },
-    { "Walk toggle", kWalkBindKbm, -1 },
+    { "Walk toggle", kWalkBindKbm, kWalkBindPad },
     { "Back / Skip cutscene", 13, 9 }, { "Pause", 14, 10 },
     { "D-pad Up", 15, 11 }, { "D-pad Down", 16, 12 },
     { "D-pad Left", 17, 13 }, { "D-pad Right", 18, 14 },
@@ -726,6 +738,19 @@ bool WriteWalkToggleKey(const char* token) {
     strncpy_s(g_inputValues.toggleWalkKey, sizeof(g_inputValues.toggleWalkKey),
               token ? token : "", _TRUNCATE);
     strncpy_s(g_inputWritten.toggleWalkKey, sizeof(g_inputWritten.toggleWalkKey),
+              token ? token : "", _TRUNCATE);
+    ReloadInputHub();
+    return true;
+}
+
+bool WriteWalkTogglePad(const char* token) {
+    if (!WriteIniValue("Controls", "ToggleWalkPad", token ? token : "",
+                       g_inputIniPath, "input.ini")) {
+        return false;
+    }
+    strncpy_s(g_inputValues.toggleWalkPad, sizeof(g_inputValues.toggleWalkPad),
+              token ? token : "", _TRUNCATE);
+    strncpy_s(g_inputWritten.toggleWalkPad, sizeof(g_inputWritten.toggleWalkPad),
               token ? token : "", _TRUNCATE);
     ReloadInputHub();
     return true;
@@ -932,6 +957,12 @@ void ApplyCapturedBinding(const char* token) {
             }
         }
     } else if (g_bindCaptureCol == 1) {
+        if (def.pad == kWalkBindPad) {
+            /* Capturing the walk toggle button already in use clears it. */
+            WriteWalkTogglePad(strcmp(g_inputValues.toggleWalkPad, token) == 0
+                                   ? "" : token);
+            return;
+        }
         const int p = def.pad;
         if (p < 0) return;
         const char* old = g_bindValues.pad[p];
@@ -3276,10 +3307,10 @@ void DrawControlsPage() {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
                         "%s\n%s",
-                        Tr("Optional: press the toggle key in gameplay to switch "
-                           "walking on or off. While walk mode is on, left-stick / "
-                           "movement input is capped to a walk instead of a run. "
-                           "Empty = off."),
+                        Tr("Optional: press the toggle key or button in "
+                           "gameplay to switch walking on or off. While walk "
+                           "mode is on, left-stick / movement input is capped "
+                           "to a walk instead of a run. Empty = off."),
                         (g_inputWalkModeActive && g_inputWalkModeActive())
                             ? Tr("Walk mode: on") : Tr("Walk mode: off"));
                 }
@@ -3295,6 +3326,30 @@ void DrawControlsPage() {
                     g_bindCaptureRow = r;
                     g_bindCaptureCol = 1;
                     if (g_inputBeginCapture) g_inputBeginCapture(1);
+                }
+            } else if (kBindRows[r].pad == kWalkBindPad) {
+                const bool capturing = g_bindCaptureRow == r &&
+                                       g_bindCaptureCol == 1;
+                if (capturing) {
+                    ImGui::TextUnformatted(Tr("Press a button..."));
+                } else if (ImGui::Button(
+                               g_inputValues.toggleWalkPad[0]
+                                   ? g_inputValues.toggleWalkPad
+                                   : Tr("Not set"),
+                               ImVec2(-1.0f, 0.0f))) {
+                    g_bindCaptureRow = r;
+                    g_bindCaptureCol = 1;
+                    if (g_inputBeginCapture) g_inputBeginCapture(1);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "%s\n%s",
+                        Tr("Optional: press the toggle key or button in "
+                           "gameplay to switch walking on or off. While walk "
+                           "mode is on, left-stick / movement input is capped "
+                           "to a walk instead of a run. Empty = off."),
+                        (g_inputWalkModeActive && g_inputWalkModeActive())
+                            ? Tr("Walk mode: on") : Tr("Walk mode: off"));
                 }
             }
             ImGui::NextColumn();
@@ -3313,6 +3368,9 @@ void DrawControlsPage() {
             }
             if (g_inputValues.toggleWalkKey[0]) {
                 WriteWalkToggleKey("");
+            }
+            if (g_inputValues.toggleWalkPad[0]) {
+                WriteWalkTogglePad("");
             }
             if (changed) ReloadInputHub();
             CancelBindingCapture();
