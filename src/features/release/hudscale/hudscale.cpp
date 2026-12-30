@@ -170,15 +170,15 @@ void ResetDynamicHudRuntime() {
 extern "C" { unsigned g_hideUi = 0; }
 
 /* Defaults locked in from the owner's tuning sessions, 2026-11-28 and
-   re-locked 2026-12-30 from the owner's definitive HUD arrangement (F-383):
+   re-locked 2026-12-31 from the owner's definitive HUD arrangement (F-384):
    ScalePercent 92, whole sheet, BarIconOffsetX -3, BarIconOffsetY -7,
-   BarIconScale 68, Trip's Status 81, locator ring 70 at -6/-9.5 (halfway
-   between 0/0 and the PS3 position -12/-19), subtitles 130, backing box off,
-   orb text offset 50,39.
+   BarIconScale 68, Trip's Status 81, locator ring 70 at -12/-17 (the
+   owner-centred position; -12/-19 is the PS3 position), subtitles 130,
+   backing box off, orb text offset 50,39.
    The sheet is only ever drawn whole: splitting it placed the glyphs precisely
    but cut the glow against the sub-rectangle edge (F-062 to F-065). */
 Settings g_settings = { true, 720, 8, 92, false, false,
-                        -3, -7, 68, 100, 81, 70, -6.0f, -9.5f, 0, 0, 300,
+                        -3, -7, 68, 100, 81, 70, -12.0f, -17.0f, 0, 0, 300,
                         100, 100, 720, 100, 1440, 100, 720, 130, 0, 0, 0, 0, 0, 50, 39,
                         false, 1234, false, false, 0, 3000, false, 100 };
 
@@ -1692,10 +1692,10 @@ const char* kDefaultIni =
     "\r\n"
     "; LB locator ring size, percent of the authored size.\r\n"
     "OverlayScale=70\r\n"
-    "; Ring shift, percent of the screen width (halves allowed; 0 = authored, -12 = PS3 position).\r\n"
-    "OverlayOffsetX=-6\r\n"
-    "; Ring shift, percent of the screen height (halves allowed; 0 = authored, -19 = PS3 position).\r\n"
-    "OverlayOffsetY=-9.5\r\n"
+    "; Ring shift, percent of the screen width (halves allowed; -12 centres the ring on Trip; 0 = authored).\r\n"
+    "OverlayOffsetX=-12\r\n"
+    "; Ring shift, percent of the screen height (halves allowed; -17 centres the ring on Trip; -19 = PS3).\r\n"
+    "OverlayOffsetY=-17\r\n"
     "; Command icons around the ring as a 0-300 4K-reference percentage (300 default; 0 follows OverlayScale), scaled by canvas height below 4K and editable at 4K.\r\n"
     "OverlayIconScale=300\r\n"
     "; Command-wheel icon shift left/right, percent of the screen (0 = authored).\r\n"
@@ -1944,7 +1944,7 @@ void LoadSettings(const std::string& path) {
         g_settings.overlayScale = 200;
     }
     g_settings.overlayOffsetX =
-        ReadHudFloat("OverlayOffsetX", -6.0f, ini);
+        ReadHudFloat("OverlayOffsetX", -12.0f, ini);
     if (g_settings.overlayOffsetX < -25.0f) {
         g_settings.overlayOffsetX = -25.0f;
     }
@@ -1952,7 +1952,7 @@ void LoadSettings(const std::string& path) {
         g_settings.overlayOffsetX = 25.0f;
     }
     g_settings.overlayOffsetY =
-        ReadHudFloat("OverlayOffsetY", -9.5f, ini);
+        ReadHudFloat("OverlayOffsetY", -17.0f, ini);
     if (g_settings.overlayOffsetY < -25.0f) {
         g_settings.overlayOffsetY = -25.0f;
     }

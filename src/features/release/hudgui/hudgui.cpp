@@ -440,10 +440,10 @@ void LoadHudValues() {
     g_values.uiTextScale     = ReadKey("UiTextScale", 100);
     g_values.captionDX       = ReadKey("CaptionDX", 0);
     g_values.overlayScale    = ReadKey("OverlayScale", 70);
-    g_values.overlayOffsetX  = ReadKeyFloat("OverlayOffsetX", -6.0f);
+    g_values.overlayOffsetX  = ReadKeyFloat("OverlayOffsetX", -12.0f);
     if (g_values.overlayOffsetX < -25.0f) g_values.overlayOffsetX = -25.0f;
     if (g_values.overlayOffsetX > 25.0f) g_values.overlayOffsetX = 25.0f;
-    g_values.overlayOffsetY  = ReadKeyFloat("OverlayOffsetY", -9.5f);
+    g_values.overlayOffsetY  = ReadKeyFloat("OverlayOffsetY", -17.0f);
     if (g_values.overlayOffsetY < -25.0f) g_values.overlayOffsetY = -25.0f;
     if (g_values.overlayOffsetY > 25.0f) g_values.overlayOffsetY = 25.0f;
     g_values.overlayIconScale = ReadKey("OverlayIconScale", 300);
@@ -2581,8 +2581,8 @@ void DrawHudPage() {
         g_values.textScale = 100;
         g_values.uiTextScale = 100;
         g_values.overlayScale = 70;
-        g_values.overlayOffsetX = -6.0f;
-        g_values.overlayOffsetY = -9.5f;
+        g_values.overlayOffsetX = -12.0f;
+        g_values.overlayOffsetY = -17.0f;
         g_values.overlayIconScale = 300;
         g_values.commandOffsetX = 0;
         g_values.commandOffsetY = 0;
@@ -2590,7 +2590,7 @@ void DrawHudPage() {
         g_values.dynamicHudDelayMs = 3000;
         g_values.hideHud = 0;
     }
-    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -6/-9.5, "
+    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-17, "
             "icon 300, UI text 100."));
 }
 
