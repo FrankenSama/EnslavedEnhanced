@@ -168,14 +168,16 @@ void ResetDynamicHudRuntime() {
    panel; it is not persisted because it is a temporary viewing mode. */
 extern "C" { unsigned g_hideUi = 0; }
 
-/* Defaults locked in from the owner's tuning session, 2026-11-28:
+/* Defaults locked in from the owner's tuning sessions, 2026-11-28 and
+   re-locked 2026-12-30 from the owner's definitive HUD arrangement (F-381):
    ScalePercent 92, whole sheet, BarIconOffsetX -3, BarIconOffsetY -7,
-   BarIconScale 68, Trip's Status 81, subtitles 130, orb text offset 50,39.
+   BarIconScale 68, Trip's Status 81, subtitles 145 (console reference 130),
+   subtitle backing box 50, orb text offset 50,39.
    The sheet is only ever drawn whole: splitting it placed the glyphs precisely
    but cut the glow against the sub-rectangle edge (F-062 to F-065). */
 Settings g_settings = { true, 720, 8, 92, false, false,
                         -3, -7, 68, 100, 81, 100, 0, 0, 0, 0, 0,
-                        100, 100, 720, 100, 1440, 100, 720, 130, 0, 0, 0, 0, 0, 50, 39,
+                        100, 100, 720, 100, 1440, 100, 720, 145, 0, 50, 0, 0, 0, 50, 39,
                         false, 1234, false, false, 0, 3000, false, 100 };
 
 void Log(int level, const char* format, ...);
@@ -1661,14 +1663,14 @@ const char* kDefaultIni =
     "; HUD text size, percent of the HUD's own scale (100 = same proportion).\r\n"
     "TextScale=100\r\n"
     "\r\n"
-    "; Subtitle size, percent of the authored bitmap font (130 matches the console).\r\n"
-    "SubtitleScale=130\r\n"
+    "; Subtitle size, percent of the authored bitmap font (145 default; 130 matches the console).\r\n"
+    "SubtitleScale=145\r\n"
     "; Subtitle font: MonkeyFonts.BasicFont (game default) or Frontend_Skins.Eurostile30.\r\n"
     "SubtitleFont=MonkeyFonts.BasicFont\r\n"
     "; Legacy extra caption nudge in design pixels on top of automatic centring (0 = centred).\r\n"
     "CaptionDX=0\r\n"
-    "; Subtitle backing box opacity, percent (0 = off/stock; e.g. 55 = translucent black box).\r\n"
-    "SubtitleBoxOpacity=0\r\n"
+    "; Subtitle backing box opacity, percent (50 default; 0 = off/stock, 100 = solid black).\r\n"
+    "SubtitleBoxOpacity=50\r\n"
     "; Subtitle horizontal shift, percent of screen width (-25..25; live).\r\n"
     "SubtitleOffsetX=0\r\n"
     "; Subtitle vertical shift, percent of screen height (-25..25; live).\r\n"
@@ -1864,7 +1866,7 @@ void LoadSettings(const std::string& path) {
     if (g_settings.captionDX < -300) g_settings.captionDX = -300;
     if (g_settings.captionDX > 300) g_settings.captionDX = 300;
     g_settings.subtitleBoxOpacity =
-        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleBoxOpacity", 0, ini);
+        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleBoxOpacity", 50, ini);
     if (g_settings.subtitleBoxOpacity > 100) g_settings.subtitleBoxOpacity = 100;
     g_settings.subtitleOffsetX =
         GetPrivateProfileIntA("HUD", "SubtitleOffsetX", 0, ini);
@@ -1907,7 +1909,7 @@ void LoadSettings(const std::string& path) {
     }
     SyncMenuCaptureDivider();
     g_settings.subtitleScale =
-        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleScale", 130, ini);
+        (unsigned)GetPrivateProfileIntA("HUD", "SubtitleScale", 145, ini);
     if (g_settings.subtitleScale < 50) g_settings.subtitleScale = 50;
     if (g_settings.subtitleScale > 300) g_settings.subtitleScale = 300;
     g_settings.tripsStatusScale =

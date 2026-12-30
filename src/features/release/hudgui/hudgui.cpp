@@ -405,8 +405,8 @@ void LoadHudValues() {
     g_values.orbTextDY       = ReadKey("OrbTextDY", 39);
     g_values.debugOrb        = ReadKey("DebugOrb", 0) != 0 ? 1 : 0;
     g_values.debugOrbValue   = ReadKey("DebugOrbValue", 1234);
-    g_values.subtitleScale   = ReadKey("SubtitleScale", 130);
-    g_values.subtitleBoxOpacity = ReadKey("SubtitleBoxOpacity", 0);
+    g_values.subtitleScale   = ReadKey("SubtitleScale", 145);
+    g_values.subtitleBoxOpacity = ReadKey("SubtitleBoxOpacity", 50);
     if (g_values.subtitleBoxOpacity < 0) g_values.subtitleBoxOpacity = 0;
     if (g_values.subtitleBoxOpacity > 100) g_values.subtitleBoxOpacity = 100;
     g_values.subtitleOffsetX = ReadKey("SubtitleOffsetX", 0);
@@ -3478,9 +3478,9 @@ void DrawAudioPage() {
     }
     ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
     if (BlueButton(Tr("Reset subtitles to defaults"))) {
-        g_values.subtitleScale = 130;
+        g_values.subtitleScale = 145;
         g_values.captionDX = 0;
-        g_values.subtitleBoxOpacity = 0;
+        g_values.subtitleBoxOpacity = 50;
         g_values.subtitleOffsetX = 0;
         g_values.subtitleOffsetY = 0;
         g_values.subtitleSafeMarginX = 0;
