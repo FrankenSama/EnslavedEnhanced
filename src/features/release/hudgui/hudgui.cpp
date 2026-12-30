@@ -3497,10 +3497,10 @@ void DrawMainPanel() {
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
     float winW = 820.0f * s;
-    /* The Controls page carries mouse-in-menus, raw mouse, stick tuning, walk
-       toggle and rebinding; give it a taller panel so nothing is clipped
-       (other tabs keep 540). */
-    float winH = ((activeCategory == 3) ? 1030.0f : 540.0f) * s;
+    /* Every page (including Controls, which carries mouse-in-menus, raw
+       mouse, stick tuning, glyphs, walk toggle and rebinding) uses the same
+       panel height; its content child scrolls with the scrollbar / wheel. */
+    float winH = 540.0f * s;
     const float margin = 12.0f * s;
     if (winW > display.x - margin * 2.0f) {
         winW = display.x - margin * 2.0f;
@@ -3738,6 +3738,11 @@ void DrawMainPanel() {
         /* ImGui only honours WindowPadding on a borderless child when
            AlwaysUseWindowPadding is passed; without it the child forces the
            horizontal padding to zero and the page text touches the sidebar. */
+        if (g_focusContentFirst) {
+            /* The content child is shared by every tab; start each page
+               (and every panel open) at the top of its scroll range. */
+            ImGui::SetNextWindowScroll(ImVec2(0.0f, 0.0f));
+        }
         ImGui::BeginChild("##content", ImVec2(winW - sideW - 2.0f, bodyH),
                           ImGuiChildFlags_AlwaysUseWindowPadding);
         if (g_focusContentFirst) {
