@@ -25,11 +25,20 @@
    and Pigsy cells that tell the four sheets apart). The PS3 font pages and
    the regular font text pages fail the colour check and pass through.
 
+   Menu / pause callouts: frontend button hints ("A SELECT", "B BACK" and
+   every other UICalloutButton prompt) do not use the button fonts. Their
+   UIStyle_Image AButton/BButton styles draw small DXT5 alpha icon textures
+   (64x64 and 32x32 glossy green A / red B) through the
+   mi_bespoke_aButton / mi_bespoke_bButton materials. Those stock icons are
+   recognised by their decoded pixel hash and swapped for the selected
+   style's own 256x256 menu_a.dds / menu_b.dds, so main menu, pause and
+   dialog callouts follow the style too.
+
    Style selector: glyphs.ini [Glyphs] Style=0..5 (0 = Original Xbox 360,
    stock pass-through; 1 Original PS3; 2 Steam Deck; 3 Xbox Series;
    4 DualSense; 5 Switch Pro). F10 Controls edits it through the
    EEGlyphsGetStyle / EEGlyphsSetStyle exports. Assets live in
-   EnslavedEnhanced\glyphs\<style>\{buttons,large,small,dlc2}.dds.
+   EnslavedEnhanced\glyphs\<style>\{buttons,large,small,dlc2,menu_a,menu_b}.dds.
 
    Prompt truthfulness (Wave 3 rebinds in input.ini [Bindings]):
    - controller: the live 360 button UFont Character entries are repointed so
@@ -235,12 +244,15 @@ enum SheetKind {
     SHEET_LARGE = 2,     /* Eurostile30LargeButtons page 2 (adds LT/RT, D-pad, sticks, R3) */
     SHEET_SMALL = 3,     /* FontSmallButtons page (small A/B/X/Y) */
     SHEET_DLC2 = 4,      /* DLC Eurostile30LargeButtons2 page 2 (Pigsy slots) */
-    SHEET_COUNT = 4,
+    SHEET_MENU_A = 5,    /* menu/pause callout confirm icon (stock 64x64 / 32x32 A) */
+    SHEET_MENU_B = 6,    /* menu/pause callout back icon (stock 64x64 / 32x32 B) */
+    SHEET_COUNT = 6,
 };
 
-const char* kSheetFiles[SHEET_COUNT] = { "buttons.dds", "large.dds", "small.dds", "dlc2.dds" };
-const UINT kSheetWidth[SHEET_COUNT] = { 2048, 2048, 512, 2048 };
-const UINT kSheetHeight[SHEET_COUNT] = { 1024, 1024, 512, 1024 };
+const char* kSheetFiles[SHEET_COUNT] = { "buttons.dds", "large.dds", "small.dds", "dlc2.dds",
+                                         "menu_a.dds", "menu_b.dds" };
+const UINT kSheetWidth[SHEET_COUNT] = { 2048, 2048, 512, 2048, 256, 256 };
+const UINT kSheetHeight[SHEET_COUNT] = { 1024, 1024, 512, 1024, 256, 256 };
 const char* kStyleFolders[6] = { "", "ps3", "steamdeck", "xboxseries", "dualsense", "switchpro" };
 const char* kStyleNames[6] = { "Original Xbox 360", "Original PS3", "Steam Deck", "Xbox Series", "DualSense", "Switch Pro" };
 
@@ -600,6 +612,33 @@ int ClassifyPage(const TexReader& t, UINT width, UINT height) {
     return 0;
 }
 
+/* FNV-1a over the decoded RGBA pixels of a small texture, in block/pixel order.
+   The stock menu callout icons (64x64 and 32x32 DXT5) are recognised by this
+   content hash so unrelated UI textures of the same size pass through. */
+unsigned HashDecodedTexture(const TexReader& t) {
+    unsigned h = 2166136261u;
+    for (UINT by = 0; by + 4 <= t.height; by += 4) {
+        for (UINT bx = 0; bx + 4 <= t.width; bx += 4) {
+            for (UINT py = 0; py < 4; ++py) {
+                for (UINT px = 0; px < 4; ++px) {
+                    unsigned char c[4];
+                    if (!SamplePixel(t, (int)bx + (int)px, (int)by + (int)py, c)) continue;
+                    for (int k = 0; k < 4; ++k) {
+                        h ^= c[k];
+                        h *= 16777619u;
+                    }
+                }
+            }
+        }
+    }
+    return h;
+}
+
+const unsigned kMenuIconHashA64 = 0x0A483695u;  /* a_button_alpha_xbox2 / _frontend 64x64 */
+const unsigned kMenuIconHashA32 = 0x9219F650u;  /* 32x32 A callout icon */
+const unsigned kMenuIconHashB64 = 0x8D5C86E8u;  /* b_button_alpha_xbox2 / _frontend 64x64 */
+const unsigned kMenuIconHashB32 = 0xC8AB0872u;  /* 32x32 B callout icon */
+
 int ClassifySrv(ID3D10Device* device, ID3D10ShaderResourceView* srv, bool* outSrgb) {
     if (outSrgb) *outSrgb = false;
     if (!device || !srv) return 0;
@@ -626,10 +665,12 @@ int ClassifySrv(ID3D10Device* device, ID3D10ShaderResourceView* srv, bool* outSr
     int kind = 0;
     const bool bc3 = desc.Format == DXGI_FORMAT_BC3_UNORM || desc.Format == DXGI_FORMAT_BC3_UNORM_SRGB;
     const bool bc1 = desc.Format == DXGI_FORMAT_BC1_UNORM || desc.Format == DXGI_FORMAT_BC1_UNORM_SRGB;
-    const bool candidate = desc.SampleDesc.Count == 1 && desc.ArraySize == 1 &&
-        (bc3 || bc1) &&
+    const bool single = desc.SampleDesc.Count == 1 && desc.ArraySize == 1;
+    const bool pageCandidate = single && (bc3 || bc1) &&
         ((desc.Width == 512 && desc.Height == 256) || (desc.Width == 128 && desc.Height == 128));
-    if (candidate) {
+    const bool menuCandidate = single && bc3 &&
+        ((desc.Width == 64 && desc.Height == 64) || (desc.Width == 32 && desc.Height == 32));
+    if (pageCandidate || menuCandidate) {
         D3D10_TEXTURE2D_DESC sd = desc;
         sd.Usage = D3D10_USAGE_STAGING;
         sd.BindFlags = 0;
@@ -647,7 +688,16 @@ int ClassifySrv(ID3D10Device* device, ID3D10ShaderResourceView* srv, bool* outSr
                 reader.width = desc.Width;
                 reader.height = desc.Height;
                 reader.bc1 = bc1;
-                kind = ClassifyPage(reader, desc.Width, desc.Height);
+                if (pageCandidate) {
+                    kind = ClassifyPage(reader, desc.Width, desc.Height);
+                } else {
+                    const unsigned hash = HashDecodedTexture(reader);
+                    if (hash == kMenuIconHashA64 || hash == kMenuIconHashA32) {
+                        kind = SHEET_MENU_A;
+                    } else if (hash == kMenuIconHashB64 || hash == kMenuIconHashB32) {
+                        kind = SHEET_MENU_B;
+                    }
+                }
                 staging->Unmap(0);
             }
             staging->Release();
@@ -695,8 +745,14 @@ ID3D10ShaderResourceView* SubstituteSrv(ID3D10Device* device, ID3D10ShaderResour
             ++g_srvMapUsed;
             if (kind != 0) {
                 ++g_classified;
-                Log(EE_LEVEL_INFO, "glyphs: button page view %p classified as sheet %d%s "
-                    "(%u classified so far)", (void*)srv, kind, srgb ? " sRGB" : "", g_classified);
+                if (kind == SHEET_MENU_A || kind == SHEET_MENU_B) {
+                    Log(EE_LEVEL_INFO, "glyphs: menu callout icon view %p classified as %s "
+                        "(%u classified so far)", (void*)srv,
+                        kind == SHEET_MENU_A ? "A" : "B", g_classified);
+                } else {
+                    Log(EE_LEVEL_INFO, "glyphs: button page view %p classified as sheet %d%s "
+                        "(%u classified so far)", (void*)srv, kind, srgb ? " sRGB" : "", g_classified);
+                }
                 if (g_style.style != 0) {
                     ID3D10ShaderResourceView* repl = StyleSrvFor(device, kind, srgb);
                     return repl ? repl : srv;
