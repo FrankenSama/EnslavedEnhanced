@@ -8,7 +8,7 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 
 | Edition | Version | Renderer | Status |
 |---|---|---|---|
-| **DXVK edition** | **0.8.1** | Native Direct3D 10 -> DXVK 3.2 x32 -> Vulkan | **Recommended** - active development, needs a Vulkan-capable GPU and driver. |
+| **DXVK edition** | **1.0.0** | Native Direct3D 10 -> DXVK 3.2 x32 -> Vulkan | **Recommended** - current stable release, needs a Vulkan-capable GPU and driver. |
 | **DX9 edition** | 0.5.1 | Native Direct3D 9 (native D3D10 renderer also allowed, with the D3D10 HUD fix) | **Legacy** - zero-dependency fallback, no Vulkan or DXVK required. Stays available on `main`; no longer the focus of new features. |
 
 - **DXVK edition (recommended)** is what new players should install. It runs the game's native Direct3D 10 renderer through bundled, unmodified DXVK 3.2 x32 DLLs to Vulkan.
@@ -31,6 +31,20 @@ Enslaved Enhanced ships in two editions. Both are drag-and-drop zips that live b
 - **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)
 - **Startup logos skip**
 - **Optional debug menu**
+
+**ENHANCEMENTS (1.0.0)**
+- **Photo Mode** (F10 -> Photo, or **P** / **Select+R3** in live gameplay): freezes the game world, free camera, optional framing grids, FOV/focal-length presets, roll/tilt, frame stepping, clean 24-bit PNG captures to `Pictures\Enslaved Enhanced`
+- **Mouse in menus** (always on): scaled native cursor in every window mode, instant mouse/controller switching, left-click OK / right-click Back on confirmation prompts
+- **Rebindable controls** (F10 -> Controls): keyboard/mouse + gamepad binding table, Original/Enhanced keyboard/mouse presets (**Enhanced** default), optional Walk toggle
+- **Raw mouse input** (off by default) with sensitivity/acceleration, stick deadzone/response tuning and split raw-mouse inversion
+- **Modern controller glyphs** (F10 -> Controls): Xbox (stock), PlayStation (the game's shipped PS3 art), Steam Deck, Switch Pro; prompts follow your rebinds
+- **Dynamic HUD**: Always on / Dynamic (auto-hide) / Always off with idle delay; returns on aiming, combat, damage or the LB locator ring
+- **Subtitle readability** (F10 -> Audio -> Subtitles): text size, backing box, horizontal/vertical shift, side safe margin
+- **Comfort** (F10 -> Comfort): screen-shake, camera-bob and sprint-FOV sliders, flashing/strobe reduction, colour-blind HUD tint presets
+- **Audio** (F10 -> Audio): optional mono downmix
+- **Preset profiles & settings backups** (F10 -> Panel): 16:9, 16:10, 21:9 / 2:1 and Steam Deck / Handheld profiles, mod-INI backup/restore and **Undo last profile load** (game saves are never touched)
+- **Safe mode**: `-eesafe` launch option, `EE_SAFE_MODE=1` or an empty `safe-mode.flag`
+- **Gamepad chords**: F10 panel = **L3+R3**; debug camera = **LB+RB**; Photo Mode = **Select/Back+R3**
 
 **VISUALS**
 - GT7 tonemapper
@@ -99,8 +113,11 @@ Uninstalling does not undo the engine settings written to your user
 
 ## Controls
 
-- **F10** / **L3+R3** - settings panel (HUD, Display, Visuals, Panel). **Esc** closes it.
+- **F10** / **L3+R3** - settings panel (HUD, Display, Visuals, Controls, Audio, Comfort, Photo, Panel). **Esc**, **B** or **Start** closes it.
+- **LB+RB** - free debug camera on/off (straight free camera; the game's locked static debug-camera mode is skipped).
+- **Photo Mode** - **P**, or **Select/Back+R3** in live gameplay. In Photo Mode: WASD/QE move, mouse or right stick looks, Shift faster, Enter or A captures, G / RB cycles the grid, mouse wheel or [ ] adjusts FOV, 1-4 pick 24/35/50/85 mm, R resets FOV, P exits, F / LB steps one frame, Z/C or D-pad left/right tilts, V / R3 snaps roll 0/+90/-90 degrees, X / L3 resets roll.
 - Debug menu, if enabled - Backspace+Escape (or Back+Start / Select+Start).
+- **Safe mode** - add `-eesafe` to the Steam launch options, or create an empty `safe-mode.flag` next to `Enslaved.exe` or inside `EnslavedEnhanced\`, to start with no plugins and no engine config rewrites.
 
 ## Configuration and logs
 
@@ -115,7 +132,14 @@ EnslavedEnhanced\
 │  ├─ hudscale.ini
 │  ├─ hudgui.ini
 │  ├─ visuals.ini
-│  └─ introskip.ini
+│  ├─ introskip.ini
+│  ├─ input.ini       (mouse in menus, raw mouse, sticks, bindings)
+│  ├─ audio.ini       (mono downmix)
+│  ├─ comfort.ini     (motion / comfort)
+│  ├─ glyphs.ini      (controller glyph style)
+│  └─ photo.ini       (Photo Mode)
+├─ glyphs\<style>\*.dds   (PlayStation, Steam Deck, Switch Pro controller glyph atlases)
+├─ profiles\*.ini         (16:9, 16:10, 21:9 / 2:1, Steam Deck / Handheld presets)
 └─ shaderinject10\
    ├─ ps\*.bin         (2,273 precompiled SM4 shader replacements)
    └─ families\*.bin   (4 uber-post fallbacks)
@@ -142,6 +166,8 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
 - **Reversed-Z (opt-in, experimental):** set `D3D10ReversedDepth=1` under `[Display]` in `display.ini` to reduce Z-fighting in close camera zooms with a 32-bit float depth buffer (default `0` = stock depth; applies on the next launch; requires `D3D10HudFix=1`). It has been validated on the Chapter 5 cutscene/overlook (MSAA 1x and 4x), GTAO and the menu; other chapters are not yet re-validated with it enabled, and there is no F10 control.
 - **Aspect ratios:** at 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay stretched. At 16:10 the main-menu capture keeps its 16:9-tuned framing and can look slightly narrower.
 - **Chapter 13 guard:** the frame-cap guard is verified through the next two checkpoints.
+- **D3D10 material shading quirks:** compared with the DX9/PS3 renderer, the engine's D3D10 (SM4) material shaders light skin, lashes and hair differently: direct sun-facing eyelashes look harsher (bright eye whites, crisp dark lash strokes) and the main-menu portrait shows thin orange hair-strand lines. No visual option changes this; it is a documented D3D10 vs D3D9 engine difference, not a patch bug.
+- **Upgrading from 0.8.x:** existing `.ini` files and saves are kept as they are; the new INI files (`input.ini`, `photo.ini`, `audio.ini`, `comfort.ini`, `glyphs.ini`) are created with neutral defaults on first launch. Mouse in menus is always on (`[MenuMouse] Enabled` is ignored), the Enhanced keyboard/mouse layout applies to new `input.ini` files and Reset (existing custom bindings are kept), old glyph style numbers migrate automatically, and retired keys (foliage backlight, audio volume sliders) are ignored.
 - **Legacy DX9 edition:** the DXVK-only features (MSAA above 1x, SMAA 1x, GTAO, PCSS, Classic/Enhanced material lighting, the D3D10/DXVK visual stack and reversed-Z) are not part of the 0.5.1 DX9 package.
 
 ## Credits and licence
@@ -162,6 +188,12 @@ The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|
   `EnslavedEnhanced\shaderinject10\` and the shader sources under `src/shaders/sm4\` are modified
   versions of the game's own Unreal Engine 3 shaders (Epic Games / Ninja Theory) and are not
   original work or covered by the MIT licence.
+- **Controller glyph atlases** - `EnslavedEnhanced\glyphs\` (PlayStation, Steam Deck, Switch Pro):
+  the Steam Deck and Switch Pro sets are original artwork generated for this project by
+  `tools\glyphs\make_glyphs.py` (MIT). The PlayStation set is built from the PS3 button art and
+  PS3 skin A/B callout icons that ship inside the game itself (Ninja Theory / Bandai Namco; not
+  covered by the MIT licence); the Xbox style uses the game's own shipped art. No Sony,
+  Microsoft, Nintendo or Valve artwork is included.
 - Everything else is original work by FrankenSama, MIT licensed; see `LICENSE`,
   `THIRD-PARTY-NOTICES.md` and the licence texts under `src/third_party/`. Release packages
   carry a single `README.txt` that reproduces the project licence and all required third-party
