@@ -667,6 +667,31 @@ bool InstanceValid(void* obj, void* classObject) {
     return cls && ClassChainContains(cls, classObject);
 }
 
+/* The controller the engine is actually driving: UGameEngine::GamePlayers[0]
+   (UGameEngine at main+RVA 0x02039988, GamePlayers TArray at +0x444) ->
+   ULocalPlayer::Actor (+0x3C). During Photo Mode the LocalPlayer Actor is the
+   debug camera controller. A GObjects scan can return an older controller
+   object left over from the previous level (its class pointer stays readable
+   after teardown), so prefer this live reference whenever it is a player
+   controller. */
+void* LiveLocalPlayerActor() {
+    if (!g_mainBase) return NULL;
+    void* actor = NULL;
+    __try {
+        void* gengine = *(void**)((const unsigned char*)g_mainBase + 0x02039988u);
+        if (!gengine) return NULL;
+        void** players = *(void***)((unsigned char*)gengine + 0x444);
+        const int count = *(const int*)((unsigned char*)gengine + 0x448);
+        if (!players || count <= 0 || count > 4) return NULL;
+        void* local = players[0];
+        if (!local) return NULL;
+        actor = *(void**)((unsigned char*)local + 0x3C);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+    return actor;
+}
+
 bool ReadBoolProperty(void* obj, int offset, int mask) {
     if (!obj || offset <= 0 || mask == 0) return false;
     const unsigned value = *(const unsigned*)((const unsigned char*)obj + offset);
@@ -2307,6 +2332,13 @@ void UpdateUiStateCache(DWORD now, bool force = false) {
         if (!InstanceValid(g_ui.gameViewport, g_ui.gameViewportClass)) {
             g_ui.gameViewport = FindInstanceOf(g_ui.gameViewportClass);
         }
+        if (g_ui.playerControllerClass) {
+            void* livePc = LiveLocalPlayerActor();
+            if (livePc && livePc != g_ui.playerController &&
+                InstanceValid(livePc, g_ui.playerControllerClass)) {
+                g_ui.playerController = livePc;
+            }
+        }
         if (!InstanceValid(g_ui.playerController, g_ui.playerControllerClass)) {
             g_ui.playerController = FindInstanceOf(g_ui.playerControllerClass);
         }
@@ -3019,6 +3051,7 @@ bool g_photoFrozen = false;
    g_photoEnterTried prevents retry loops if EnableDebugCamera did nothing. */
 bool g_photoOwnedDebugCam = false;
 bool g_photoEnterTried = false;
+bool g_photoEnterByChord = false;   /* direct EnableDebugCamera failed; chord pulse pending */
 void* g_photoPausedWorldInfo = NULL;
 void* g_photoOrigPauser = NULL;
 float g_photoOrigFov = 0.0f;
@@ -3377,16 +3410,26 @@ void ApplyPhotoState(DWORD now) {
         if (!g_photoGame.worldInfoBaseClass) {
             g_photoGame.worldInfoBaseClass = FindClassObject("WorldInfo");
         }
-        if (g_photoGame.playerControllerClass && g_photoGame.worldInfoRefOff > 0 &&
-            !InstanceValid(g_photoGame.playerController,
-                           g_photoGame.playerControllerClass)) {
-            g_photoGame.playerController =
-                FindInstanceOf(g_photoGame.playerControllerClass);
-            g_photoGame.worldInfo = NULL;
-            g_photoGame.worldInfoClass = NULL;
-            g_photoGame.tdOff = 0;
-            g_photoGame.pauserOff = 0;
-            g_photoGame.timeSecondsOff = 0;
+        if (g_photoGame.playerControllerClass && g_photoGame.worldInfoRefOff > 0) {
+            bool changed = false;
+            void* actor = LiveLocalPlayerActor();
+            if (actor && actor != g_photoGame.playerController &&
+                InstanceValid(actor, g_photoGame.playerControllerClass)) {
+                g_photoGame.playerController = actor;
+                changed = true;
+            } else if (!InstanceValid(g_photoGame.playerController,
+                                      g_photoGame.playerControllerClass)) {
+                g_photoGame.playerController =
+                    FindInstanceOf(g_photoGame.playerControllerClass);
+                changed = true;
+            }
+            if (changed) {
+                g_photoGame.worldInfo = NULL;
+                g_photoGame.worldInfoClass = NULL;
+                g_photoGame.tdOff = 0;
+                g_photoGame.pauserOff = 0;
+                g_photoGame.timeSecondsOff = 0;
+            }
         }
         if (g_photoGame.playerController && g_photoGame.worldInfoRefOff > 0) {
             void* wi = *(void**)((unsigned char*)g_photoGame.playerController +
@@ -3826,6 +3869,10 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
     const int mode = DebugCameraModeFromCache();
     if (!want) {
         g_photoEnterTried = false;
+        if (g_photoEnterByChord) {
+            g_photoEnterByChord = false;
+            if (mode == 1) g_photoOwnedDebugCam = true;
+        }
         if (!g_photoOwnedDebugCam) {
             return false;
         }
@@ -3846,8 +3893,12 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
                 Log(EE_LEVEL_WARN, "input: photo debug camera exit left mode 1");
                 return false;
             }
-            Log(EE_LEVEL_WARN, "input: photo debug camera exit failed (%s)",
-                reason);
+            Log(EE_LEVEL_WARN, "input: photo debug camera exit failed (%s) "
+                "- falling back to debug-camera chord pulses", reason);
+            if (g_debugInjectStart == 0) {
+                g_debugInjectChords = 2;
+                g_debugInjectStart = now ? now : 1;
+            }
             return false;
         }
         /* Mode 2 while owned should not happen (we never enter mode 2); use
@@ -3866,6 +3917,16 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
                user's back; hudgui's 2 s guard turns Photo Mode off. */
             g_photoOwnedDebugCam = false;
             g_photoEnterTried = true;
+        }
+        return false;
+    }
+    if (mode == 1) {
+        if (g_photoEnterByChord) {
+            g_photoEnterByChord = false;
+            g_photoOwnedDebugCam = true;
+            Log(EE_LEVEL_INFO, "input: photo debug camera enter mode 0 -> 1 "
+                "(via debug-camera chord pulse fallback)");
+            return true;
         }
         return false;
     }
@@ -3890,9 +3951,18 @@ bool ReconcilePhotoDebugCamera(DWORD now) {
             return true;
         }
         Log(EE_LEVEL_WARN, "input: photo debug camera enter call left mode %d "
-            "(EnableDebugCamera did nothing; Photo Mode will close)", after);
+            "(EnableDebugCamera did nothing) - falling back to chord pulse", after);
     } else {
-        Log(EE_LEVEL_WARN, "input: photo debug camera enter failed (%s)", reason);
+        Log(EE_LEVEL_WARN, "input: photo debug camera enter failed (%s) "
+            "- falling back to chord pulse", reason);
+    }
+    /* Fallback: inject the engine's own L3+R3 debug-camera chord pulse so the
+       live controller enters the free camera through the game's script path
+       (the cached controller / direct ProcessEvent can occasionally fail). */
+    if (g_debugInjectStart == 0) {
+        g_debugInjectChords = 1;
+        g_debugInjectStart = now ? now : 1;
+        g_photoEnterByChord = true;
     }
     return false;
 }
