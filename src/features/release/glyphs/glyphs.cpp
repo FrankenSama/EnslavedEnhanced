@@ -34,11 +34,11 @@
    style's own 256x256 menu_a.dds / menu_b.dds, so main menu, pause and
    dialog callouts follow the style too.
 
-   Style selector: glyphs.ini [Glyphs] Style=0..5 (0 = Original Xbox 360,
-   stock pass-through; 1 Original PS3; 2 Steam Deck; 3 Xbox Series;
-   4 DualSense; 5 Switch Pro). F10 Controls edits it through the
-   EEGlyphsGetStyle / EEGlyphsSetStyle exports. Assets live in
-   EnslavedEnhanced\glyphs\<style>\{buttons,large,small,dlc2,menu_a,menu_b}.dds.
+   Style selector: glyphs.ini [Glyphs] Style=0..3 (0 = Xbox, stock art
+   pass-through; 1 PlayStation; 2 Steam Deck; 3 Switch Pro). F10 Controls
+   edits it through the EEGlyphsGetStyle / EEGlyphsSetStyle exports. Assets
+   live in EnslavedEnhanced\glyphs\<style>\{buttons,large,small,dlc2,menu_a,menu_b}.dds
+   (folders playstation, steamdeck, switchpro; Xbox uses the stock art).
 
    Prompt truthfulness (Wave 3 rebinds in input.ini [Bindings]):
    - controller: the live 360 button UFont Character entries are repointed so
@@ -78,8 +78,9 @@ const char* kDefaultIni =
     "[Glyphs]\r\n"
     "; 1 = use the selected glyph style (0 = stock art); 0 = stock art only.\r\n"
     "Enabled=1\r\n"
-    "; Style: 0 = Original Xbox 360 (stock), 1 = Original PS3, 2 = Steam Deck,\r\n"
-    "; 3 = Xbox Series, 4 = DualSense, 5 = Switch Pro.\r\n"
+    "; Style: 0 = Xbox (stock art), 1 = PlayStation, 2 = Steam Deck, 3 = Switch Pro.\r\n"
+    "; StylesVersion tracks the style list version (2 = Xbox/PlayStation/Steam Deck/Switch Pro).\r\n"
+    "StylesVersion=2\r\n"
     "Style=0\r\n";
 
 void Log(int level, const char* format, ...) {
@@ -128,9 +129,10 @@ void WriteDefaultIniIfMissing(const std::string& path) {
 struct GlyphSettings {
     int enabled;
     int style;
+    bool migrated;   /* legacy 6-style glyphs.ini remapped to the 4-style list */
 };
 
-GlyphSettings g_settings = { 1, 0 };
+GlyphSettings g_settings = { 1, 0, false };
 
 bool ReadSettingsFile(const std::string& path, GlyphSettings* out) {
     if (!out) return false;
@@ -144,6 +146,7 @@ bool ReadSettingsFile(const std::string& path, GlyphSettings* out) {
     text[count] = 0;
     int enabled = 1;
     int style = 0;
+    int stylesVersion = 0;
     const char* p = text;
     while (*p) {
         const char* line = p;
@@ -174,10 +177,29 @@ bool ReadSettingsFile(const std::string& path, GlyphSettings* out) {
             if (number < 0) number = 0;
             if (number > 5) number = 5;
             style = number;
+        } else if (keyLen == 13 && _strnicmp(line, "StylesVersion", 13) == 0) {
+            stylesVersion = number;
         }
     }
+    /* Legacy (StylesVersion < 2) six-style list: 0 Xbox 360 stock, 1 Original
+       PS3, 2 Steam Deck, 3 Xbox Series, 4 DualSense, 5 Switch Pro. The current
+       list is 0 Xbox (stock), 1 PlayStation (the old DualSense art), 2 Steam
+       Deck, 3 Switch Pro: keep Steam Deck, map DualSense -> PlayStation,
+       Switch Pro -> 3, and the removed Original PS3 / Xbox Series -> Xbox. */
+    bool migrated = false;
+    if (stylesVersion < 2) {
+        migrated = true;
+        switch (style) {
+        case 2: style = 2; break;
+        case 4: style = 1; break;
+        case 5: style = 3; break;
+        default: style = 0; break;
+        }
+    }
+    if (style < 0 || style > 3) style = 0;
     out->enabled = enabled;
     out->style = style;
+    out->migrated = migrated;
     return true;
 }
 
@@ -253,8 +275,8 @@ const char* kSheetFiles[SHEET_COUNT] = { "buttons.dds", "large.dds", "small.dds"
                                          "menu_a.dds", "menu_b.dds" };
 const UINT kSheetWidth[SHEET_COUNT] = { 2048, 2048, 512, 2048, 256, 256 };
 const UINT kSheetHeight[SHEET_COUNT] = { 1024, 1024, 512, 1024, 256, 256 };
-const char* kStyleFolders[6] = { "", "ps3", "steamdeck", "xboxseries", "dualsense", "switchpro" };
-const char* kStyleNames[6] = { "Original Xbox 360", "Original PS3", "Steam Deck", "Xbox Series", "DualSense", "Switch Pro" };
+const char* kStyleFolders[4] = { "", "playstation", "steamdeck", "switchpro" };
+const char* kStyleNames[4] = { "Xbox", "PlayStation", "Steam Deck", "Switch Pro" };
 
 struct StyleAssets {
     int style;
@@ -264,7 +286,7 @@ struct StyleAssets {
 };
 
 StyleAssets g_style = { 0, { { NULL } }, { { NULL } }, { false } };
-bool g_styleFailed[6] = { false };
+bool g_styleFailed[4] = { false };
 bool g_fontsDirty = true;
 DWORD g_initTick = 0;
 
@@ -392,7 +414,7 @@ bool CreateSheetFromDds(ID3D10Device* device, const std::string& path, int kind,
 }
 
 void EnsureStyle(ID3D10Device* device, int style, DWORD now) {
-    if (style < 1 || style > 5) style = 0;
+    if (style < 1 || style > 3) style = 0;
     if (g_style.style == style) return;
     RetireCurrentStyle(now);
     g_fontsDirty = true;
@@ -441,10 +463,17 @@ void ReloadSettingsOnChange(DWORD now) {
     if (!first && now - lastCheck < 400) return;
     lastCheck = now;
     first = false;
-    GlyphSettings s = { 1, 0 };
+    GlyphSettings s = { 1, 0, false };
     if (!ReadSettingsFile(g_iniPath, &s)) {
         s.enabled = 1;
         s.style = 0;
+    }
+    if (s.migrated) {
+        WriteStyleToIni(g_iniPath, s.style);
+        WritePrivateProfileStringA("Glyphs", "StylesVersion", "2", g_iniPath.c_str());
+        Log(EE_LEVEL_INFO, "glyphs: legacy glyphs.ini style migrated to Style=%d (%s)",
+            s.style, kStyleNames[s.style]);
+        s.migrated = false;
     }
     if (s.enabled != g_settings.enabled || s.style != g_settings.style) {
         Log(EE_LEVEL_INFO, "glyphs: settings reloaded (Enabled=%d Style=%d %s)",
@@ -1564,7 +1593,7 @@ HRESULT WINAPI CreateDeviceDetour(IDXGIAdapter* adapter, D3D10_DRIVER_TYPE drive
 } // namespace
 
 extern "C" __declspec(dllexport) int __cdecl EEGlyphsGetStyle(void) {
-    GlyphSettings s = { 1, 0 };
+    GlyphSettings s = { 1, 0, false };
     if (ReadSettingsFile(g_iniPath, &s)) {
         return s.style;
     }
@@ -1572,7 +1601,7 @@ extern "C" __declspec(dllexport) int __cdecl EEGlyphsGetStyle(void) {
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEGlyphsGetEnabled(void) {
-    GlyphSettings s = { 1, 0 };
+    GlyphSettings s = { 1, 0, false };
     if (ReadSettingsFile(g_iniPath, &s)) {
         return s.enabled;
     }
@@ -1581,27 +1610,33 @@ extern "C" __declspec(dllexport) int __cdecl EEGlyphsGetEnabled(void) {
 
 extern "C" __declspec(dllexport) int __cdecl EEGlyphsSetStyle(int style) {
     if (style < 0) style = 0;
-    if (style > 5) style = 5;
+    if (style > 3) style = 3;
     if (!WriteStyleToIni(g_iniPath, style)) {
         Log(EE_LEVEL_WARN, "glyphs: could not write Style=%d to %s", style, g_iniPath.c_str());
     }
+    WritePrivateProfileStringA("Glyphs", "StylesVersion", "2", g_iniPath.c_str());
     g_settings.style = style;
     g_styleFailed[style] = false;
     return style;
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEGlyphsGetStyleCount(void) {
-    return 6;
+    return 4;
 }
 
 extern "C" __declspec(dllexport) const char* __cdecl EEGlyphsGetStyleName(int style) {
-    if (style < 0 || style > 5) return "";
+    if (style < 0 || style > 3) return "";
     return kStyleNames[style];
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEGlyphsReload(void) {
-    GlyphSettings s = { 1, 0 };
+    GlyphSettings s = { 1, 0, false };
     if (ReadSettingsFile(g_iniPath, &s)) {
+        if (s.migrated) {
+            WriteStyleToIni(g_iniPath, s.style);
+            WritePrivateProfileStringA("Glyphs", "StylesVersion", "2", g_iniPath.c_str());
+            s.migrated = false;
+        }
         g_settings = s;
     }
     return g_settings.style;
@@ -1621,10 +1656,16 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_glyphsDir = parent.empty() ? std::string() : parent + "\\glyphs";
 
     WriteDefaultIniIfMissing(g_iniPath);
-    GlyphSettings s = { 1, 0 };
+    GlyphSettings s = { 1, 0, false };
     if (!ReadSettingsFile(g_iniPath, &s)) {
         s.enabled = 1;
         s.style = 0;
+        s.migrated = false;
+    }
+    if (s.migrated) {
+        WriteStyleToIni(g_iniPath, s.style);
+        WritePrivateProfileStringA("Glyphs", "StylesVersion", "2", g_iniPath.c_str());
+        s.migrated = false;
     }
     g_settings = s;
 

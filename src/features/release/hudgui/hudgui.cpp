@@ -745,12 +745,21 @@ int GetGlyphStyle() {
     int style = GetPrivateProfileIntA("Glyphs", "Style", 0, ini);
     if (style < 0) style = 0;
     if (style > 5) style = 5;
+    /* Legacy six-style list (StylesVersion < 2): map to Xbox/PlayStation/
+       Steam Deck/Switch Pro the same way glyphs.asi does. */
+    if (GetPrivateProfileIntA("Glyphs", "StylesVersion", 0, ini) < 2) {
+        if (style == 4) style = 1;
+        else if (style == 5) style = 3;
+        else if (style != 2) style = 0;
+    }
+    if (style > 3) style = 0;
     return style;
 }
 
 void SetGlyphStyle(int style) {
     if (style < 0) style = 0;
-    if (style > 5) style = 5;
+    if (style > 3) style = 3;
+    WriteIniInt("Glyphs", "StylesVersion", 2, g_glyphsIniPath, "glyphs.ini");
     if (WriteIniInt("Glyphs", "Style", style, g_glyphsIniPath, "glyphs.ini")) {
         HMODULE glyphs = GetModuleHandleA("glyphs.asi");
         if (glyphs) {
@@ -3192,14 +3201,13 @@ void DrawControlsPage() {
     SectionHeader(Tr("Controller glyphs"));
     {
         int glyphStyle = GetGlyphStyle();
-        const char* glyphItems[6] = {
-            Tr("Original Xbox 360"), Tr("Original PS3"), Tr("Steam Deck"),
-            Tr("Xbox Series"), Tr("DualSense"), Tr("Switch Pro") };
-        if (RowCombo(Tr("Glyph style"), &glyphStyle, glyphItems, 6, "live")) {
+        const char* glyphItems[4] = {
+            Tr("Xbox"), Tr("PlayStation"), Tr("Steam Deck"), Tr("Switch Pro") };
+        if (RowCombo(Tr("Glyph style"), &glyphStyle, glyphItems, 4, "live")) {
             SetGlyphStyle(glyphStyle);
         }
-        Hint(Tr("Modern high-resolution controller button prompts for tutorials "
-                "and interactions. Original Xbox 360 keeps the stock art. "
+        Hint(Tr("Modern high-resolution controller button prompts for tutorials, "
+                "interactions and menu callouts. Xbox keeps the stock art. "
                 "Applies immediately."));
     }
 
