@@ -29,6 +29,23 @@
      cutscenes: the function belongs to the boot queue only. This is the same
      code path, not a filter around it. If the option is already on the command
      line the plugin stands down rather than hooking a second time.
+
+   Boot text prompt
+     On Steam Deck the game opens an empty text-entry box and the Steam
+     on-screen keyboard on every launch, with nothing to type. The game calls
+     it from one tiny helper at RVA 0x0113C5B0: it invokes SteamUtils'
+     ShowGamepadTextInput with a placeholder description and a zero maximum
+     length, and the caller (inside NTGameEngine) only continues the boot path
+     when that call reports success. Desktop Steam returns false, so Windows
+     never shows anything; Steam Deck returns true and opens its keyboard.
+     The helper has no other caller. This plugin redirects it to return false
+     (the normal desktop result), so the engine takes its ordinary boot route
+     and the phantom prompt never appears. The bytes are verified first; on an
+     unknown build the hook is skipped and the plugin still works.
+
+     This second hook is installed whenever the plugin loads, even when
+     `introskip.ini` has Enabled=0: it fixes a stock Steam Deck launch prompt,
+     not the startup movies.
    --------------------------------------------------------------------------- */
 #include <windows.h>
 
@@ -50,6 +67,8 @@ bool g_enabled = true;
 
 const char* kDefaultIni =
     "; Startup logo skip - removes the six boot films without a launch option.\r\n"
+    "; This plugin also turns off the game's empty boot text prompt (Steam Deck\r\n"
+    "; on-screen keyboard on launch), independently of Enabled below.\r\n"
     "[Intro]\r\n"
     "; 1 = skip the startup movies. 0 leaves them alone.\r\n"
     "Enabled=1\r\n";
@@ -161,6 +180,65 @@ extern "C" __declspec(naked) void SkipStartupMovies() {
     }
 }
 
+/* 0x0113C5B0's only job is to call SteamUtils::ShowGamepadTextInput(this,
+   0, 0, <placeholder>, 0) and return its bool. Returning 0 takes the same
+   branch desktop Steam takes; the caller pushes no arguments, so a plain
+   `ret` is the complete replacement. */
+extern "C" __declspec(naked) int SuppressSteamKeyboardPrompt() {
+    __asm {
+        xor eax, eax
+        ret
+    }
+}
+
+const size_t kBootTextPromptRva = 0x0113C5B0u;
+
+/* The helper starts with `mov ecx, [steamutils]; test ecx, ecx; jz ...;
+   mov eax, [ecx]; mov edx, [eax+0x50]; push 0; push <desc>; push 0; push 0;
+   call edx; test al, al; ...`. The two absolute operands and the short jumps
+   are the only build-specific bytes. */
+const unsigned char kBootTextPromptPattern[] = {
+    0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x00,
+    0x8B, 0x01, 0x8B, 0x50, 0x50, 0x6A, 0x00, 0x68, 0x00, 0x00,
+    0x00, 0x00, 0x6A, 0x00, 0x6A, 0x00, 0xFF, 0xD2, 0x84, 0xC0
+};
+const unsigned char kBootTextPromptMask[] = {
+    1, 1, 0, 0, 0, 0, 1, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
+    0, 0, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+void InstallBootTextPromptSuppression(uintptr_t mainModule, size_t imageSize) {
+    const size_t patternSize = sizeof(kBootTextPromptPattern);
+    if (imageSize < kBootTextPromptRva + patternSize) {
+        Log(EE_LEVEL_WARN, "introskip: image is too small to locate the boot "
+            "text-prompt helper at RVA %08X - leaving it alone",
+            (unsigned)kBootTextPromptRva);
+        return;
+    }
+    unsigned char* target =
+        (unsigned char*)(mainModule + kBootTextPromptRva);
+    for (size_t i = 0; i < patternSize; ++i) {
+        if (kBootTextPromptMask[i] && target[i] != kBootTextPromptPattern[i]) {
+            Log(EE_LEVEL_WARN, "introskip: boot text-prompt helper at %08X "
+                "does not match the known build - leaving it alone",
+                (unsigned)(uintptr_t)target);
+            return;
+        }
+    }
+    if (!hook::InstallJmpHook((void*)target,
+                              (void*)&SuppressSteamKeyboardPrompt, 6)) {
+        Log(EE_LEVEL_WARN, "introskip: could not hook the boot text-prompt "
+            "helper at %08X - Steam Deck may still show the empty text prompt",
+            (unsigned)(uintptr_t)target);
+        return;
+    }
+    Log(EE_LEVEL_INFO, "introskip: boot text-prompt helper at %08X (RVA %08X) "
+        "patched off - the phantom Steam keyboard/text box no longer opens on "
+        "launch (Steam Deck)", (unsigned)(uintptr_t)target,
+        (unsigned)kBootTextPromptRva);
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderApi* api) {
@@ -174,6 +252,19 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 
+    const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
+    const size_t imageSize = ModuleImageSize(mainModule);
+    if (!mainModule || imageSize == 0) {
+        Log(EE_LEVEL_ERROR, "introskip: could not read the module image - startup "
+            "films and the boot text prompt are left alone");
+        return 0;
+    }
+
+    /* Stock Steam Deck launch fix, independent of Enabled: the game's own
+       boot path asks Steam for a gamepad text keyboard even though there is
+       nothing to type. */
+    InstallBootTextPromptSuppression(mainModule, imageSize);
+
     if (!g_enabled) {
         Log(EE_LEVEL_INFO, "introskip: disabled in introskip.ini; the game's own "
             "startup films play");
@@ -184,14 +275,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         Log(EE_LEVEL_INFO, "introskip: standing down - -nostartupmovies is already "
             "on the command line, so the game already skips them");
         return 1;
-    }
-
-    const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
-    const size_t imageSize = ModuleImageSize(mainModule);
-    if (!mainModule || imageSize == 0) {
-        Log(EE_LEVEL_ERROR, "introskip: could not read the module image - startup "
-            "films are left alone");
-        return 0;
     }
 
     const uintptr_t token = FindWideString(mainModule, imageSize, L"nostartupmovies");

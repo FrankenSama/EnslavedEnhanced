@@ -3137,7 +3137,12 @@ volatile LONG g_photoChordCount = 0;
      RB               cycle framing grid
      L3               reset roll to 0 degrees
      R3               cycle roll snap 0 / +90 / -90 degrees
-   hudgui polls the counters through EEInputTakePhotoPadFov/Preset/Roll/Flags. */
+     Start            show / hide the Photo Mode interface (hudgui reads the
+                      EE_PHOTO_PAD_FLAG_INTERFACE flag and hides Start from
+                      the engine while Photo Mode is on)
+   hudgui polls the counters through EEInputTakePhotoPadFov/Preset/Roll/Flags.
+   Right-stick pitch is normalised against the installed DefaultInput.ini:
+   see PhotoPadPitchInvert() below. */
 volatile LONG g_photoPadFovDelta = 0;
 volatile LONG g_photoPadPreset = 0;
 volatile LONG g_photoPadRollDelta = 0;
@@ -3154,6 +3159,142 @@ DWORD g_photoVerticalTick = 0;
    gameplay/combat stick input (or a held trigger) cannot drive the debug
    camera the moment Photo Mode starts. */
 volatile LONG g_photoPadLatch = 0;
+
+/* ---- Photo Mode right-stick pitch normalisation ---------------------------
+   The debug camera's input class reads its pitch axis from
+   <game>\MonkeyGame\Config\DefaultInput.ini, section
+   [NTGameFramework.NTCam_DebugInput], XboxTypeS_RightY. The stock line is
+   `Axis aLookup Speed=0.8 DeadZone=0.2`, where stick up looks down; the early
+   F-213 PC workaround edited that file to Speed=-0.8 (stick up = look up).
+   A fresh install (and the Steam Deck) therefore had the stock inverted pitch
+   while the owner's Windows PC had the manual edit, so Photo Mode's right
+   stick only looked inverted on Deck. Read the installed default once and
+   negate sThumbRY in Photo Mode only when the authored speed is positive:
+   both kinds of install then get natural stick-up = look-up without touching
+   any game file. */
+int g_photoPadPitchInvert = -1;   /* -1 = unread, 1 = invert RY, 0 = pass */
+
+char AsciiLowerChar(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+std::string GameConfigPath(const char* leaf) {
+    char exePath[MAX_PATH] = { 0 };
+    const DWORD length = GetModuleFileNameA(NULL, exePath, (DWORD)sizeof(exePath));
+    if (length == 0 || length >= sizeof(exePath)) {
+        return std::string();
+    }
+    const std::string full(exePath, length);
+    const size_t slash = full.find_last_of("\\/");
+    if (slash == std::string::npos) {
+        return std::string();
+    }
+    return full.substr(0, slash) + "\\..\\..\\MonkeyGame\\Config\\" + leaf;
+}
+
+bool FindDebugPitchSpeed(const std::string& content, float* outSpeed) {
+    size_t pos = 0;
+    bool inSection = false;
+    while (pos <= content.size()) {
+        size_t end = content.find('\n', pos);
+        if (end == std::string::npos) {
+            end = content.size();
+        }
+        std::string line = content.substr(pos, end - pos);
+        if (!line.empty() && line[line.size() - 1] == '\r') {
+            line.erase(line.size() - 1);
+        }
+        const size_t first = line.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            if (line[first] == '[') {
+                const size_t close = line.find(']', first);
+                std::string header = line.substr(
+                    first, close == std::string::npos ? std::string::npos
+                                                      : close - first + 1);
+                for (size_t i = 0; i < header.size(); ++i) {
+                    header[i] = AsciiLowerChar(header[i]);
+                }
+                inSection = header == "[ntgameframework.ntcam_debuginput]";
+            } else if (inSection) {
+                std::string lower = line;
+                for (size_t i = 0; i < lower.size(); ++i) {
+                    lower[i] = AsciiLowerChar(lower[i]);
+                }
+                const size_t axis = lower.find("alookup");
+                if (axis != std::string::npos &&
+                    lower.find("xboxtypes_righty") != std::string::npos) {
+                    const size_t speed = lower.find("speed", axis);
+                    if (speed != std::string::npos) {
+                        const size_t eq = lower.find('=', speed + 5);
+                        if (eq != std::string::npos) {
+                            const double value =
+                                strtod(line.c_str() + eq + 1, NULL);
+                            if (value != 0.0) {
+                                *outSpeed = (float)value;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (end >= content.size()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return false;
+}
+
+int PhotoPadPitchInvert() {
+    if (g_photoPadPitchInvert >= 0) {
+        return g_photoPadPitchInvert;
+    }
+    g_photoPadPitchInvert = 1;   /* stock DefaultInput.ini: stick up looks down */
+    const std::string path = GameConfigPath("DefaultInput.ini");
+    if (path.empty()) {
+        Log(EE_LEVEL_INFO, "photo: cannot locate DefaultInput.ini - assuming the "
+            "stock inverted debug-camera pitch, so right stick Y is inverted in "
+            "Photo Mode");
+        return g_photoPadPitchInvert;
+    }
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        Log(EE_LEVEL_INFO, "photo: could not open %s (error %lu) - assuming the "
+            "stock inverted debug-camera pitch, so right stick Y is inverted in "
+            "Photo Mode", path.c_str(), (unsigned long)GetLastError());
+        return g_photoPadPitchInvert;
+    }
+    const DWORD size = GetFileSize(file, NULL);
+    std::string content;
+    if (size != INVALID_FILE_SIZE && size > 0 && size <= 1024u * 1024u) {
+        content.resize((size_t)size);
+        DWORD got = 0;
+        if (ReadFile(file, &content[0], size, &got, NULL)) {
+            content.resize((size_t)got);
+        } else {
+            content.clear();
+        }
+    }
+    CloseHandle(file);
+    float speed = 0.0f;
+    if (!content.empty() && FindDebugPitchSpeed(content, &speed)) {
+        g_photoPadPitchInvert = speed < 0.0f ? 0 : 1;
+        Log(EE_LEVEL_INFO, "photo: debug-camera pitch binding Speed=%+.2f in %s "
+            "-> right stick Y %s in Photo Mode", speed, path.c_str(),
+            g_photoPadPitchInvert
+                ? "inverted (stock file: stick up reads as look down)"
+                : "passed through (file already reads stick up as look up)");
+    } else {
+        Log(EE_LEVEL_INFO, "photo: debug-camera pitch binding not found in %s - "
+            "assuming the stock inverted pitch, so right stick Y is inverted in "
+            "Photo Mode", path.c_str());
+    }
+    return g_photoPadPitchInvert;
+}
+
 bool g_debugInjectRequested = false;
 DWORD g_debugInjectStart = 0;
 int g_debugInjectChords = 1;
@@ -4237,6 +4378,7 @@ void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
                        XINPUT_GAMEPAD_DPAD_DOWN |
                        XINPUT_GAMEPAD_DPAD_LEFT |
                        XINPUT_GAMEPAD_DPAD_RIGHT |
+                       XINPUT_GAMEPAD_START |
                        XINPUT_GAMEPAD_LEFT_SHOULDER |
                        XINPUT_GAMEPAD_RIGHT_SHOULDER |
                        XINPUT_GAMEPAD_LEFT_THUMB |
@@ -4278,6 +4420,13 @@ void ApplyPhotoGamepadState(XINPUT_STATE* state, WORD realButtons) {
         pad->sThumbLY = 0;
         pad->sThumbRX = 0;
         pad->sThumbRY = 0;
+    }
+    if (!padLatched && PhotoPadPitchInvert() != 0) {
+        /* Stock DefaultInput.ini: negate the right stick's vertical axis so
+           stick up looks up. Installs with the old manual Speed=-0.8 edit
+           pass through untouched. */
+        const int ry = pad->sThumbRY;
+        pad->sThumbRY = (SHORT)(ry == -32768 ? 32767 : -ry);
     }
     bool boost = (realButtons & XINPUT_GAMEPAD_Y) != 0;
     if (GameIsForeground()) {
@@ -4498,6 +4647,9 @@ DWORD WINAPI XInputGetStateDetour(DWORD userIndex, XINPUT_STATE* state) {
             if (pressed & XINPUT_GAMEPAD_A) flags |= EE_PHOTO_PAD_FLAG_CAPTURE;
             if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
                 flags |= EE_PHOTO_PAD_FLAG_GRID;
+            }
+            if (pressed & XINPUT_GAMEPAD_START) {
+                flags |= EE_PHOTO_PAD_FLAG_INTERFACE;
             }
             if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) {
                 /* LB = advance the paused simulation one frame. */

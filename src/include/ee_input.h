@@ -77,6 +77,7 @@ typedef float (__cdecl *EEInputPhotoGameplayFovFn)(void);
 #define EE_PHOTO_PAD_FLAG_GRID       0x0004u
 #define EE_PHOTO_PAD_FLAG_ROLL_RESET 0x0008u
 #define EE_PHOTO_PAD_FLAG_ROLL_SNAP  0x0010u
+#define EE_PHOTO_PAD_FLAG_INTERFACE  0x0020u /* Start: show/hide Photo Mode UI */
 typedef void (__cdecl *EEInputPhotoSetActiveFn)(int active);
 typedef void (__cdecl *EEInputPhotoConfigureFn)(float fovDegrees, float speedPercent,
                                                 int hideDebugHud);

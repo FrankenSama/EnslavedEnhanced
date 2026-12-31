@@ -1032,6 +1032,7 @@ void ApplyKbmPreset(int preset) {
 /* ---- Photo Mode values (plugins\photo.ini, [Photo]) ----------------------- */
 struct PhotoValues {
     int enabled;
+    int showInterface; /* 1 = info/help bars + framing grid shown in Photo Mode */
     int grid;        /* 0 off, 1 rule of thirds, 2 golden ratio */
     int fov;         /* degrees */
     int moveSpeed;   /* percent of the debug camera's default speed */
@@ -1049,6 +1050,9 @@ const char* kPhotoIniDefaults =
     "; 1 = Photo Mode hotkey (P / Select+R3) active. It only changes\r\n"
     "; anything while Photo Mode is toggled on in gameplay.\r\n"
     "Enabled=1\r\n"
+    "; 1 = show the Photo Mode info/help bars and framing grid; 0 starts with\r\n"
+    "; them hidden. H (keyboard) or Start (gamepad) toggles it live in Photo Mode.\r\n"
+    "ShowInterface=1\r\n"
     "; Framing grid: 0 = off, 1 = rule of thirds, 2 = golden ratio.\r\n"
     "Grid=0\r\n"
     "; Field of view in degrees (30-110). 65 is the default; mouse wheel or [ ]\r\n"
@@ -1064,6 +1068,8 @@ void LoadPhotoValues() {
     const char* ini = g_photoIniPath.empty() ? NULL : g_photoIniPath.c_str();
     g_photoValues.enabled =
         GetPrivateProfileIntA("Photo", "Enabled", 1, ini) != 0 ? 1 : 0;
+    g_photoValues.showInterface =
+        GetPrivateProfileIntA("Photo", "ShowInterface", 1, ini) != 0 ? 1 : 0;
     g_photoValues.grid = GetPrivateProfileIntA("Photo", "Grid", 0, ini);
     if (g_photoValues.grid < 0) g_photoValues.grid = 0;
     if (g_photoValues.grid > 2) g_photoValues.grid = 2;
@@ -1109,6 +1115,10 @@ bool FlushPhotoValues(bool force) {
     bool ok = true;
     if (g_photoValues.enabled != g_photoWritten.enabled) {
         ok &= WriteIniInt("Photo", "Enabled", g_photoValues.enabled,
+                          g_photoIniPath, "photo.ini");
+    }
+    if (g_photoValues.showInterface != g_photoWritten.showInterface) {
+        ok &= WriteIniInt("Photo", "ShowInterface", g_photoValues.showInterface,
                           g_photoIniPath, "photo.ini");
     }
     if (g_photoValues.grid != g_photoWritten.grid) {
@@ -3422,16 +3432,24 @@ void DrawPhotoPage() {
                     "live")) {
         g_photoValues.enabled = photoEnabled ? 1 : 0;
     }
+    bool photoInterface = g_photoValues.showInterface != 0;
+    if (RowCheckbox(Tr("Show Photo Mode interface"), &photoInterface, "live")) {
+        g_photoValues.showInterface = photoInterface ? 1 : 0;
+    }
+    Hint(Tr("H (keyboard) or Start (gamepad) hides and shows the Photo Mode "
+            "info bars, help bars and framing grid while composing; captures "
+            "never include the interface."));
     Hint(Tr("In Photo Mode: WASD/QE move, mouse or right stick looks, Shift "
-            "moves faster, Enter captures, G cycles the grid, mouse wheel or "
-            "[ ] adjusts FOV, 1-4 pick 24/35/50/85 mm, R resets FOV, P exits."));
+            "moves faster, Enter captures, G cycles the grid, H hides or shows "
+            "the interface, mouse wheel or [ ] adjusts FOV, 1-4 pick "
+            "24/35/50/85 mm, R resets FOV, P exits."));
     Hint(Tr("Roll / tilt: Z / C tilt left/right (1 degree, hold repeats), "
             "V snaps 0/+90/-90 degrees, X resets to level."));
     Hint(Tr("Gamepad: D-pad up/down adjusts FOV (hold X for fine steps), "
             "D-pad left/right tilts (hold repeats), hold X with D-pad "
             "left/right to cycle 24/35/50/85 mm, R3 snaps roll 0/+90/-90 "
             "degrees, L3 resets roll, B resets FOV, Y moves faster, A "
-            "captures, RB cycles the grid."));
+            "captures, RB cycles the grid, Start hides or shows the interface."));
     Hint(Tr("Frame stepping: F (keyboard) or LB (gamepad) advances the paused "
             "simulation by one frame, for impacts, animation or effects."));
 
@@ -4913,6 +4931,7 @@ bool g_photoRWasDown = false;
 bool g_photoFWasDown = false;
 bool g_photoVWasDown = false;
 bool g_photoXWasDown = false;
+bool g_photoHWasDown = false;
 bool g_photoRollLeftWasDown = false;
 bool g_photoRollRightWasDown = false;
 DWORD g_photoRollLeftNextTick = 0;
@@ -5016,8 +5035,9 @@ void EnterPhotoMode() {
     /* The hub enters and owns the debug camera from this desired state on its
        next game-thread service pass (no separate toggle request). */
     g_inputPhotoSetActive(1);
-    Log(EE_LEVEL_INFO, "photo: Photo Mode on (FOV %d, speed %d%%, grid %d)",
-        g_photoValues.fov, g_photoValues.moveSpeed, g_photoValues.grid);
+    Log(EE_LEVEL_INFO, "photo: Photo Mode on (FOV %d, speed %d%%, grid %d, interface %d)",
+        g_photoValues.fov, g_photoValues.moveSpeed, g_photoValues.grid,
+        g_photoValues.showInterface);
 }
 
 void ExitPhotoMode(bool automatic) {
@@ -5224,19 +5244,14 @@ void TakePhotoCapture(IDXGISwapChain* swapChain10) {
 }
 
 /* Photo Mode overlay rich text. Prompts use **bold** markers and separators
-   use ~~dim~~ markers so button/key names stand apart from their functions. */
+   use ~~dim~~ markers so button/key names stand apart from their functions.
+   Each paragraph is parsed into styled text and wrapped at word boundaries to
+   the screen width, so the long guide bars stay complete on 16:10 / 800p
+   screens and at larger panel sizes instead of running off both edges. */
 enum PhotoInlineStyle {
     kPhotoInlineNormal = 0,
     kPhotoInlineBold,
     kPhotoInlineDim
-};
-
-struct PhotoInlineRun {
-    ImFont* font;
-    const char* begin;
-    const char* end;
-    float width;
-    int style;
 };
 
 ImFont* PhotoRegularFont() {
@@ -5256,83 +5271,170 @@ float PhotoLineHeight(float fontSize) {
     return height;
 }
 
-int LayoutPhotoInline(const char* text, float fontSize, PhotoInlineRun* runs,
-                      int maxRuns, float* outWidth, float* outHeight) {
-    ImFont* regular = PhotoRegularFont();
-    ImFont* bold = PhotoBoldFont();
-    int count = 0;
+struct PhotoParagraph {
+    char text[1024];
+    unsigned char styles[1024];
+    int textLength;
+    int lineCount;
+    int lineStart[16];
+    int lineEnd[16];
+    float lineWidth[16];
+    float maxLineWidth;
+};
+
+float PhotoRangeWidth(const char* text, const unsigned char* styles,
+                      int begin, int end, float fontSize) {
     float width = 0.0f;
-    const char* segment = text;
-    const char* p = text;
-    int style = kPhotoInlineNormal;
-    for (;;) {
-        int nextStyle = style;
-        bool marker = false;
-        if (p[0] == '*' && p[1] == '*') {
-            nextStyle = style == kPhotoInlineBold ? kPhotoInlineNormal
-                                                  : kPhotoInlineBold;
-            marker = true;
-        } else if (p[0] == '~' && p[1] == '~') {
-            nextStyle = style == kPhotoInlineDim ? kPhotoInlineNormal
-                                                 : kPhotoInlineDim;
-            marker = true;
-        }
-        if (marker || p[0] == '\0') {
-            if (p > segment && count < maxRuns) {
-                ImFont* font = style == kPhotoInlineBold ? bold : regular;
-                const float runWidth = font->CalcTextSizeA(
-                    fontSize, FLT_MAX, 0.0f, segment, p).x;
-                PhotoInlineRun& run = runs[count++];
-                run.font = font;
-                run.begin = segment;
-                run.end = p;
-                run.width = runWidth;
-                run.style = style;
-                width += runWidth;
-            }
-            if (p[0] == '\0') break;
-            p += 2;
-            segment = p;
-            style = nextStyle;
-        } else {
-            ++p;
-        }
+    int i = begin;
+    while (i < end) {
+        const int style = styles[i];
+        int j = i + 1;
+        while (j < end && styles[j] == style) ++j;
+        ImFont* font = style == kPhotoInlineBold ? PhotoBoldFont()
+                                                  : PhotoRegularFont();
+        width += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text + i,
+                                     text + j).x;
+        i = j;
     }
-    if (outWidth) *outWidth = width;
-    if (outHeight) *outHeight = PhotoLineHeight(fontSize);
-    return count;
+    return width;
 }
 
-void DrawPhotoRichLine(ImDrawList* dl, const char* text, float anchorX,
-                       float topY, bool centered, float uiScale,
-                       ImU32 bgColor, ImU32 normalColor, ImU32 boldColor,
-                       ImU32 dimColor) {
+void PhotoLayoutParagraph(const char* markup, float fontSize, float maxWidth,
+                          PhotoParagraph* out) {
+    out->textLength = 0;
+    out->lineCount = 0;
+    out->maxLineWidth = 0.0f;
+    int style = kPhotoInlineNormal;
+    const char* p = markup ? markup : "";
+    while (*p && out->textLength < (int)sizeof(out->text) - 1) {
+        if (p[0] == '*' && p[1] == '*') {
+            style = style == kPhotoInlineBold ? kPhotoInlineNormal
+                                              : kPhotoInlineBold;
+            p += 2;
+        } else if (p[0] == '~' && p[1] == '~') {
+            style = style == kPhotoInlineDim ? kPhotoInlineNormal
+                                             : kPhotoInlineDim;
+            p += 2;
+        } else {
+            const int index = out->textLength++;
+            out->text[index] = *p++;
+            out->styles[index] = (unsigned char)style;
+        }
+    }
+    out->text[out->textLength] = '\0';
+    /* Split into guide segments at the standalone "|" separators, then pack
+       whole segments per line: a key and its function never get split. */
+    int wordStart[128];
+    int wordEnd[128];
+    bool wordIsPipe[128];
+    int wordCount = 0;
+    int i = 0;
+    while (i < out->textLength && wordCount < 128) {
+        while (i < out->textLength && out->text[i] == ' ') ++i;
+        if (i >= out->textLength) break;
+        const int start = i;
+        while (i < out->textLength && out->text[i] != ' ') ++i;
+        wordStart[wordCount] = start;
+        wordEnd[wordCount] = i;
+        wordIsPipe[wordCount] =
+            (i - start == 1 && out->text[start] == '|');
+        ++wordCount;
+    }
+    int segStart[64];
+    int segEnd[64];
+    int segCount = 0;
+    int w = 0;
+    while (w < wordCount && segCount < 64) {
+        if (wordIsPipe[w]) {
+            ++w;
+            continue;
+        }
+        const int start = wordStart[w];
+        int end = wordEnd[w];
+        ++w;
+        while (w < wordCount && !wordIsPipe[w]) {
+            end = wordEnd[w];
+            ++w;
+        }
+        segStart[segCount] = start;
+        segEnd[segCount] = end;
+        ++segCount;
+    }
+    int lineFirst = 0;
+    while (lineFirst < segCount && out->lineCount < 16) {
+        int lineLast = lineFirst;
+        while (lineLast + 1 < segCount) {
+            const float candidate = PhotoRangeWidth(
+                out->text, out->styles, segStart[lineFirst],
+                segEnd[lineLast + 1], fontSize);
+            if (candidate > maxWidth) break;
+            ++lineLast;
+        }
+        out->lineStart[out->lineCount] = segStart[lineFirst];
+        out->lineEnd[out->lineCount] = segEnd[lineLast];
+        ++out->lineCount;
+        lineFirst = lineLast + 1;
+    }
+    for (int line = 0; line < out->lineCount; ++line) {
+        out->lineWidth[line] = PhotoRangeWidth(
+            out->text, out->styles, out->lineStart[line], out->lineEnd[line],
+            fontSize);
+        if (out->lineWidth[line] > out->maxLineWidth) {
+            out->maxLineWidth = out->lineWidth[line];
+        }
+    }
+}
+
+float PhotoParagraphHeight(const PhotoParagraph& para, float fontSize,
+                           float lineGap) {
+    if (para.lineCount <= 0) return 0.0f;
+    return (float)para.lineCount * PhotoLineHeight(fontSize) +
+           (float)(para.lineCount - 1) * lineGap;
+}
+
+float DrawPhotoParagraph(ImDrawList* dl, const PhotoParagraph& para,
+                         float anchorX, float topY, bool centered,
+                         float uiScale, ImU32 bgColor, ImU32 normalColor,
+                         ImU32 boldColor, ImU32 dimColor) {
+    if (para.lineCount <= 0) return 0.0f;
     const float fontSize = ImGui::GetFontSize();
-    PhotoInlineRun runs[128];
-    float width = 0.0f;
-    float height = 0.0f;
-    const int count = LayoutPhotoInline(text, fontSize, runs, 128, &width,
-                                        &height);
-    if (count <= 0) return;
+    const float lineH = PhotoLineHeight(fontSize);
+    const float lineGap = 3.0f * uiScale;
     const float padX = 12.0f * uiScale;
     const float padY = 5.0f * uiScale;
-    const float left = centered ? anchorX - width * 0.5f : anchorX;
-    dl->AddRectFilled(ImVec2(left - padX, topY - padY),
-                      ImVec2(left + width + padX, topY + height + padY),
+    const float blockH = PhotoParagraphHeight(para, fontSize, lineGap);
+    const float boxLeft = centered ? anchorX - para.maxLineWidth * 0.5f
+                                   : anchorX;
+    dl->AddRectFilled(ImVec2(boxLeft - padX, topY - padY),
+                      ImVec2(boxLeft + para.maxLineWidth + padX,
+                             topY + blockH + padY),
                       bgColor, 4.0f * uiScale);
-    float x = left;
-    for (int i = 0; i < count; ++i) {
-        const ImU32 color = runs[i].style == kPhotoInlineBold ? boldColor :
-                            (runs[i].style == kPhotoInlineDim ? dimColor :
-                                                                normalColor);
-        dl->AddText(runs[i].font, fontSize, ImVec2(x, topY), color,
-                    runs[i].begin, runs[i].end);
-        x += runs[i].width;
+    for (int line = 0; line < para.lineCount; ++line) {
+        const float y = topY + (float)line * (lineH + lineGap);
+        float x = centered ? anchorX - para.lineWidth[line] * 0.5f : anchorX;
+        int i = para.lineStart[line];
+        const int end = para.lineEnd[line];
+        while (i < end) {
+            const int style = para.styles[i];
+            int j = i + 1;
+            while (j < end && para.styles[j] == style) ++j;
+            ImFont* font = style == kPhotoInlineBold ? PhotoBoldFont()
+                                                      : PhotoRegularFont();
+            const ImU32 color = style == kPhotoInlineBold ? boldColor :
+                                (style == kPhotoInlineDim ? dimColor :
+                                                            normalColor);
+            dl->AddText(font, fontSize, ImVec2(x, y), color,
+                        para.text + i, para.text + j);
+            x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f,
+                                     para.text + i, para.text + j).x;
+            i = j;
+        }
     }
+    return blockH;
 }
 
 void DrawPhotoOverlay() {
-    if (!g_photoActive) return;
+    if (!g_photoActive || !g_photoValues.showInterface) return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (!dl) return;
     const ImGuiIO& io = ImGui::GetIO();
@@ -5372,8 +5474,6 @@ void DrawPhotoOverlay() {
                 "**PHOTO MODE**   FOV %d deg (~%d mm)   Roll: %s deg   Grid: %s   Speed %d%%",
                 g_photoValues.fov, PhotoFocalFromFov(g_photoValues.fov),
                 rollText, gridName, g_photoValues.moveSpeed);
-    DrawPhotoRichLine(dl, info, 24.0f * uiScale, 24.0f * uiScale, false,
-                      uiScale, barColor, normalColor, boldColor, dimColor);
 
     const char* padHelp =
         "**Gamepad:**  **L-stick** move  ~~|~~  **R-stick** look  ~~|~~  "
@@ -5381,36 +5481,58 @@ void DrawPhotoOverlay() {
         "(**X** fine)  ~~|~~  **D-pad \xE2\x86\x90/\xE2\x86\x92** roll  ~~|~~  "
         "**X+D-pad \xE2\x86\x90/\xE2\x86\x92** focal length  ~~|~~  "
         "**R3** roll 0/\xC2\xB1" "90  ~~|~~  **L3** roll 0  ~~|~~  **B** reset FOV  ~~|~~  "
-        "**Y** faster  ~~|~~  **A** capture  ~~|~~  **LB** step frame  ~~|~~  **RB** grid";
+        "**Y** faster  ~~|~~  **A** capture  ~~|~~  **LB** step frame  ~~|~~  **RB** grid  ~~|~~  "
+        "**Start** hide UI";
     const char* kbHelp =
         "**KB/M:**  **WASD/\xE2\x86\x91\xE2\x86\x93** move  ~~|~~  **Q/E** down/up  ~~|~~  "
         "**\xE2\x86\x90/\xE2\x86\x92** turn  ~~|~~  **Mouse** look  ~~|~~  "
         "**Z/C** roll  ~~|~~  **V** roll 0/\xC2\xB1" "90  ~~|~~  **X** roll 0  ~~|~~  "
         "**Shift** faster  ~~|~~  **Enter** capture  ~~|~~  **F** step frame  ~~|~~  "
-        "**G** grid  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  **1-4** 24/35/50/85 mm  ~~|~~  "
-        "**R** reset FOV  ~~|~~  **P** exit";
+        "**G** grid  ~~|~~  **H** hide UI  ~~|~~  **Wheel / [ ]** FOV  ~~|~~  "
+        "**1-4** 24/35/50/85 mm  ~~|~~  **R** reset FOV  ~~|~~  **P** exit";
 
-    /* Stack the two prompt bars from the bottom edge up so they never overlap
-       at any resolution or UI scale. */
+    /* Lay the bars out to the screen width (wrapping at words when needed) and
+       stack them from the bottom edge up so nothing overlaps or gets clipped
+       at any resolution, aspect ratio or panel scale. */
     const float fontSize = ImGui::GetFontSize();
-    const float lineH = PhotoLineHeight(fontSize);
     const float padY = 5.0f * uiScale;
-    const float barH = lineH + padY * 2.0f;
     const float gap = 6.0f * uiScale;
+    const float sideMargin = 24.0f * uiScale;
     const float bottomMargin = 20.0f * uiScale;
-    const float kbBarTop = H - bottomMargin - barH;
-    const float padBarTop = kbBarTop - gap - barH;
-    DrawPhotoRichLine(dl, padHelp, W * 0.5f, padBarTop + padY, true, uiScale,
-                      barColor, normalColor, boldColor, dimColor);
-    DrawPhotoRichLine(dl, kbHelp, W * 0.5f, kbBarTop + padY, true, uiScale,
-                      barColor, normalColor, boldColor, dimColor);
+    const float lineGap = 3.0f * uiScale;
+    float maxWidth = W - sideMargin * 2.0f;
+    if (maxWidth < 64.0f) maxWidth = 64.0f;
+
+    PhotoParagraph infoPara;
+    PhotoLayoutParagraph(info, fontSize, maxWidth, &infoPara);
+    DrawPhotoParagraph(dl, infoPara, sideMargin, 24.0f * uiScale, false,
+                       uiScale, barColor, normalColor, boldColor, dimColor);
+
+    PhotoParagraph padPara;
+    PhotoParagraph kbPara;
+    PhotoLayoutParagraph(padHelp, fontSize, maxWidth, &padPara);
+    PhotoLayoutParagraph(kbHelp, fontSize, maxWidth, &kbPara);
+    const float kbBoxH = PhotoParagraphHeight(kbPara, fontSize, lineGap) +
+                         padY * 2.0f;
+    const float padBoxH = PhotoParagraphHeight(padPara, fontSize, lineGap) +
+                          padY * 2.0f;
+    const float kbBoxTop = H - bottomMargin - kbBoxH;
+    const float padBoxTop = kbBoxTop - gap - padBoxH;
+    DrawPhotoParagraph(dl, padPara, W * 0.5f, padBoxTop + padY, true, uiScale,
+                       barColor, normalColor, boldColor, dimColor);
+    DrawPhotoParagraph(dl, kbPara, W * 0.5f, kbBoxTop + padY, true, uiScale,
+                       barColor, normalColor, boldColor, dimColor);
     if (g_photoStatus[0] && GetTickCount() - g_photoStatusTick < 3500) {
-        const float statusBarTop = padBarTop - gap - barH;
-        DrawPhotoRichLine(dl, g_photoStatus, W * 0.5f, statusBarTop + padY,
-                          true, uiScale, IM_COL32(0, 0, 0, 160),
-                          IM_COL32(190, 240, 190, 255),
-                          IM_COL32(190, 240, 190, 255),
-                          IM_COL32(150, 200, 150, 220));
+        PhotoParagraph statusPara;
+        PhotoLayoutParagraph(g_photoStatus, fontSize, maxWidth, &statusPara);
+        const float statusBoxH =
+            PhotoParagraphHeight(statusPara, fontSize, lineGap) + padY * 2.0f;
+        const float statusBoxTop = padBoxTop - gap - statusBoxH;
+        DrawPhotoParagraph(dl, statusPara, W * 0.5f, statusBoxTop + padY, true,
+                           uiScale, IM_COL32(0, 0, 0, 160),
+                           IM_COL32(190, 240, 190, 255),
+                           IM_COL32(190, 240, 190, 255),
+                           IM_COL32(150, 200, 150, 220));
     }
 }
 
@@ -5491,6 +5613,12 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
     }
     if (KeyPressedEdge('G', &g_photoGWasDown)) {
         g_photoValues.grid = (g_photoValues.grid + 1) % 3;
+        changed = true;
+    }
+    if (KeyPressedEdge('H', &g_photoHWasDown)) {
+        g_photoValues.showInterface = g_photoValues.showInterface ? 0 : 1;
+        PhotoSetStatus(g_photoValues.showInterface ? "Interface shown"
+                                                   : "Interface hidden");
         changed = true;
     }
     if (KeyPressedEdge(VK_OEM_4, &g_photoBracketLWasDown)) {
@@ -5597,6 +5725,12 @@ void HandlePhotoHotkeys(IDXGISwapChain* swapChain10) {
         }
         if (flags & EE_PHOTO_PAD_FLAG_GRID) {
             g_photoValues.grid = (g_photoValues.grid + 1) % 3;
+            changed = true;
+        }
+        if (flags & EE_PHOTO_PAD_FLAG_INTERFACE) {
+            g_photoValues.showInterface = g_photoValues.showInterface ? 0 : 1;
+            PhotoSetStatus(g_photoValues.showInterface ? "Interface shown"
+                                                       : "Interface hidden");
             changed = true;
         }
         if (flags & EE_PHOTO_PAD_FLAG_CAPTURE) {
