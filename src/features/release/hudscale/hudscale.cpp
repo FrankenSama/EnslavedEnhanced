@@ -4215,6 +4215,55 @@ bool InstallTileProbe() {
     Log(EE_LEVEL_INFO, "hudscale: tile call hooked at %08X -> %08X (RVA %08X)",
         (unsigned)(uintptr_t)site, (unsigned)(uintptr_t)target,
         (unsigned)((uintptr_t)target - mainModule));
+
+    /* The script exec path above is not the only caller of the material-tile
+       helper. The native HUD world-marker renderer (the objective/Trip marker
+       icons and the distance-marker rhombus, MKHUD_ThreatDisplay's marker
+       routine) calls the helper directly, and DrawMaterialTileClipped calls it
+       from two more sites. Those calls bypass DrawMaterialTile's exec and were
+       never hidden by Always Off / Dynamic HUD (F-389). Every direct call to
+       the same helper passes the canvas in ECX and the identical nine stack
+       arguments, so redirect each one to TileDetour as well. */
+    std::vector<pe::Section> sections;
+    pe::GetSections(mainModule, sections);
+    unsigned extraHooked = 0;
+    for (size_t s = 0; s < sections.size(); ++s) {
+        const pe::Section& section = sections[s];
+        if (!section.scannable || !(section.flags & IMAGE_SCN_MEM_EXECUTE)) {
+            continue;
+        }
+        unsigned char* begin = (unsigned char*)section.start;
+        for (size_t i = 0; i + 5 <= section.size; ++i) {
+            unsigned char* callSite = begin + i;
+            if (callSite == site || callSite[0] != 0xE8) {
+                continue;
+            }
+            int32_t rel = 0;
+            memcpy(&rel, callSite + 1, 4);
+            const uintptr_t destination =
+                section.start + i + 5 + (intptr_t)rel;
+            if (destination != (uintptr_t)target) {
+                continue;
+            }
+            unsigned char extraPatch[5];
+            extraPatch[0] = 0xE8;
+            int32_t extraForward =
+                (int32_t)((unsigned char*)&TileDetour - (callSite + 5));
+            memcpy(extraPatch + 1, &extraForward, 4);
+            if (hook::WriteBytes(callSite, extraPatch, 5)) {
+                ++extraHooked;
+                Log(EE_LEVEL_INFO, "hudscale: extra tile helper call hooked at "
+                    "%08X (RVA %08X) - native/clipped draw path",
+                    (unsigned)(uintptr_t)callSite,
+                    (unsigned)((uintptr_t)callSite - mainModule));
+            } else {
+                Log(EE_LEVEL_WARN, "hudscale: could not hook extra tile helper "
+                    "call at %08X", (unsigned)(uintptr_t)callSite);
+            }
+        }
+    }
+    Log(EE_LEVEL_INFO, "hudscale: tile helper hooked at %u call sites",
+        1u + extraHooked);
     return true;
 }
 
