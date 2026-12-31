@@ -39,7 +39,10 @@ EEOverlayVSOut EE_OverlayTintVS(uint vertexId : SV_VertexID)
 
 float4 EE_OverlayTintPS(EEOverlayVSOut i) : SV_Target
 {
-    const float4 c = gOverlayTex.Sample(gOverlaySamp, i.uv);
+    /* gTintParams.x is the vertical source crop (1 = full overlay; <1 samples
+       the top rows only, matching the real output aspect at low resolutions). */
+    const float4 c = gOverlayTex.Sample(gOverlaySamp,
+                                        float2(i.uv.x, i.uv.y * gTintParams.x));
     float3 rgb;
     rgb.x = dot(c.rgb, gTintRow0.xyz);
     rgb.y = dot(c.rgb, gTintRow1.xyz);
