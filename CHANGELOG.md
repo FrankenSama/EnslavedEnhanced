@@ -6,6 +6,8 @@ All notable changes to Enslaved Enhanced, written for players first: what change
 
 The **Enhancements** release: Phase 3 is complete. 1.0.0 adds Photo Mode, mouse in menus, rebindable controls, modern controller glyphs, Dynamic HUD, subtitle readability, comfort and audio options, preset profiles and settings backups - all optional or neutral by default, with no save-file handling. Supported game build: `F0C4BEBE`. 1.0.0 is the first release that promises compatibility across updates; no further feature updates are planned, and the 0.8.x line and the legacy DX9 0.5.1 release stay available.
 
+**Repackaged 2026-12-31 with one fix (F-390):** Photo Mode FOV and roll now apply on every install, including when the debug camera resolves a few milliseconds after Photo Mode starts. Same version number and feature set; `0.8.1`, `0.8.0` and the legacy `0.5.1` on `main` are untouched.
+
 ### Added
 
 **Photo Mode and menus**
@@ -58,6 +60,7 @@ The **Enhancements** release: Phase 3 is complete. 1.0.0 adds Photo Mode, mouse 
 - **Photo Mode with a controller connected** - entering Photo Mode no longer fails when a pad is attached (the live player controller is resolved instead of a stale cached one, with a chord fallback).
 - **Cutscene subtitle backing box flicker** - the translucent box no longer drops out on single frames when the caption renderer draws twice under one frame.
 - **Panel translation cleanup** - repaired 71 Phase 3 panel strings whose accented or Cyrillic text had been stored as `?` (including a full rebuild of the Russian column), removed dead strings and a Polish typo.
+- **Photo Mode FOV and roll did nothing on some installs (added in the 2026-12-31 repackage)** - the debug camera's camera pointer can still be empty on the first poll after Photo Mode starts (the engine assigns it a few milliseconds later). The camera's original `bLockedFOV` and roll values were captured once on that first poll and never again, so the FOV number changed in the overlay and `photo.ini` (mouse wheel, `[` `]`, 1-4 focal presets, gamepad D-pad) while the view did not zoom and roll did not tilt. The originals are now captured as soon as the camera resolves, so FOV and roll apply on every install; the log shows `photo: debug camera resolved after entry` when that late resolution happens. The F10 Photo slider and Reset FOV work as before.
 - **Low-resolution HUD layout** at 1280x720 and 1280x800 (from the 0.8.1 repackage) remains fixed.
 
 ## [0.8.1 - DXVK edition] - 2026-12-27

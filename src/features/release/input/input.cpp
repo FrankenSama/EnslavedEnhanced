@@ -3982,6 +3982,36 @@ void ApplyPhotoState(DWORD now) {
             }
             if (g_photoApplied) {
                 unsigned char* dbg = (unsigned char*)g_photoGame.debugCam;
+                /* The debug camera's PlayerCamera can still be NULL on the
+                   first poll after EnableDebugCamera: the engine assigns it
+                   on its next tick, a few milliseconds later. The one-shot
+                   entry capture above then marks the camera's bLockedFOV /
+                   roll originals invalid, and FOV + roll would never apply
+                   for that Photo Mode session (F-390: the FOV readout moved
+                   but the view did not zoom). Capture those originals as
+                   soon as the camera resolves, before the first write below. */
+                if (active && debugActive && g_debugInjectStart == 0) {
+                    if (!g_photoOrigCamLockedFovValid && g_photoGame.cam &&
+                        g_photoGame.camLockedFovOff > 0 &&
+                        g_photoGame.camLockedFovMask != 0 &&
+                        g_photoGame.camLockedFovValueOff > 0) {
+                        unsigned char* cam = (unsigned char*)g_photoGame.cam;
+                        g_photoOrigCamLockedFovDword =
+                            *(unsigned*)(cam + g_photoGame.camLockedFovOff);
+                        g_photoOrigCamLockedFov =
+                            *(float*)(cam + g_photoGame.camLockedFovValueOff);
+                        g_photoOrigCamLockedFovValid = true;
+                        Log(EE_LEVEL_INFO, "photo: debug camera resolved after "
+                            "entry - LockedFOV original %.1f captured (FOV and "
+                            "roll now apply)", g_photoOrigCamLockedFov);
+                    }
+                    if (!g_photoOrigPovRollValid && g_photoGame.cam &&
+                        g_photoGame.camCacheOff > 0) {
+                        g_photoOrigPovRoll = *(int*)((unsigned char*)g_photoGame.cam +
+                                                     g_photoGame.camCacheOff + 24);
+                        g_photoOrigPovRollValid = true;
+                    }
+                }
                 if (g_photoGame.fovOff > 0 && g_photoAppliedFov != g_photoWantFov) {
                     *(float*)(dbg + g_photoGame.fovOff) = g_photoWantFov;
                     if (g_photoGame.desiredFovOff > 0) {
@@ -4156,7 +4186,9 @@ void ApplyPhotoState(DWORD now) {
         g_photoGame.cameraController = NULL;
         g_photoGame.debugCam = NULL;
         g_photoGame.cam = NULL;
+        g_photoGame.camClass = NULL;
         g_photoGame.hud = NULL;
+        g_photoGame.hudClass = NULL;
         if (g_photoFrozen && g_photoGame.worldInfo && g_photoGame.tdOff > 0) {
             /* leave world unfrozen if anything went wrong */
             g_photoFrozen = false;
