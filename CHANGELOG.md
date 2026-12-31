@@ -2,7 +2,7 @@
 
 All notable changes to Enslaved Enhanced, written for players first: what changed, why it matters, and the technical details worth knowing. Version numbers follow `VERSIONING.md`.
 
-## [1.0.0 - DXVK edition] - 2026-12-30
+## [1.0.0 - DXVK edition] - 2026-12-31
 
 The **Enhancements** release: Phase 3 is complete. 1.0.0 adds Photo Mode, mouse in menus, rebindable controls, modern controller glyphs, Dynamic HUD, subtitle readability, comfort and audio options, preset profiles and settings backups - all optional or neutral by default, with no save-file handling. Supported game build: `F0C4BEBE`. 1.0.0 is the first release that promises compatibility across updates; no further feature updates are planned, and the 0.8.x line and the legacy DX9 0.5.1 release stay available.
 

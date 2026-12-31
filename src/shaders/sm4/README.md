@@ -155,7 +155,13 @@ The PS must declare an unused `float4 pos : SV_Position` input so its `TEXCOORD0
 register `v1`, matching the overlay VS's `TEXCOORD0` output in `o1`. Without it DXVK feeds
 UV (0,0) to the blur and the pass overwrites the whole shadow mask (F-258).
 
-## Specular AA material map (893 blobs, F-268)
+## Specular AA material map (893 blobs, F-268; superseded by the Wave 3 map below)
+
+> **Note (2026-12-31):** this section describes the F-268 map (893 material blobs; 956 blobs total
+> in `shaderinject10\ps`). It was superseded by the Wave 3 material/light bake (F-307; foliage
+> backlight removed in F-374) described below: **2,210 material blobs, 2,273 blobs total** in the
+> shipped 1.0.0 package. Kept as the design history of the Specular AA parameters.
+
 Not compiled by `build_sm4_shaders.ps1`: these are captured from the engine's own D3D10
 material-shader bake. `specaa_Material.usf` / `specaa_MaterialTemplate.usf` are the baked
 sources.
@@ -198,7 +204,7 @@ Current pass (F-268): 10,783 blobs each side, 893 differing unique original hash
 870 with live `EEParams` (cb4) and 23 with only the harmless `SV_IsFrontFace` Used-flag /
 codegen difference; 0 buffer/resource/input/output mismatches; 7 hashes from the previous
 887-blob map became identical and were removed, 13 new `SV_IsFrontFace`-class diffs added;
-`shaderinject10\ps` has 956 blobs total (63 post/shadow/motion + 893 material).
+`shaderinject10\ps` had 956 blobs total at F-268 (63 post/shadow/motion + 893 material; now 2,273 - see Wave 3 below).
 
 ## Wave 3 material/light extras (F-307; foliage backlight removed in F-374)
 

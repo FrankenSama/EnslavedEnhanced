@@ -133,14 +133,14 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
   were captured on the F-319 build (F-317 depth fix + XeGTAO cherry-picks: edge-weighted normals,
   edge-aware 5x5 denoise and Hilbert+R2 noise) in Chapter 3 forest (`Ch3_Down34th` test save, HUD
   hidden, frozen camera). Earlier F-314 captures had GTAO skipped because the engine's depth
-  resource was not sampleable under DXVK; F-317 fixed that (evidence in
-  `research/artifacts/gtao-fix-20261226/`), and F-319 refined the shaders (evidence in
-  `research/artifacts/xegtao-explore-20261226/`), and the MSAA GTAO pair on F-322 (evidence in
-  `research/artifacts/msaa-gtao-explore-20261226/`).
+  resource was not sampleable under DXVK; F-317 fixed that (notes in
+  `pre-1.0.0-notes-20261231.zip`: `gtao-fix-20261226/`), and F-319 refined the shaders (notes in
+  `xegtao-explore-20261226/`), and the MSAA GTAO pair on F-322 (notes in
+  `msaa-gtao-explore-20261226/`; raw captures pruned 2026-12-31, see Evidence).
 - **Specular AA**: the comparison uses the hidden `SpecularAAStrength=1.0` / `SpecularAAVariance=512`
   setting so the Classic vs Toksvig difference is visible; the shipped defaults are 0.5 / 64 and the
-  F10 row switches Classic / Toksvig live. Frames captured at the default setting are in the raw
-  evidence folder.
+  F10 row switches Classic / Toksvig live. Frames captured at the default settings were in the raw
+  capture folder (pruned 2026-12-31; see Evidence).
 - **PCSS**: contact-hardening penumbra changes are subtle in a still image; they are most visible on
   long shadows and in motion. Defaults were used (`scale 1600, min 6, max 18, search 18`).
 - **MSAA**: alpha-tested foliage still relies on SMAA or SSAA, so SMAA is off in the MSAA pair to
@@ -172,9 +172,13 @@ Individual zoom crops (`zoom/individual/`, each 1920x1080 with its corner label)
 
 ## Evidence
 
-Raw 4K PNG captures, capture scripts, logs and hashes are in
-`research/artifacts/showcase-screenshots-20261225/` (`summary.txt` has the full index). Owner files
-were verified byte+mtime exact against `oil_owner_backup_pre_showcase_v2` (F-316 runs),
-`oil_owner_backup_gtaofix_20261226_0622` (F-317/F-318/F-319 runs) and the current owner snapshot
-(`oil_check/msaa_gtao/owner_before`, F-322 runs) after every run (including the owner's MAINSAVE
-`C62A0A9C7713BF8C` with subtitles disabled). F-322 evidence: `research/artifacts/msaa-gtao-explore-20261226/`.
+The raw 4K PNG captures, capture scripts, logs and hashes lived in
+`research/artifacts/showcase-screenshots-20261225/` (plus `gtao-fix-20261226/`,
+`xegtao-explore-20261226/`, `msaa-gtao-explore-20261226/` and the temp capture folder
+`oil_check/msaa_gtao/`). Those raw folders and temp harnesses were **pruned on 2026-12-31** to save
+disk space; their written records (`summary.txt`, logs, metrics, scripts) are archived in
+`research/artifacts/pre-1.0.0-notes-20261231.zip`. The gallery images themselves stay in
+`assets/screenshots/`. Owner files were verified byte+mtime exact against
+`oil_owner_backup_pre_showcase_v2` (F-316 runs), `oil_owner_backup_gtaofix_20261226_0622`
+(F-317/F-318/F-319 runs) and the current owner snapshot (`oil_check/msaa_gtao/owner_before`, F-322
+runs) after every run (including the owner's MAINSAVE `C62A0A9C7713BF8C` with subtitles disabled).
